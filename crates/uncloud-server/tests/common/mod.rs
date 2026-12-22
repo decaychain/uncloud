@@ -33,6 +33,19 @@ fn db_semaphore() -> Arc<tokio::sync::Semaphore> {
         .clone()
 }
 
+/// Asks the server itself rather than watching for a log line: Podman's
+/// Docker-compatible API can drop the log stream of a starting container.
+async fn wait_for_mongo(port: u16) {
+    let uri = format!("mongodb://127.0.0.1:{port}/?serverSelectionTimeoutMS=60000");
+    mongodb::Client::with_uri_str(&uri)
+        .await
+        .expect("MongoDB client")
+        .database("admin")
+        .run_command(mongodb::bson::doc! { "ping": 1 })
+        .await
+        .expect("MongoDB did not become ready");
+}
+
 fn mongo_port() -> u16 {
     *MONGO_PORT.get_or_init(|| {
         // Must run in a fresh OS thread: `#[tokio::test]` already holds a
@@ -40,10 +53,8 @@ fn mongo_port() -> u16 {
         std::thread::spawn(|| {
             let rt = tokio::runtime::Runtime::new().expect("runtime for container start");
             rt.block_on(async {
-                use testcontainers::core::WaitFor;
                 let container = GenericImage::new("mongo", "8")
                     .with_exposed_port(27017.into())
-                    .with_wait_for(WaitFor::message_on_stdout("Waiting for connections"))
                     .with_cmd(vec![
                         "mongod",
                         "--wiredTigerCacheSizeGB",
@@ -58,6 +69,7 @@ fn mongo_port() -> u16 {
                     .get_host_port_ipv4(27017)
                     .await
                     .expect("failed to get container port");
+                wait_for_mongo(port).await;
                 // Leak the container so it stays alive for the whole test binary.
                 Box::leak(Box::new(container));
                 port
@@ -195,6 +207,11 @@ impl TestApp {
         Self::with_config(|_| {}).await
     }
 
+    /// Root of the default local storage backend.
+    pub fn storage_path(&self) -> &std::path::Path {
+        self._storage.path()
+    }
+
     /// Drop the test database to free MongoDB memory.
     /// Call this at the end of each test.
     pub async fn cleanup(&self) {
@@ -323,6 +340,7 @@ impl TestApp {
 
 pub struct BoundTestApp {
     pub base_url: String,
+    pub db: mongodb::Database,
     _storage: TempDir,
     /// Dropping this sender triggers graceful shutdown of the background server.
     _shutdown: tokio::sync::oneshot::Sender<()>,
@@ -388,6 +406,8 @@ impl BoundTestApp {
             .expect("search service");
         let processing = ProcessingService::new(1, 3);
 
+        let db_handle = database.clone();
+
         let sync_log = uncloud_server::services::SyncLog::new(
             &database,
             events.clone(),
@@ -426,9 +446,15 @@ impl BoundTestApp {
 
         Self {
             base_url: format!("http://127.0.0.1:{}", bound_port),
+            db: db_handle,
             _storage: storage_dir,
             _shutdown: shutdown_tx,
         }
+    }
+
+    /// Root of the default local storage backend.
+    pub fn storage_path(&self) -> &std::path::Path {
+        self._storage.path()
     }
 
     /// Create a fresh, unauthenticated client for this server.
