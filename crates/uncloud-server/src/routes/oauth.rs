@@ -537,13 +537,28 @@ async fn exchange_code(
         ));
     }
 
-    // Mark consumed (best-effort — TTL index will eventually drop the row).
-    let _ = codes
+    // The filter makes redemption atomic, so of two requests racing on one
+    // code only the first gets tokens.
+    let consumed = codes
         .update_one(
-            doc! { "_id": row.id },
+            doc! { "_id": row.id, "consumed": false },
             doc! { "$set": { "consumed": true } },
         )
-        .await;
+        .await
+        .map_err(|_| {
+            oauth_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "code redemption failed",
+            )
+        })?;
+    if consumed.modified_count == 0 {
+        return Err(oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_grant",
+            "code already used",
+        ));
+    }
 
     // Look up client name for the token's `name` field.
     let clients = state.db.collection::<OAuthClient>("oauth_clients");
@@ -614,7 +629,23 @@ async fn exchange_refresh(
     }
 
     // Rotate: delete the old token row, issue a fresh pair.
-    let _ = api_tokens.delete_one(doc! { "_id": row.id }).await;
+    let deleted = api_tokens
+        .delete_one(doc! { "_id": row.id })
+        .await
+        .map_err(|_| {
+            oauth_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "refresh rotation failed",
+            )
+        })?;
+    if deleted.deleted_count == 0 {
+        return Err(oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_grant",
+            "refresh_token already used",
+        ));
+    }
 
     let scopes = row.scopes.unwrap_or_default();
     issue_token_pair(state, row.user_id, row.client_id.unwrap(), row.name, scopes)

@@ -157,6 +157,7 @@ Uncloud/
           share_dialog.rs      ← Public share-link modal (password, expiry, download limit)
           folder_share_dialog.rs ← Share folder with another user (permission level)
           shared_with_me.rs    ← Inbox of folders shared with the current user
+          public_share.rs      ← Landing page behind a public share link
           shares_page.rs       ← My public links + folder shares overview
           lightbox.rs          ← Image lightbox overlay
           search.rs            ← Search results overlay / page
@@ -380,7 +381,8 @@ All authenticated routes are mounted under both `/api/...` and `/api/v1/...`. Th
 | `/api/auth/totp/verify` | POST | Complete two-step login with TOTP code |
 | `/api/auth/invite/{token}` | GET | Validate an invite token |
 | `/api/public/{token}` | GET | Get public share info |
-| `/api/public/{token}/download` | GET | Download shared file |
+| `/api/public/{token}/contents` | GET | List a folder inside a shared folder (`?folder_id=`) |
+| `/api/public/{token}/download` | GET | Download shared file (`?file_id=` for folder shares) |
 | `/api/public/{token}/verify` | POST | Verify share password |
 | `/api/v1/apps/register` | POST | **v1-only** — sidecar app registration (secret-protected) |
 | `/api/v1/apps/webhooks` | POST | **v1-only** — register a webhook (secret-protected) |

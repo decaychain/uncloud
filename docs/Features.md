@@ -120,9 +120,11 @@ In-browser file viewing for multiple content types.
 Share files and folders via public links with optional access controls.
 
 - **DB**: `Share` model with `token`, `resource_type` (File/Folder), `resource_id`, `owner_id`, `password_hash`, `expires_at`, `download_count`, `max_downloads`
-- **Public routes**: `GET /api/public/{token}` (get share info), `GET /api/public/{token}/download` (download), `POST /api/public/{token}/verify` (password check)
+- **Public routes**: `GET /api/public/{token}` (share info), `GET /api/public/{token}/contents?folder_id=` (list a folder inside a folder share), `GET /api/public/{token}/download?file_id=` (download; `file_id` only for folder shares), `POST /api/public/{token}/verify` (password check)
+- **Password protection**: a correct password sets an HttpOnly cookie holding a one-hour grant, an HMAC keyed by the share's password hash. Until then the info route withholds name and size, and listing and download return 401.
+- **Scope**: only live items owned by the sharer and located below the shared folder are reachable. Trashing the resource, deleting the share, expiry and an exhausted download limit all return the same 404. In a folder share every downloaded file counts towards the limit.
 - **Authenticated routes**: `GET /api/shares`, `POST /api/shares`, `DELETE /api/shares/{id}`
-- **Frontend**: `share_dialog.rs` modal (password, expiry, download limit); `/share/:token` public route; `use_shares.rs` hook; `shares_page.rs` aggregates outgoing public links + folder shares.
+- **Frontend**: `share_dialog.rs` modal (password, expiry, download limit); `public_share.rs` landing page on the `/share/:token` route (outside the main layout, no account needed); `use_shares.rs` hook; `shares_page.rs` aggregates outgoing public links + folder shares.
 
 ## Folder Shares (with Uncloud users)
 
@@ -144,9 +146,10 @@ Share a folder directly with another Uncloud user (in addition to anonymous publ
 
 Time-based one-time-password 2FA, opt-in per user.
 
-- **DB**: `User.totp_enabled: bool` + `User.totp_secret: Option<String>` (encrypted at rest); `totp_challenges` collection holds short-lived two-step-login tokens
-- **Setup flow**: `POST /api/auth/totp/setup` returns `{ otpauth_uri, secret }` for the QR code; `POST /api/auth/totp/enable` with a verifying code activates it; `POST /api/auth/totp/disable` removes it (requires a code)
-- **Login flow**: `POST /api/auth/login` returns `LoginResponse { totp_required: true, totp_token: <challenge> }` if TOTP is enabled; client then `POST /api/auth/totp/verify` with `{ totp_token, code }` and gets a session
+- **DB**: `User.totp_enabled: bool` + `User.totp_secret: Option<String>` (Base32, **not** encrypted at rest); `totp_challenges` collection holds short-lived two-step-login tokens and their attempt counters
+- **Setup flow**: `POST /api/auth/totp/setup` returns `{ secret, otpauth_uri, qr_svg, recovery_codes }`, where `qr_svg` is a PNG data URI despite its name; the UI shows the QR code and the secret for manual entry. `POST /api/auth/totp/enable` with a verifying code activates it; `POST /api/auth/totp/disable` removes it (requires a TOTP or recovery code)
+- **Login flow**: `POST /api/auth/login` returns `LoginResponse { totp_required: true, totp_token: <challenge> }` if TOTP is enabled; client then `POST /api/auth/totp/verify` with `{ totp_token, code }` (TOTP or one-time recovery code) and gets a session. After 10 attempts within 15 minutes, counted per user across all challenges, further codes get 429.
+- **Limitation**: the native sync engine (`uncloud-client`, used by the desktop and Android apps) signs in with a stored password and cannot answer a TOTP challenge. Sync stops for accounts that enable TOTP.
 - **Android device sessions**: Android requests a rotating refresh credential after password/TOTP login. The server stores only its SHA-256 hash in `device_refresh_tokens`; Android encrypts the raw credential with a non-exportable Keystore key. App startup, foregrounding, and the first authenticated `401` can renew and retry without prompting for the password. Existing installations upgrade their still-valid session through `POST /api/auth/device`.
 - **Admin override**: `POST /api/admin/users/{id}/reset-totp` clears `totp_secret` (lockout recovery)
 - **Frontend**: TOTP setup/disable in `settings.rs` Profile tab; two-step login form in `auth/login.rs`

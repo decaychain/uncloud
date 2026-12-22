@@ -1430,7 +1430,7 @@ fn auto_login_retry_delay(attempt: u32) -> Duration {
 fn login_rejected(err: &uncloud_client::ClientError) -> bool {
     use uncloud_client::ClientError;
     match err {
-        ClientError::Unauthenticated => true,
+        ClientError::Unauthenticated | ClientError::TotpRequired => true,
         ClientError::Api { status, .. } => {
             (400..500).contains(status) && !matches!(status, 408 | 425 | 429)
         }
@@ -1822,6 +1822,7 @@ mod tests {
             assert!(!login_rejected(&api(status)), "{status}");
         }
         assert!(login_rejected(&ClientError::Unauthenticated));
+        assert!(login_rejected(&ClientError::TotpRequired));
         assert!(!login_rejected(&ClientError::Io("reset".to_string())));
     }
 }

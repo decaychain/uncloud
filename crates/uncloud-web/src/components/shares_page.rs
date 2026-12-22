@@ -148,10 +148,7 @@ fn ShareLinksPanel() -> Element {
                                                         let token = share_token_copy.clone();
                                                         let id = share_id_copy.clone();
                                                         spawn(async move {
-                                                            let origin = web_sys::window()
-                                                                .and_then(|w| w.location().origin().ok())
-                                                                .unwrap_or_default();
-                                                            let url = format!("{}/share/{}", origin, token);
+                                                            let url = use_shares::share_link(&token);
                                                             if let Some(window) = web_sys::window() {
                                                                 let clipboard = window.navigator().clipboard();
                                                                 let _ = wasm_bindgen_futures::JsFuture::from(

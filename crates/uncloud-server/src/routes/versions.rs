@@ -84,16 +84,15 @@ pub async fn download_version(
     let stream = ReaderStream::new(reader);
     let body = Body::from_stream(stream);
 
-    let content_disposition = format!(
-        "attachment; filename=\"{}\"",
-        file.name.replace('"', "\\\"")
-    );
+    let content_disposition =
+        crate::routes::files::content_disposition("attachment", &file.name);
 
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, &file.mime_type)
         .header(header::CONTENT_DISPOSITION, content_disposition)
         .header(header::CONTENT_LENGTH, version.size_bytes)
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .body(body)
         .unwrap())
 }

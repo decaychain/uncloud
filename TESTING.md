@@ -34,6 +34,8 @@ crates/uncloud-server/
       mod.rs              ← TestApp helper (container, TempDir, TestServer)
     auth.rs               ← Authentication tests (login/logout/sessions)
     auth_e2e.rs           ← Extended auth: registration modes, password change, admin user lifecycle
+    access_control.rs     ← Credential limits: OAuth scopes, disabled users, password change, TOTP
+    shares.rs             ← Public share links: anonymous access, passwords, folder browsing, limits
     files.rs              ← File upload/download/CRUD + duplicate-name constraints
     folders.rs            ← Folder management tests
     sync.rs               ← Sync strategy tests (effective_strategy, sync/tree)
@@ -105,6 +107,14 @@ crates/uncloud-server/
 ### Auth (extended, `tests/auth_e2e.rs`)
 
 Covers registration modes (`open` / `disabled` / `approval` / `invite_only`), the `pending` user lifecycle, login by email, change-password, and admin-side user management (list/create/reset-password/change-role). Exercises the `auth.registration` config switch and the admin endpoints under `/api/admin/users/...`.
+
+### Access control (`tests/access_control.rs`)
+
+Checks that credentials end when they should and reach no further than intended: OAuth-scoped tokens are refused outside the file routes, a disabled user's API tokens stop working, a password change ends every other session, usernames cannot escape the storage root, and TOTP covers setup, login, single-use recovery codes, disabling with a recovery code and the attempt limit.
+
+### Public shares (`tests/shares.rs`)
+
+Opens share links as an anonymous visitor: file view and download, password protection (including that one share's grant does not open another), folder browsing without access to anything outside the shared folder, the download limit under parallel requests, and links to trashed or unshared items.
 
 ### Sync engine (`tests/sync_engine.rs`)
 

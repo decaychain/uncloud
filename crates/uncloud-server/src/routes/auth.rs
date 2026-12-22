@@ -18,7 +18,7 @@ const SESSION_COOKIE: &str = "session";
 
 /// Returns `"SameSite=None; Secure"` for Tauri origins (cross-origin WebView),
 /// `"SameSite=Lax"` for same-origin browser requests.
-fn samesite_for(headers: &HeaderMap) -> &'static str {
+pub(crate) fn samesite_for(headers: &HeaderMap) -> &'static str {
     if let Some(origin) = headers.get("Origin").and_then(|v| v.to_str().ok()) {
         if origin.contains("tauri.localhost") || origin.starts_with("tauri://") {
             return "SameSite=None; Secure";
@@ -520,11 +520,28 @@ pub async fn refresh_session(
 pub async fn change_password(
     State(state): State<Arc<AppState>>,
     user: AuthUser,
+    jar: axum_extra::extract::CookieJar,
+    headers: HeaderMap,
     Json(req): Json<uncloud_common::ChangePasswordRequest>,
 ) -> Result<StatusCode> {
+    // Same precedence as auth_middleware, except that a stale cookie next to a
+    // valid bearer token must not cost the caller their live session.
+    let bearer = headers
+        .get("Authorization")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "));
+    let current = match jar.get(SESSION_COOKIE).map(|c| c.value()) {
+        Some(cookie) if state.auth.validate_session(cookie).await.is_ok() => Some(cookie),
+        _ => bearer,
+    };
     state
         .auth
-        .change_password(user.id, &req.current_password, &req.new_password)
+        .change_password(
+            user.id,
+            &req.current_password,
+            &req.new_password,
+            current,
+        )
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }

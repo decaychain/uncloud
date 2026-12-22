@@ -16,6 +16,7 @@ use crate::components::{
     },
     oauth_consent::OAuthConsent,
     passwords::PasswordsPage,
+    public_share::PublicSharePage,
     settings::SettingsPage,
     setup::Setup,
     shares_page::SharesPage,
@@ -409,13 +410,6 @@ fn OAuthAuthorize() -> Element {
 #[component]
 fn PublicShare(token: String) -> Element {
     rsx! {
-        div { class: "flex items-center justify-center min-h-screen bg-base-200",
-            div { class: "card bg-base-100 shadow-xl w-full max-w-sm",
-                div { class: "card-body",
-                    h1 { class: "card-title", "Shared File" }
-                    p { class: "text-base-content/70", "Token: {token}" }
-                }
-            }
-        }
+        PublicSharePage { key: "{token}", token }
     }
 }

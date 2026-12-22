@@ -39,6 +39,43 @@ pub(crate) fn sanitize_path_component(s: &str) -> String {
         .collect()
 }
 
+/// Build a `Content-Disposition` value. Header values cannot carry control
+/// characters and browsers disagree on raw UTF-8, so `filename` is an ASCII
+/// fallback and `filename*` (RFC 6266) carries the exact name.
+pub(crate) fn content_disposition(kind: &str, filename: &str) -> String {
+    let fallback: String = filename
+        .chars()
+        .map(|c| match c {
+            '"' | '\\' => '_',
+            c if c.is_ascii_graphic() || c == ' ' => c,
+            _ => '_',
+        })
+        .collect();
+    format!(
+        "{kind}; filename=\"{fallback}\"; filename*=UTF-8''{}",
+        urlencoding::encode(filename)
+    )
+}
+
+/// Whether content of this type may be displayed rather than downloaded. Inline
+/// responses run on our origin with the viewer's session, and the bytes may come
+/// from a stranger, so types that can carry script (HTML, SVG, XML) stay out.
+pub(crate) fn is_safe_inline(mime_type: &str) -> bool {
+    let essence = mime_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match essence.as_str() {
+        "image/svg+xml" => false,
+        "application/pdf" | "text/plain" => true,
+        other => ["audio/", "video/", "image/"]
+            .iter()
+            .any(|prefix| other.starts_with(prefix)),
+    }
+}
+
 /// Returns true if any file or folder with this name already exists in the
 /// parent location for the given user.  Pass `exclude_file` / `exclude_folder`
 /// to skip the item being renamed (so it doesn't conflict with itself).
@@ -323,19 +360,15 @@ pub async fn download_file(
     let backend = state.storage.get_backend(file.storage_id).await?;
     let total = file.size_bytes as u64;
 
-    let disposition_type = if file.mime_type.starts_with("audio/")
-        || file.mime_type.starts_with("video/")
-        || file.mime_type.starts_with("image/")
-    {
+    let is_media = ["audio/", "video/", "image/"]
+        .iter()
+        .any(|prefix| file.mime_type.starts_with(prefix));
+    let disposition_type = if is_media && is_safe_inline(&file.mime_type) {
         "inline"
     } else {
         "attachment"
     };
-    let content_disposition = format!(
-        "{}; filename=\"{}\"",
-        disposition_type,
-        file.name.replace('"', "\\\"")
-    );
+    let content_disposition = content_disposition(disposition_type, &file.name);
 
     // Check for Range header
     if let Some(range_value) = headers.get(header::RANGE) {
@@ -363,6 +396,7 @@ pub async fn download_file(
                 format!("bytes {}-{}/{}", start, end, total),
             )
             .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
             .body(body)
             .unwrap())
     } else {
@@ -376,6 +410,7 @@ pub async fn download_file(
             .header(header::CONTENT_DISPOSITION, content_disposition)
             .header(header::CONTENT_LENGTH, file.size_bytes)
             .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
             .body(body)
             .unwrap())
     }
@@ -2113,5 +2148,46 @@ pub async fn get_thumbnail(
             .body(Body::empty())
             .unwrap()),
         _ => Err(AppError::NotFound("Thumbnail not available".to_string())),
+    }
+}
+
+#[cfg(test)]
+mod response_header_tests {
+    use super::*;
+
+    #[test]
+    fn content_disposition_survives_any_filename() {
+        assert_eq!(
+            content_disposition("attachment", "a \"b\".txt"),
+            "attachment; filename=\"a _b_.txt\"; filename*=UTF-8''a%20%22b%22.txt"
+        );
+        for name in ["line\nbreak", "\u{1f600}", "back\\slash", ""] {
+            let value = content_disposition("inline", name);
+            assert!(axum::http::HeaderValue::from_str(&value).is_ok(), "{value}");
+        }
+    }
+
+    #[test]
+    fn scriptable_types_are_never_inline() {
+        for mime in [
+            "text/html",
+            "TEXT/HTML; charset=utf-8",
+            "image/svg+xml",
+            "Image/SVG+XML",
+            "application/xhtml+xml",
+            "text/xml",
+            "application/octet-stream",
+            "",
+        ] {
+            assert!(!is_safe_inline(mime), "{mime}");
+        }
+        for mime in [
+            "image/png",
+            "application/pdf",
+            "text/plain; charset=utf-8",
+            "video/mp4",
+        ] {
+            assert!(is_safe_inline(mime), "{mime}");
+        }
     }
 }

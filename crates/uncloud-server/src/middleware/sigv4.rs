@@ -17,10 +17,20 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use subtle::ConstantTimeEq;
 
-use crate::models::{S3Credential, User};
+use crate::models::{S3Credential, User, UserStatus};
 use crate::AppState;
 
 type HmacSha256 = Hmac<Sha256>;
+
+/// Same tolerance as AWS. Without one, a captured request could be replayed
+/// forever.
+const MAX_CLOCK_SKEW_MINUTES: i64 = 15;
+
+fn is_fresh(amz_date: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
+    chrono::NaiveDateTime::parse_from_str(amz_date, "%Y%m%dT%H%M%SZ")
+        .map(|t| (now - t.and_utc()).num_minutes().abs() < MAX_CLOCK_SKEW_MINUTES)
+        .unwrap_or(false)
+}
 
 /// The authenticated S3 user, analogous to `AuthUser`.
 #[derive(Clone)]
@@ -264,7 +274,7 @@ pub async fn sigv4_middleware(
 
     // Look up the user
     let user = match state.auth.get_user_by_id(credential.user_id).await {
-        Ok(Some(u)) => u,
+        Ok(Some(u)) if u.status == UserStatus::Active => u,
         _ => {
             return s3_error_response(
                 StatusCode::FORBIDDEN,
@@ -306,6 +316,14 @@ pub async fn sigv4_middleware(
         .and_then(|h| h.to_str().ok())
         .unwrap_or("")
         .to_string();
+
+    if !is_fresh(&amz_date, chrono::Utc::now()) {
+        return s3_error_response(
+            StatusCode::FORBIDDEN,
+            "RequestTimeTooSkewed",
+            "The difference between the request time and the server's time is too large",
+        );
+    }
 
     // String to sign
     let credential_scope = format!(
@@ -373,4 +391,22 @@ pub fn s3_error_response(status: StatusCode, code: &str, message: &str) -> Respo
         body,
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn freshness_window() {
+        let now = chrono::NaiveDateTime::parse_from_str("20260102T030405Z", "%Y%m%dT%H%M%SZ")
+            .unwrap()
+            .and_utc();
+        assert!(is_fresh("20260102T030405Z", now));
+        assert!(is_fresh("20260102T025005Z", now));
+        assert!(is_fresh("20260102T031805Z", now));
+        assert!(!is_fresh("20260102T024905Z", now));
+        assert!(!is_fresh("20260102T031905Z", now));
+        assert!(!is_fresh("", now));
+    }
 }
