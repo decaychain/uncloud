@@ -275,31 +275,7 @@ pub async fn delete_user(
         return Err(AppError::NotFound("User not found".to_string()));
     }
 
-    // Delete user's files, folders, shares, and sessions
-    // In a production system, you'd want to clean up storage too
-    state
-        .db
-        .collection::<mongodb::bson::Document>("files")
-        .delete_many(doc! { "owner_id": user_id })
-        .await?;
-    state
-        .db
-        .collection::<mongodb::bson::Document>("folders")
-        .delete_many(doc! { "owner_id": user_id })
-        .await?;
-    state
-        .db
-        .collection::<mongodb::bson::Document>("shares")
-        .delete_many(doc! { "owner_id": user_id })
-        .await?;
-    state
-        .db
-        .collection::<mongodb::bson::Document>("sessions")
-        .delete_many(doc! { "user_id": user_id })
-        .await?;
-
-    // Delete user
-    users_collection.delete_one(doc! { "_id": user_id }).await?;
+    crate::services::purge::purge_user(&state, user_id).await?;
 
     Ok(StatusCode::NO_CONTENT)
 }

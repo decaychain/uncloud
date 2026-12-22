@@ -963,6 +963,57 @@ impl StorageBackend for SftpStorage {
         result
     }
 
+    async fn concat_temps(&self, parts: &[String]) -> Result<(String, String)> {
+        use sha2::{Digest, Sha256};
+
+        let joined = self.create_temp().await?;
+        let temp_path =
+            |name: &str| self.resolve(&format!(".tmp/{}", name.trim_start_matches('/')));
+        let pooled = self.pool.checkout().await?;
+        let result = async {
+            let failed = |e: String| AppError::Storage(format!("SFTP join failed: {e}"));
+            let mut output = pooled
+                .sftp
+                .open_with_flags(temp_path(&joined), OpenFlags::WRITE | OpenFlags::APPEND)
+                .await
+                .map_err(|e| failed(e.to_string()))?;
+            let mut hasher = Sha256::new();
+            let mut buf = vec![0u8; 64 * 1024];
+            for part in parts {
+                let mut input = pooled
+                    .sftp
+                    .open(temp_path(part))
+                    .await
+                    .map_err(|e| failed(e.to_string()))?;
+                loop {
+                    let n = input
+                        .read(&mut buf)
+                        .await
+                        .map_err(|e| failed(e.to_string()))?;
+                    if n == 0 {
+                        break;
+                    }
+                    hasher.update(&buf[..n]);
+                    output
+                        .write_all(&buf[..n])
+                        .await
+                        .map_err(|e| failed(e.to_string()))?;
+                }
+            }
+            output.shutdown().await.map_err(|e| failed(e.to_string()))?;
+            Ok::<String, AppError>(hex::encode(hasher.finalize()))
+        }
+        .await;
+        match result {
+            Ok(checksum) => Ok((joined, checksum)),
+            Err(e) => {
+                pooled.discard();
+                let _ = self.abort_temp(&joined).await;
+                Err(e)
+            }
+        }
+    }
+
     async fn move_to_trash(&self, current: &str, trash: &str) -> Result<()> {
         self.rename(current, trash).await
     }

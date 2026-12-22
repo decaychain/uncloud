@@ -320,52 +320,21 @@ impl AuthService {
         Ok((user, session))
     }
 
-    /// Purge demo accounts older than `demo_ttl_hours`. Called by a background task.
-    pub async fn purge_demo_accounts(&self, db: &Database) -> Result<u64> {
+    /// Demo accounts older than `demo_ttl_hours`, due for removal.
+    pub async fn expired_demo_accounts(&self) -> Result<Vec<ObjectId>> {
         let cutoff = Utc::now() - chrono::Duration::hours(self.config.demo_ttl_hours as i64);
-        let cutoff_bson = mongodb::bson::DateTime::from_chrono(cutoff);
-
-        let filter = doc! {
-            "demo": true,
-            "created_at": { "$lt": cutoff_bson },
-        };
-
-        // Find demo users to delete
-        let mut cursor = self.users.find(filter.clone()).await?;
+        let mut cursor = self
+            .users
+            .find(doc! {
+                "demo": true,
+                "created_at": { "$lt": mongodb::bson::DateTime::from_chrono(cutoff) },
+            })
+            .await?;
         let mut user_ids = Vec::new();
         while cursor.advance().await? {
-            let user: User = cursor.deserialize_current()?;
-            user_ids.push(user.id);
+            user_ids.push(cursor.deserialize_current()?.id);
         }
-
-        if user_ids.is_empty() {
-            return Ok(0);
-        }
-
-        let ids_bson: Vec<mongodb::bson::Bson> = user_ids
-            .iter()
-            .map(|id| mongodb::bson::Bson::ObjectId(*id))
-            .collect();
-
-        // Delete related data
-        db.collection::<mongodb::bson::Document>("files")
-            .delete_many(doc! { "owner_id": { "$in": &ids_bson } })
-            .await?;
-        db.collection::<mongodb::bson::Document>("folders")
-            .delete_many(doc! { "owner_id": { "$in": &ids_bson } })
-            .await?;
-        db.collection::<mongodb::bson::Document>("sessions")
-            .delete_many(doc! { "user_id": { "$in": &ids_bson } })
-            .await?;
-        db.collection::<mongodb::bson::Document>("device_refresh_tokens")
-            .delete_many(doc! { "user_id": { "$in": &ids_bson } })
-            .await?;
-        db.collection::<mongodb::bson::Document>("shares")
-            .delete_many(doc! { "owner_id": { "$in": &ids_bson } })
-            .await?;
-
-        let result = self.users.delete_many(filter).await?;
-        Ok(result.deleted_count)
+        Ok(user_ids)
     }
 
     // ── Session / logout ─────────────────────────────────────────────────────

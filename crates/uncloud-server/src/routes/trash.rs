@@ -12,8 +12,9 @@ use std::sync::Arc;
 
 use crate::error::{AppError, Result};
 use crate::middleware::AuthUser;
-use crate::models::{File, FileVersion, Folder};
-use crate::routes::files::{check_name_conflict, resolve_storage_path};
+use crate::models::{File, Folder};
+use crate::routes::files::{check_name_conflict, resolve_storage_path, validate_name};
+use crate::services::purge::{purge_files, purge_trash};
 use crate::AppState;
 use uncloud_common::TrashItemResponse;
 
@@ -169,6 +170,9 @@ pub async fn restore_from_trash(
         ObjectId::parse_str(&id).map_err(|_| AppError::BadRequest("Invalid ID".to_string()))?;
 
     let rename_to = body.and_then(|b| b.0.name).filter(|n| !n.is_empty());
+    if let Some(name) = &rename_to {
+        validate_name(name)?;
+    }
 
     // Try file first
     let files_coll = state.db.collection::<File>("files");
@@ -212,45 +216,37 @@ pub async fn restore_from_trash(
                 .into_response());
         }
 
-        // Compute new storage path if the name changed
-        let new_storage_path = if rename_to.is_some() {
-            Some(
-                resolve_storage_path(
-                    &state.db,
-                    user.id,
-                    &user.username,
-                    file.parent_id,
-                    restore_name,
-                )
-                .await?,
-            )
-        } else {
-            None
-        };
+        // Never reuse the recorded path: a parent may have been renamed or
+        // moved since, and another file may live at the old location now.
+        let restore_path = resolve_storage_path(
+            &state.db,
+            user.id,
+            &user.username,
+            file.parent_id,
+            restore_name,
+        )
+        .await?;
 
-        let restore_path = new_storage_path.as_deref().unwrap_or(&file.storage_path);
-
-        // Restore blob from trash
         if let Some(ref tp) = file.trash_path {
-            if let Ok(backend) = state.storage.get_backend(file.storage_id).await {
-                backend.restore_from_trash(tp, restore_path).await?;
-            }
+            state
+                .storage
+                .get_backend(file.storage_id)
+                .await?
+                .restore_from_trash(tp, &restore_path)
+                .await?;
         }
 
-        // Clear soft-delete fields (and update name + storage_path if renamed)
-        let mut update_doc = doc! {
-            "deleted_at": bson::Bson::Null,
-            "trash_path": bson::Bson::Null,
-            "batch_delete_id": bson::Bson::Null,
-        };
-        if let Some(ref new_name) = rename_to {
-            update_doc.insert("name", new_name.as_str());
-        }
-        if let Some(ref sp) = new_storage_path {
-            update_doc.insert("storage_path", sp.as_str());
-        }
         files_coll
-            .update_one(doc! { "_id": item_id }, doc! { "$set": update_doc })
+            .update_one(
+                doc! { "_id": item_id },
+                doc! { "$set": {
+                    "name": restore_name,
+                    "storage_path": &restore_path,
+                    "deleted_at": bson::Bson::Null,
+                    "trash_path": bson::Bson::Null,
+                    "batch_delete_id": bson::Bson::Null,
+                }},
+            )
             .await?;
 
         // Re-enqueue processing (e.g. rebuild thumbnail)
@@ -326,7 +322,14 @@ pub async fn restore_from_trash(
         }
 
         // Restore the folder and all its contents recursively
-        restore_folder_recursive(&state, user.id, item_id).await?;
+        restore_folder_recursive(
+            &state,
+            user.id,
+            &user.username,
+            item_id,
+            folder.batch_delete_id.as_deref(),
+        )
+        .await?;
 
         state.events.emit_file_restored(user.id, item_id).await;
 
@@ -358,16 +361,19 @@ pub async fn restore_from_trash(
     Err(AppError::NotFound("Item not found in trash".to_string()))
 }
 
-/// Recursively restore a soft-deleted folder and all its children.
+/// Recursively restore a soft-deleted folder and what was deleted with it.
+/// Items the user had trashed earlier, on their own, carry another batch id
+/// and stay in the trash.
 async fn restore_folder_recursive(
     state: &Arc<AppState>,
     user_id: ObjectId,
+    username: &str,
     folder_id: ObjectId,
+    batch_id: Option<&str>,
 ) -> Result<()> {
     let folders_coll = state.db.collection::<Folder>("folders");
     let files_coll = state.db.collection::<File>("files");
 
-    // Restore this folder
     folders_coll
         .update_one(
             doc! { "_id": folder_id },
@@ -375,22 +381,35 @@ async fn restore_folder_recursive(
         )
         .await?;
 
-    // Restore files in this folder (only those that were deleted, i.e. have a trash_path)
-    let mut file_cursor = files_coll
-        .find(doc! { "owner_id": user_id, "parent_id": folder_id, "deleted_at": { "$ne": bson::Bson::Null } })
-        .await?;
+    let children = doc! {
+        "owner_id": user_id,
+        "parent_id": folder_id,
+        "deleted_at": { "$ne": bson::Bson::Null },
+        "batch_delete_id": batch_id,
+    };
 
+    let mut file_cursor = files_coll.find(children.clone()).await?;
     while file_cursor.advance().await? {
         let file: File = file_cursor.deserialize_current()?;
+        let path =
+            resolve_storage_path(&state.db, user_id, username, Some(folder_id), &file.name).await?;
         if let Some(ref tp) = file.trash_path {
-            if let Ok(backend) = state.storage.get_backend(file.storage_id).await {
-                let _ = backend.restore_from_trash(tp, &file.storage_path).await;
+            let restored = match state.storage.get_backend(file.storage_id).await {
+                Ok(backend) => backend.restore_from_trash(tp, &path).await,
+                Err(e) => Err(e),
+            };
+            // Clearing the trash path now would orphan the blob for good, so
+            // the file stays in the trash, where it can be retried.
+            if let Err(e) = restored {
+                tracing::error!("Could not restore file {} from trash: {e}", file.id);
+                continue;
             }
         }
         files_coll
             .update_one(
                 doc! { "_id": file.id },
                 doc! { "$set": {
+                    "storage_path": &path,
                     "deleted_at": bson::Bson::Null,
                     "trash_path": bson::Bson::Null,
                     "batch_delete_id": bson::Bson::Null,
@@ -404,17 +423,17 @@ async fn restore_folder_recursive(
         }
     }
 
-    // Recurse into subfolders
-    let mut sf_cursor = folders_coll
-        .find(doc! { "owner_id": user_id, "parent_id": folder_id, "deleted_at": { "$ne": bson::Bson::Null } })
-        .await?;
+    let mut sf_cursor = folders_coll.find(children).await?;
     let mut subfolder_ids = Vec::new();
     while sf_cursor.advance().await? {
         let sf: Folder = sf_cursor.deserialize_current()?;
         subfolder_ids.push(sf.id);
     }
     for sf_id in subfolder_ids {
-        Box::pin(restore_folder_recursive(state, user_id, sf_id)).await?;
+        Box::pin(restore_folder_recursive(
+            state, user_id, username, sf_id, batch_id,
+        ))
+        .await?;
     }
 
     Ok(())
@@ -448,11 +467,36 @@ async fn restore_ancestor_chain(
         Box::pin(restore_ancestor_chain(state, user_id, parent_id)).await?;
     }
 
+    // Something else may have taken the name in the meantime.
+    let name = if check_name_conflict(
+        &state.db,
+        user_id,
+        folder.parent_id,
+        &folder.name,
+        None,
+        Some(folder_id),
+    )
+    .await?
+    {
+        suggest_name(
+            &state.db,
+            user_id,
+            folder.parent_id,
+            &folder.name,
+            None,
+            Some(folder_id),
+        )
+        .await?
+    } else {
+        folder.name
+    };
+
     // Now restore this folder (just the folder record, not its contents)
     folders_coll
         .update_one(
             doc! { "_id": folder_id },
             doc! { "$set": {
+                "name": name,
                 "deleted_at": bson::Bson::Null,
                 "batch_delete_id": bson::Bson::Null,
             }},
@@ -480,34 +524,7 @@ pub async fn permanently_delete(
         )
         .await?
     {
-        // Delete blob from trash
-        if let Ok(backend) = state.storage.get_backend(file.storage_id).await {
-            if let Some(ref tp) = file.trash_path {
-                let _ = backend.delete(tp).await;
-            }
-        }
-
-        // Delete all versions
-        let versions_coll = state.db.collection::<FileVersion>("file_versions");
-        let mut ver_cursor = versions_coll.find(doc! { "file_id": item_id }).await?;
-        while ver_cursor.advance().await? {
-            let ver: FileVersion = ver_cursor.deserialize_current()?;
-            if let Ok(backend) = state.storage.get_backend(file.storage_id).await {
-                let _ = backend.delete(&ver.storage_path).await;
-            }
-        }
-        versions_coll
-            .delete_many(doc! { "file_id": item_id })
-            .await?;
-
-        // Delete DB record
-        files_coll.delete_one(doc! { "_id": item_id }).await?;
-
-        // Update user's used bytes (quota released on permanent purge)
-        state
-            .auth
-            .update_user_bytes(user.id, -file.size_bytes)
-            .await?;
+        purge_files(&state, doc! { "_id": item_id }).await?;
 
         state
             .sync_log
@@ -565,54 +582,8 @@ async fn permanently_delete_folder_recursive(
     folder_id: ObjectId,
 ) -> Result<()> {
     let folders_coll = state.db.collection::<Folder>("folders");
-    let files_coll = state.db.collection::<File>("files");
-    let versions_coll = state.db.collection::<FileVersion>("file_versions");
 
-    // Permanently delete files in this folder
-    let mut cursor = files_coll
-        .find(doc! { "owner_id": user_id, "parent_id": folder_id })
-        .await?;
-
-    let mut total_size = 0i64;
-    let mut file_ids = Vec::new();
-    while cursor.advance().await? {
-        let file: File = cursor.deserialize_current()?;
-        if let Ok(backend) = state.storage.get_backend(file.storage_id).await {
-            if let Some(ref tp) = file.trash_path {
-                let _ = backend.delete(tp).await;
-            } else {
-                let _ = backend.delete(&file.storage_path).await;
-            }
-        }
-        total_size += file.size_bytes;
-        file_ids.push(file.id);
-
-        // Delete versions
-        let mut ver_cursor = versions_coll.find(doc! { "file_id": file.id }).await?;
-        while ver_cursor.advance().await? {
-            let ver: FileVersion = ver_cursor.deserialize_current()?;
-            if let Ok(backend) = state.storage.get_backend(file.storage_id).await {
-                let _ = backend.delete(&ver.storage_path).await;
-            }
-        }
-        versions_coll
-            .delete_many(doc! { "file_id": file.id })
-            .await?;
-    }
-
-    if !file_ids.is_empty() {
-        let file_bson_ids: Vec<bson::Bson> = file_ids
-            .iter()
-            .map(|id| bson::Bson::ObjectId(*id))
-            .collect();
-        files_coll
-            .delete_many(doc! { "_id": { "$in": &file_bson_ids } })
-            .await?;
-    }
-
-    if total_size > 0 {
-        state.auth.update_user_bytes(user_id, -total_size).await?;
-    }
+    purge_files(state, doc! { "owner_id": user_id, "parent_id": folder_id }).await?;
 
     // Recurse into subfolders
     let mut sf_cursor = folders_coll
@@ -639,57 +610,8 @@ pub async fn empty_trash(
     user: AuthUser,
     meta: crate::middleware::RequestMeta,
 ) -> Result<StatusCode> {
-    let files_coll = state.db.collection::<File>("files");
-    let folders_coll = state.db.collection::<Folder>("folders");
-    let versions_coll = state.db.collection::<FileVersion>("file_versions");
-
-    // Find all trashed files
-    let mut cursor = files_coll
-        .find(doc! { "owner_id": user.id, "deleted_at": { "$ne": bson::Bson::Null } })
-        .await?;
-
-    let mut total_size = 0i64;
-    let mut file_ids = Vec::new();
-    while cursor.advance().await? {
-        let file: File = cursor.deserialize_current()?;
-        if let Ok(backend) = state.storage.get_backend(file.storage_id).await {
-            if let Some(ref tp) = file.trash_path {
-                let _ = backend.delete(tp).await;
-            }
-        }
-        total_size += file.size_bytes;
-        file_ids.push(file.id);
-
-        // Delete versions
-        versions_coll
-            .delete_many(doc! { "file_id": file.id })
-            .await?;
-    }
-
-    // Count trashed folders before deletion so the summary event is accurate.
-    let trashed_folders = folders_coll
-        .count_documents(doc! { "owner_id": user.id, "deleted_at": { "$ne": bson::Bson::Null } })
-        .await
-        .unwrap_or(0);
-
-    let files_purged = file_ids.len() as u64;
-
-    // Delete all trashed file records
-    files_coll
-        .delete_many(doc! { "owner_id": user.id, "deleted_at": { "$ne": bson::Bson::Null } })
-        .await?;
-
-    // Delete all trashed folder records
-    folders_coll
-        .delete_many(doc! { "owner_id": user.id, "deleted_at": { "$ne": bson::Bson::Null } })
-        .await?;
-
-    // Update quota
-    if total_size > 0 {
-        state.auth.update_user_bytes(user.id, -total_size).await?;
-    }
-
-    let total = (files_purged + trashed_folders) as u32;
+    let (files, folders) = purge_trash(&state, doc! { "owner_id": user.id }).await?;
+    let total = (files.count + folders) as u32;
     if total > 0 {
         state
             .sync_log

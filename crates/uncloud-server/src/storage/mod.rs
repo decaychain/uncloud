@@ -79,6 +79,15 @@ pub trait StorageBackend: Send + Sync {
     /// Copy the current blob to a version archive path, leaving the original in place.
     async fn archive_version(&self, current: &str, version: &str) -> Result<()>;
 
+    /// Copy a blob within the backend, leaving the source in place.
+    async fn copy(&self, from: &str, to: &str) -> Result<()> {
+        self.archive_version(from, to).await
+    }
+
+    /// Join temp files, in the given order, into a new one. Returns its path
+    /// and the SHA-256 of its content; the parts are left for the caller.
+    async fn concat_temps(&self, parts: &[String]) -> Result<(String, String)>;
+
     /// Move a file blob into the trash directory.
     async fn move_to_trash(&self, current: &str, trash: &str) -> Result<()>;
 
@@ -90,6 +99,33 @@ pub trait StorageBackend: Send + Sync {
     /// `""` means the entire backend. Returned paths are relative to the
     /// backend root.
     async fn scan(&self, prefix: &str) -> Result<Vec<ScanEntry>>;
+}
+
+/// `concat_temps` for backends whose temp files live on the local disk.
+async fn concat_local_files(
+    parts: &[std::path::PathBuf],
+    target: &std::path::Path,
+) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    use tokio::io::AsyncWriteExt;
+
+    let failed = |e: std::io::Error| AppError::Storage(format!("Failed to join temp files: {e}"));
+    let mut output = tokio::fs::File::create(target).await.map_err(failed)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    for part in parts {
+        let mut input = tokio::fs::File::open(part).await.map_err(failed)?;
+        loop {
+            let n = input.read(&mut buf).await.map_err(failed)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            output.write_all(&buf[..n]).await.map_err(failed)?;
+        }
+    }
+    output.sync_all().await.map_err(failed)?;
+    Ok(hex::encode(hasher.finalize()))
 }
 
 pub use local::LocalStorage;

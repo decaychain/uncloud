@@ -1,0 +1,462 @@
+//! Trash, versions, moves and purges must neither lose nor overwrite content.
+
+mod common;
+
+use axum::http::StatusCode;
+use common::TestApp;
+use mongodb::bson::{doc, oid::ObjectId, Document};
+use serde_json::{json, Value};
+
+async fn folder(app: &TestApp, name: &str, parent: Option<&str>) -> String {
+    let res = app
+        .server
+        .post("/api/folders")
+        .json(&json!({ "name": name, "parent_id": parent }))
+        .await;
+    res.assert_status(StatusCode::CREATED);
+    res.json::<Value>()["id"].as_str().unwrap().to_string()
+}
+
+async fn upload(app: &TestApp, name: &str, content: &str, parent: Option<&str>) -> String {
+    let file = match parent {
+        Some(parent) => {
+            app.upload_to_folder(name, content.as_bytes(), "text/plain", parent)
+                .await
+        }
+        None => app.upload(name, content.as_bytes(), "text/plain").await,
+    };
+    file["id"].as_str().expect("file id").to_string()
+}
+
+async fn replace(app: &TestApp, id: &str, content: &str) {
+    use axum_test::multipart::{MultipartForm, Part};
+    app.server
+        .post(&format!("/api/files/{id}/content"))
+        .multipart(MultipartForm::new().add_part(
+            "file",
+            Part::bytes(content.as_bytes().to_vec()).file_name("f"),
+        ))
+        .await
+        .assert_status_ok();
+}
+
+async fn content(app: &TestApp, id: &str) -> String {
+    let res = app.server.get(&format!("/api/files/{id}/download")).await;
+    res.assert_status_ok();
+    res.text()
+}
+
+async fn delete(app: &TestApp, path: &str) {
+    app.server
+        .delete(path)
+        .await
+        .assert_status(StatusCode::NO_CONTENT);
+}
+
+async fn restore(app: &TestApp, id: &str, body: Value) -> StatusCode {
+    app.server
+        .post(&format!("/api/trash/{id}/restore"))
+        .json(&body)
+        .await
+        .status_code()
+}
+
+async fn trash_names(app: &TestApp) -> Vec<String> {
+    let mut names: Vec<String> = app
+        .server
+        .get("/api/trash")
+        .await
+        .json::<Vec<Value>>()
+        .iter()
+        .map(|item| item["name"].as_str().unwrap().to_string())
+        .collect();
+    names.sort();
+    names
+}
+
+async fn used_bytes(app: &TestApp) -> i64 {
+    app.server.get("/api/auth/me").await.json::<Value>()["used_bytes"]
+        .as_i64()
+        .unwrap()
+}
+
+fn files_on_disk(dir: &std::path::Path) -> Vec<String> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            found.extend(files_on_disk(&path));
+        } else {
+            found.push(path.display().to_string());
+        }
+    }
+    found
+}
+
+// ── Restoring ────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn restoring_a_renamed_folder_leaves_its_replacement_alone() {
+    let app = TestApp::new().await;
+    app.register_and_login("alice").await;
+    let old = folder(&app, "docs", None).await;
+    let old_file = upload(&app, "a.txt", "old", Some(&old)).await;
+    delete(&app, &format!("/api/folders/{old}")).await;
+
+    let new = folder(&app, "docs", None).await;
+    let new_file = upload(&app, "a.txt", "new", Some(&new)).await;
+
+    assert_eq!(restore(&app, &old, json!({})).await, StatusCode::CONFLICT);
+    assert_eq!(
+        restore(&app, &old, json!({ "name": "docs (1)" })).await,
+        StatusCode::OK
+    );
+
+    assert_eq!(content(&app, &new_file).await, "new");
+    assert_eq!(content(&app, &old_file).await, "old");
+}
+
+#[tokio::test]
+async fn restoring_a_file_follows_its_renamed_folder() {
+    let app = TestApp::new().await;
+    app.register_and_login("alice").await;
+    let first = folder(&app, "first", None).await;
+    let trashed = upload(&app, "a.txt", "trashed", Some(&first)).await;
+    delete(&app, &format!("/api/files/{trashed}")).await;
+
+    app.server
+        .put(&format!("/api/folders/{first}"))
+        .json(&json!({ "name": "second" }))
+        .await
+        .assert_status_ok();
+    let other = folder(&app, "first", None).await;
+    let live = upload(&app, "a.txt", "live", Some(&other)).await;
+
+    assert_eq!(restore(&app, &trashed, json!({})).await, StatusCode::OK);
+    assert_eq!(content(&app, &live).await, "live");
+    assert_eq!(content(&app, &trashed).await, "trashed");
+}
+
+#[tokio::test]
+async fn restoring_a_folder_skips_items_trashed_before_it() {
+    let app = TestApp::new().await;
+    app.register_and_login("alice").await;
+    let docs = folder(&app, "docs", None).await;
+    let earlier = upload(&app, "a.txt", "earlier", Some(&docs)).await;
+    delete(&app, &format!("/api/files/{earlier}")).await;
+    let current = upload(&app, "a.txt", "current", Some(&docs)).await;
+    delete(&app, &format!("/api/folders/{docs}")).await;
+
+    assert_eq!(restore(&app, &docs, json!({})).await, StatusCode::OK);
+    assert_eq!(content(&app, &current).await, "current");
+    assert_eq!(trash_names(&app).await, ["a.txt"]);
+
+    assert_eq!(
+        restore(&app, &earlier, json!({ "name": "b.txt" })).await,
+        StatusCode::OK
+    );
+    assert_eq!(content(&app, &earlier).await, "earlier");
+    assert_eq!(content(&app, &current).await, "current");
+}
+
+#[tokio::test]
+async fn restoring_a_file_revives_its_folder_next_to_a_namesake() {
+    let app = TestApp::new().await;
+    app.register_and_login("alice").await;
+    let old = folder(&app, "docs", None).await;
+    let old_file = upload(&app, "a.txt", "old", Some(&old)).await;
+    delete(&app, &format!("/api/folders/{old}")).await;
+    let new = folder(&app, "docs", None).await;
+    let new_file = upload(&app, "a.txt", "new", Some(&new)).await;
+
+    assert_eq!(restore(&app, &old_file, json!({})).await, StatusCode::OK);
+    assert_eq!(content(&app, &old_file).await, "old");
+    assert_eq!(content(&app, &new_file).await, "new");
+}
+
+#[tokio::test]
+async fn same_name_deleted_twice_within_a_second_keeps_both() {
+    let app = TestApp::new().await;
+    app.register_and_login("alice").await;
+    let mut ids = Vec::new();
+    for text in ["one", "two", "three"] {
+        let id = upload(&app, "same.txt", text, None).await;
+        delete(&app, &format!("/api/files/{id}")).await;
+        ids.push((id, text));
+    }
+    for (index, (id, text)) in ids.iter().enumerate() {
+        let name = json!({ "name": format!("{index}.txt") });
+        assert_eq!(restore(&app, id, name).await, StatusCode::OK);
+        assert_eq!(content(&app, id).await, *text);
+    }
+}
+
+#[tokio::test]
+async fn a_file_without_its_blob_can_be_deleted_and_purged() {
+    let app = TestApp::new().await;
+    app.register_and_login("alice").await;
+    let id = upload(&app, "gone.txt", "x", None).await;
+    std::fs::remove_file(app.storage_path().join("alice/gone.txt")).unwrap();
+    delete(&app, &format!("/api/files/{id}")).await;
+    assert_eq!(trash_names(&app).await, ["gone.txt"]);
+
+    let successor = upload(&app, "gone.txt", "new", None).await;
+    delete(&app, "/api/trash").await;
+    assert_eq!(content(&app, &successor).await, "new");
+}
+
+// ── Versions ─────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_restored_version_stays_available() {
+    let app = TestApp::new().await;
+    app.register_and_login("alice").await;
+    let id = upload(&app, "v.txt", "one", None).await;
+    // All within the same second: archived paths must still differ.
+    replace(&app, &id, "two").await;
+    replace(&app, &id, "three").await;
+
+    let versions_url = format!("/api/files/{id}/versions");
+    let versions: Vec<Value> = app.server.get(&versions_url).await.json();
+    let first = versions
+        .iter()
+        .find(|v| v["version"] == 1)
+        .expect("version 1")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    for _ in 0..2 {
+        app.server
+            .post(&format!("{versions_url}/{first}/restore"))
+            .await
+            .assert_status_ok();
+        assert_eq!(content(&app, &id).await, "one");
+    }
+
+    let versions: Vec<Value> = app.server.get(&versions_url).await.json();
+    let mut contents = Vec::new();
+    for version in &versions {
+        let version_id = version["id"].as_str().unwrap();
+        let res = app
+            .server
+            .get(&format!("{versions_url}/{version_id}"))
+            .await;
+        res.assert_status_ok();
+        contents.push(res.text());
+    }
+    contents.sort();
+    assert_eq!(contents, ["one", "one", "three", "two"]);
+}
+
+// ── Purging ──────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn emptying_the_trash_frees_blobs_versions_and_quota() {
+    let app = TestApp::new().await;
+    app.register_and_login("alice").await;
+    let id = upload(&app, "v.txt", "one", None).await;
+    replace(&app, &id, "three").await;
+    assert_eq!(used_bytes(&app).await, 5);
+    delete(&app, &format!("/api/files/{id}")).await;
+    assert_eq!(used_bytes(&app).await, 5, "trash still counts");
+
+    delete(&app, "/api/trash").await;
+    assert_eq!(used_bytes(&app).await, 0);
+    assert_eq!(
+        files_on_disk(&app.storage_path().join("alice")),
+        Vec::<String>::new()
+    );
+}
+
+#[tokio::test]
+async fn deleting_a_user_removes_blobs_and_credentials() {
+    let app = TestApp::new().await;
+    let user = app.register_and_login("bob").await;
+    upload(&app, "private.txt", "secret", None).await;
+    app.server
+        .post("/api/v1/auth/tokens")
+        .json(&json!({ "name": "t" }))
+        .await;
+    app.create_admin_and_login("boss", "password123!").await;
+    upload(&app, "kept.txt", "kept", None).await;
+
+    let id = user["id"].as_str().unwrap();
+    delete(&app, &format!("/api/admin/users/{id}")).await;
+
+    assert!(files_on_disk(&app.storage_path().join("bob")).is_empty());
+    assert_eq!(files_on_disk(&app.storage_path().join("boss")).len(), 1);
+    let id = ObjectId::parse_str(id).unwrap();
+    for (collection, field) in [
+        ("files", "owner_id"),
+        ("api_tokens", "user_id"),
+        ("users", "_id"),
+    ] {
+        let left = app
+            .db
+            .collection::<Document>(collection)
+            .count_documents(doc! { field: id })
+            .await
+            .unwrap();
+        assert_eq!(left, 0, "{collection}");
+    }
+}
+
+// ── Folder tree ──────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_folder_cannot_be_moved_or_copied_into_itself() {
+    let app = TestApp::new().await;
+    app.register_and_login("alice").await;
+    let a = folder(&app, "a", None).await;
+    let b = folder(&app, "b", Some(&a)).await;
+    let c = folder(&app, "c", Some(&b)).await;
+
+    for target in [&a, &b, &c] {
+        app.server
+            .put(&format!("/api/folders/{a}"))
+            .json(&json!({ "parent_id": target }))
+            .await
+            .assert_status(StatusCode::BAD_REQUEST);
+        app.server
+            .post(&format!("/api/folders/{a}/copy"))
+            .json(&json!({ "parent_id": target, "name": "copy" }))
+            .await
+            .assert_status(StatusCode::BAD_REQUEST);
+    }
+    app.server
+        .put(&format!("/api/folders/{c}"))
+        .json(&json!({ "parent_id": a }))
+        .await
+        .assert_status_ok();
+}
+
+#[tokio::test]
+async fn folder_copy_is_deep_and_respects_the_quota() {
+    let app = TestApp::new().await;
+    let user = app.register_and_login("alice").await;
+    let a = folder(&app, "a", None).await;
+    let b = folder(&app, "b", Some(&a)).await;
+    upload(&app, "deep.txt", "deep", Some(&b)).await;
+
+    let copy = json!({ "parent_id": "", "name": "copy" });
+    app.server
+        .post(&format!("/api/folders/{a}/copy"))
+        .json(&copy)
+        .await
+        .assert_status(StatusCode::CREATED);
+    assert_eq!(used_bytes(&app).await, 8);
+    assert_eq!(
+        std::fs::read(app.storage_path().join("alice/copy/b/deep.txt")).unwrap(),
+        b"deep"
+    );
+
+    let id = ObjectId::parse_str(user["id"].as_str().unwrap()).unwrap();
+    app.db
+        .collection::<Document>("users")
+        .update_one(
+            doc! { "_id": id },
+            doc! { "$set": { "quota_bytes": 10_i64 } },
+        )
+        .await
+        .unwrap();
+    app.server
+        .post(&format!("/api/folders/{a}/copy"))
+        .json(&json!({ "parent_id": "", "name": "copy 2" }))
+        .await
+        .assert_status(StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn names_cannot_point_outside_their_folder() {
+    let app = TestApp::new().await;
+    app.register_and_login("alice").await;
+    let docs = folder(&app, "docs", None).await;
+    let file = upload(&app, "a.txt", "a", None).await;
+
+    for name in ["..", ".", "", "a/b"] {
+        app.server
+            .post("/api/folders")
+            .json(&json!({ "name": name }))
+            .await
+            .assert_status(StatusCode::BAD_REQUEST);
+        for url in [format!("/api/folders/{docs}"), format!("/api/files/{file}")] {
+            app.server
+                .put(&url)
+                .json(&json!({ "name": name }))
+                .await
+                .assert_status(StatusCode::BAD_REQUEST);
+        }
+    }
+}
+
+// ── Shared folders ───────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn editing_a_shared_file_charges_its_owner() {
+    let app = TestApp::new().await;
+    app.register("bob", "bob@example.com", "password123!").await;
+    app.register_and_login("alice").await;
+    let shared = folder(&app, "shared", None).await;
+    let id = upload(&app, "a.txt", "1", Some(&shared)).await;
+    app.server
+        .post("/api/folder-shares")
+        .json(&json!({
+            "folder_id": shared,
+            "grantee_username": "bob",
+            "permission": "read_write",
+        }))
+        .await
+        .assert_status_success();
+
+    app.login("bob", "password123!").await;
+    replace(&app, &id, "12345").await;
+    assert_eq!(used_bytes(&app).await, 0);
+    app.login("alice", "password123!").await;
+    assert_eq!(used_bytes(&app).await, 5);
+}
+
+// ── Chunked uploads ──────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn chunked_upload_enforces_order_and_size() {
+    let app = TestApp::new().await;
+    app.register_and_login("alice").await;
+    let init: Value = app
+        .server
+        .post("/api/uploads/init")
+        .json(&json!({ "filename": "c.bin", "size": 10, "chunk_size": 4 }))
+        .await
+        .json();
+    let base = format!("/api/uploads/{}", init["upload_id"].as_str().unwrap());
+    let send = |index: i32, body: &'static [u8]| {
+        let request = app
+            .server
+            .post(&format!("{base}/chunk?index={index}"))
+            .bytes(body.into());
+        async move { request.await.status_code() }
+    };
+
+    assert_eq!(send(-1, b"aaaa").await, StatusCode::BAD_REQUEST);
+    assert_eq!(send(3, b"aaaa").await, StatusCode::BAD_REQUEST);
+    assert_eq!(send(0, b"aaaaaaaaaaaa").await, StatusCode::BAD_REQUEST);
+    assert_eq!(send(1, b"bbbb").await, StatusCode::CONFLICT);
+    assert_eq!(send(0, b"aaaa").await, StatusCode::OK);
+    assert_eq!(send(0, b"aaaa").await, StatusCode::OK, "resend is harmless");
+    assert_eq!(send(1, b"bbbb").await, StatusCode::OK);
+    assert_eq!(send(2, b"cc").await, StatusCode::OK);
+
+    let file: Value = app.server.post(&format!("{base}/complete")).await.json();
+    assert_eq!(
+        content(&app, file["id"].as_str().unwrap()).await,
+        "aaaabbbbcc"
+    );
+
+    for bad in [json!(0), json!(-4), json!(i64::MAX)] {
+        app.server
+            .post("/api/uploads/init")
+            .json(&json!({ "filename": "c2.bin", "size": 10, "chunk_size": bad }))
+            .await
+            .assert_status(StatusCode::BAD_REQUEST);
+    }
+}

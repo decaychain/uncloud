@@ -316,3 +316,38 @@ async fn tofu_pins_host_key_and_subsequent_connect_validates() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+#[ignore]
+async fn temps_are_joined_in_order() {
+    use sha2::{Digest, Sha256};
+
+    let (_sftp, port) = start_sftp_password().await;
+    let db = mongo_db("uncloud_sftp_test_join").await;
+    let storage = SftpStorage::new(
+        &make_password_config(port),
+        Default::default(),
+        db,
+        ObjectId::new(),
+    )
+    .await
+    .unwrap();
+
+    // Larger than the copy buffer, so the loop runs more than once.
+    let contents = [vec![b'a'; 150_000], b"middle".to_vec(), vec![b'z'; 70_000]];
+    let mut parts = Vec::new();
+    for content in &contents {
+        let part = storage.create_temp().await.unwrap();
+        storage.append_temp(&part, content).await.unwrap();
+        parts.push(part);
+    }
+    let (joined, checksum) = storage.concat_temps(&parts).await.unwrap();
+    storage.finalize_temp(&joined, "joined.bin").await.unwrap();
+
+    let expected = contents.concat();
+    let mut reader = storage.read("joined.bin").await.unwrap();
+    let mut stored = Vec::new();
+    reader.read_to_end(&mut stored).await.unwrap();
+    assert!(stored == expected);
+    assert_eq!(checksum, hex::encode(Sha256::digest(&expected)));
+}

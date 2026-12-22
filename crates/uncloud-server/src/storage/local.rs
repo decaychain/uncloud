@@ -224,6 +224,21 @@ impl StorageBackend for LocalStorage {
         Ok(())
     }
 
+    async fn concat_temps(&self, parts: &[String]) -> Result<(String, String)> {
+        let joined = self.create_temp().await?;
+        let sources: Vec<PathBuf> = parts
+            .iter()
+            .map(|part| self.resolve_temp_path(part))
+            .collect();
+        match super::concat_local_files(&sources, &self.resolve_temp_path(&joined)).await {
+            Ok(checksum) => Ok((joined, checksum)),
+            Err(e) => {
+                let _ = self.abort_temp(&joined).await;
+                Err(e)
+            }
+        }
+    }
+
     async fn move_to_trash(&self, current: &str, trash: &str) -> Result<()> {
         self.rename(current, trash).await
     }

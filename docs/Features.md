@@ -34,6 +34,8 @@ Deletes are soft. Files and folders go to trash and can be recovered. Auto-purge
 - **API**: `GET /api/trash` (list), `POST /api/trash/{id}/restore`, `DELETE /api/trash/{id}` (permanent), `DELETE /api/trash` (empty all)
 - **Frontend**: `trash.rs` component accessible from the sidebar; shows deleted files with original path and deletion date; Restore / Permanently Delete actions
 - **Auto-purge**: background `tokio::spawn` task in `main.rs` checks hourly and purges trashed files older than `versioning.trash_retention_days`; also cleans up associated versions and updates user byte quotas
+- **Restore**: files return to the current location of their folder, even if it was renamed or moved since. Restoring a folder brings back what was deleted together with it; items trashed earlier on their own stay in the trash
+- **Purging**: `services/purge.rs` is the one place that removes files for good (blob, versions, thumbnail, rows, quota). Deleting a user account, or an expired demo account, purges their files, credentials, mail and finance data as well; tasks and shopping lists are kept because other members may use them
 - **Config**: `versioning.trash_retention_days` (default 30, 0 = never auto-purge), `versioning.max_versions` (default 50)
 
 ## Post-Upload Processing Pipeline

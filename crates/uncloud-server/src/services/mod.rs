@@ -2,6 +2,7 @@ pub mod auth;
 pub mod events;
 pub mod mail;
 pub mod mail_blob;
+pub mod purge;
 pub mod rescan;
 pub mod search;
 pub mod secrets;
