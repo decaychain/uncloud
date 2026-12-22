@@ -122,12 +122,11 @@ impl StorageBackend for LocalStorage {
 
     async fn delete(&self, path: &str) -> Result<()> {
         let full_path = self.resolve_path(path);
-        if full_path.exists() {
-            fs::remove_file(&full_path)
-                .await
-                .map_err(|e| AppError::Storage(format!("Failed to delete file: {}", e)))?;
+        match fs::remove_file(&full_path).await {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(AppError::Storage(format!("Failed to delete file: {e}"))),
         }
-        Ok(())
     }
 
     async fn exists(&self, path: &str) -> Result<bool> {
@@ -249,7 +248,10 @@ impl StorageBackend for LocalStorage {
 
     async fn scan(&self, prefix: &str) -> Result<Vec<ScanEntry>> {
         let root = self.resolve_path(prefix);
-        if !root.exists() {
+        if !root
+            .try_exists()
+            .map_err(|e| AppError::Storage(e.to_string()))?
+        {
             return Ok(Vec::new());
         }
         let mut out = Vec::new();
@@ -279,7 +281,11 @@ impl StorageBackend for LocalStorage {
                 };
                 let meta = match entry.metadata().await {
                     Ok(m) => m,
-                    Err(_) => continue, // skip unreadable entries
+                    Err(e) => {
+                        return Err(AppError::Storage(format!(
+                            "Failed to inspect {child_rel}: {e}"
+                        )))
+                    }
                 };
                 if meta.is_dir() {
                     out.push(ScanEntry {

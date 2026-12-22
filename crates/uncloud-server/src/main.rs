@@ -10,7 +10,7 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 use chrono::Utc;
 use mongodb::bson::{self, doc};
 use uncloud_server::models::{File, FileVersion, UserRole, UserStatus};
-use uncloud_server::services::purge::{purge_trash, purge_user};
+use uncloud_server::services::purge::{purge_trash, retain_user};
 
 use uncloud_server::{
     config::Config,
@@ -650,7 +650,7 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // Spawn demo account purge background task
+    // Spawn demo account expiry background task
     if config.auth.registration == uncloud_server::config::RegistrationMode::Demo {
         let state = state.clone();
         tokio::spawn(async move {
@@ -660,14 +660,14 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
                 let expired = match state.auth.expired_demo_accounts().await {
                     Ok(ids) => ids,
                     Err(e) => {
-                        tracing::error!("Demo account purge error: {}", e);
+                        tracing::error!("Demo account expiry error: {}", e);
                         continue;
                     }
                 };
                 for user_id in expired {
-                    match purge_user(&state, user_id).await {
-                        Ok(()) => tracing::info!("Purged expired demo account {}", user_id),
-                        Err(e) => tracing::error!("Demo account purge error: {}", e),
+                    match retain_user(&state, user_id).await {
+                        Ok(()) => tracing::info!("Disabled expired demo account {}", user_id),
+                        Err(e) => tracing::error!("Demo account expiry error: {}", e),
                     }
                 }
             }

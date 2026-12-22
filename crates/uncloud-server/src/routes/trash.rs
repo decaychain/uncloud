@@ -14,7 +14,7 @@ use crate::error::{AppError, Result};
 use crate::middleware::AuthUser;
 use crate::models::{File, Folder};
 use crate::routes::files::{check_name_conflict, resolve_storage_path, validate_name};
-use crate::services::purge::{purge_files, purge_trash};
+use crate::services::purge::{lock_trash, purge_files, purge_trash};
 use crate::AppState;
 use uncloud_common::TrashItemResponse;
 
@@ -166,6 +166,7 @@ pub async fn restore_from_trash(
     Path(id): Path<String>,
     body: Option<Json<RestoreRequest>>,
 ) -> Result<axum::response::Response> {
+    let _guard = lock_trash(&state, user.id).await?;
     let item_id =
         ObjectId::parse_str(&id).map_err(|_| AppError::BadRequest("Invalid ID".to_string()))?;
 
@@ -513,6 +514,7 @@ pub async fn permanently_delete(
     meta: crate::middleware::RequestMeta,
     Path(id): Path<String>,
 ) -> Result<StatusCode> {
+    let _guard = lock_trash(&state, user.id).await?;
     let item_id =
         ObjectId::parse_str(&id).map_err(|_| AppError::BadRequest("Invalid ID".to_string()))?;
 
@@ -524,7 +526,11 @@ pub async fn permanently_delete(
         )
         .await?
     {
-        purge_files(&state, doc! { "_id": item_id }).await?;
+        purge_files(
+            &state,
+            doc! { "_id": item_id, "owner_id": user.id, "deleted_at": { "$ne": bson::Bson::Null } },
+        )
+        .await?;
 
         state
             .sync_log

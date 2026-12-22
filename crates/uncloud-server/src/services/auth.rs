@@ -320,13 +320,14 @@ impl AuthService {
         Ok((user, session))
     }
 
-    /// Demo accounts older than `demo_ttl_hours`, due for removal.
+    /// Demo accounts older than `demo_ttl_hours`, due to be disabled.
     pub async fn expired_demo_accounts(&self) -> Result<Vec<ObjectId>> {
         let cutoff = Utc::now() - chrono::Duration::hours(self.config.demo_ttl_hours as i64);
         let mut cursor = self
             .users
             .find(doc! {
                 "demo": true,
+                "deletion_pending": { "$ne": true },
                 "created_at": { "$lt": mongodb::bson::DateTime::from_chrono(cutoff) },
             })
             .await?;
@@ -783,15 +784,21 @@ impl AuthService {
     async fn set_user_status(&self, user_id: ObjectId, status: UserStatus) -> Result<()> {
         let status_str =
             serde_json::to_value(status).map_err(|e| AppError::Internal(e.to_string()))?;
-        self.users
+        let result = self
+            .users
             .update_one(
-                doc! { "_id": user_id },
+                doc! { "_id": user_id, "deletion_pending": { "$ne": true } },
                 doc! { "$set": {
                     "status": status_str.as_str().unwrap_or("active"),
                     "updated_at": mongodb::bson::DateTime::now(),
                 }},
             )
             .await?;
+        if result.matched_count == 0 {
+            return Err(AppError::Conflict(
+                "Account missing or pending deletion".into(),
+            ));
+        }
         Ok(())
     }
 

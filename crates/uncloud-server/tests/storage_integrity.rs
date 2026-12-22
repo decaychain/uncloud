@@ -270,7 +270,7 @@ async fn emptying_the_trash_frees_blobs_versions_and_quota() {
 }
 
 #[tokio::test]
-async fn deleting_a_user_removes_blobs_and_credentials() {
+async fn deleting_a_user_retains_files_until_explicit_admin_purge() {
     let app = TestApp::new().await;
     let user = app.register_and_login("bob").await;
     upload(&app, "private.txt", "secret", None).await;
@@ -282,7 +282,55 @@ async fn deleting_a_user_removes_blobs_and_credentials() {
     upload(&app, "kept.txt", "kept", None).await;
 
     let id = user["id"].as_str().unwrap();
-    delete(&app, &format!("/api/admin/users/{id}")).await;
+    let path = format!("/api/admin/users/{id}");
+    let purge = format!("{path}/purge");
+    app.server
+        .delete(&purge)
+        .await
+        .assert_status(StatusCode::CONFLICT);
+    delete(&app, &path).await;
+    delete(&app, &path).await;
+    let users = app.db.collection::<Document>("users");
+    let filter = doc! { "_id": ObjectId::parse_str(id).unwrap() };
+    let retained = users.find_one(filter.clone()).await.unwrap().unwrap();
+    assert_eq!(retained.get_str("status").unwrap(), "disabled");
+    assert!(retained.get_bool("deletion_pending").unwrap());
+    assert_eq!(
+        std::fs::read(app.storage_path().join("bob/private.txt")).unwrap(),
+        b"secret"
+    );
+    for action in ["enable", "approve"] {
+        app.server
+            .post(&format!("{path}/{action}"))
+            .await
+            .assert_status(StatusCode::CONFLICT);
+    }
+    assert_eq!(
+        app.db
+            .collection::<Document>("api_tokens")
+            .count_documents(doc! { "user_id": ObjectId::parse_str(id).unwrap() })
+            .await
+            .unwrap(),
+        0
+    );
+
+    // A storage error must preserve both the owner and the file row for retry.
+    let blob = app.storage_path().join("bob/private.txt");
+    std::fs::rename(&blob, blob.with_extension("bak")).unwrap();
+    std::fs::create_dir(&blob).unwrap();
+    assert!(!app.server.delete(&purge).await.status_code().is_success());
+    assert!(users.find_one(filter).await.unwrap().is_some());
+    std::fs::remove_dir(&blob).unwrap();
+    std::fs::rename(blob.with_extension("bak"), &blob).unwrap();
+    let orphan = app.storage_path().join("bob/untracked.txt");
+    std::fs::write(&orphan, b"untracked").unwrap();
+    app.server
+        .delete(&purge)
+        .await
+        .assert_status(StatusCode::CONFLICT);
+    assert_eq!(std::fs::read(&orphan).unwrap(), b"untracked");
+    std::fs::remove_file(orphan).unwrap();
+    delete(&app, &purge).await;
 
     assert!(files_on_disk(&app.storage_path().join("bob")).is_empty());
     assert_eq!(files_on_disk(&app.storage_path().join("boss")).len(), 1);
@@ -300,6 +348,48 @@ async fn deleting_a_user_removes_blobs_and_credentials() {
             .unwrap();
         assert_eq!(left, 0, "{collection}");
     }
+}
+
+#[tokio::test]
+async fn expired_demo_retains_trash_and_username() {
+    use uncloud_server::services::purge::{purge_trash, retain_user};
+    let app = TestApp::with_registration(uncloud_server::config::RegistrationMode::Demo).await;
+    let demo = app.server.post("/api/auth/demo").await.json::<Value>();
+    let id = ObjectId::parse_str(demo["id"].as_str().unwrap()).unwrap();
+    let file = upload(&app, "keep.txt", "retained", None).await;
+    delete(&app, &format!("/api/files/{file}")).await;
+    app.db
+        .collection::<Document>("users")
+        .update_one(
+            doc! { "_id": id },
+            doc! { "$set": { "created_at": mongodb::bson::DateTime::from_millis(0) } },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        app.state.auth.expired_demo_accounts().await.unwrap(),
+        vec![id]
+    );
+    retain_user(&app.state, id).await.unwrap();
+    assert!(app
+        .state
+        .auth
+        .expired_demo_accounts()
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(purge_trash(&app.state, doc! {}).await.unwrap().0.count, 0);
+    let row = app
+        .db
+        .collection::<Document>("files")
+        .find_one(doc! { "owner_id": id })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        std::fs::read(app.storage_path().join(row.get_str("trash_path").unwrap())).unwrap(),
+        b"retained"
+    );
 }
 
 // ── Folder tree ──────────────────────────────────────────────────────────────

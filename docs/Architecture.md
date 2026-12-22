@@ -518,7 +518,8 @@ All authenticated routes are mounted under both `/api/...` and `/api/v1/...`. Th
 | `/api/admin/rescan-jobs/{id}` | GET | Rescan job status |
 | `/api/admin/rescan-jobs/{id}/cancel` | POST | Cancel rescan job |
 | `/api/admin/users` | GET/POST | List/create users |
-| `/api/admin/users/{id}` | PUT/DELETE | Update/delete user |
+| `/api/admin/users/{id}` | PUT/DELETE | Update user or disable indefinitely and retain files |
+| `/api/admin/users/{id}/purge` | DELETE | Permanently remove a previously deleted account and data (admin only) |
 | `/api/admin/users/{id}/approve` | POST | Approve pending user |
 | `/api/admin/users/{id}/disable` | POST | Disable user account |
 | `/api/admin/users/{id}/enable` | POST | Re-enable user account |
@@ -611,7 +612,7 @@ auth:
   # registration mode: open | approval | invite_only | disabled | demo
   registration: open
   # demo_quota_bytes: 52428800     # 50MB quota for demo accounts
-  # demo_ttl_hours: 24             # auto-purge demo accounts after N hours
+  # demo_ttl_hours: 24             # disable demo accounts after N hours
 
 uploads:
   max_chunk_size: 10485760         # 10MB

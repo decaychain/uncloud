@@ -35,7 +35,7 @@ Deletes are soft. Files and folders go to trash and can be recovered. Auto-purge
 - **Frontend**: `trash.rs` component accessible from the sidebar; shows deleted files with original path and deletion date; Restore / Permanently Delete actions
 - **Auto-purge**: background `tokio::spawn` task in `main.rs` checks hourly and purges trashed files older than `versioning.trash_retention_days`; also cleans up associated versions and updates user byte quotas
 - **Restore**: files return to the current location of their folder, even if it was renamed or moved since. Restoring a folder brings back what was deleted together with it; items trashed earlier on their own stay in the trash
-- **Purging**: `services/purge.rs` is the one place that removes files for good (blob, versions, thumbnail, rows, quota). Deleting a user account, or an expired demo account, purges their files, credentials, mail and finance data as well; tasks and shopping lists are kept because other members may use them
+- **Purging**: `services/purge.rs` is the one place that removes files for good (blob, versions, thumbnail, rows, quota). Deleting an account or expiring a demo revokes access and shares. The account stays disabled, reserving its username and retaining files, trash and versions indefinitely. Use Disable for temporary suspensions. Only a separate administrator action permanently removes a deleted account, files, mail and finance data. Shared tasks and shopping lists remain. A failed purge can partially remove data and must be retried after resolving storage errors.
 - **Config**: `versioning.trash_retention_days` (default 30, 0 = never auto-purge), `versioning.max_versions` (default 50)
 
 ## Post-Upload Processing Pipeline
@@ -162,7 +162,7 @@ Configurable registration policy + invite-only sign-up.
   - `approval` — anyone can register; account is `pending` until an admin approves it
   - `invite_only` — only users with an invite token can register
   - `disabled` — no public registration (admin can still create users)
-  - `demo` — adds a "Try Demo" button that mints ephemeral accounts (auto-purged after `auth.demo_ttl_hours`)
+  - `demo` — adds a "Try Demo" button that mints ephemeral accounts (disabled after `auth.demo_ttl_hours`)
 - **DB**: `invites` collection with `{ token, comment, role, expires_at, used, used_by }`
 - **API**:
   - `GET /api/auth/server-info` — public; returns registration mode (used by login UI)

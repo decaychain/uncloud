@@ -697,6 +697,7 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/admin/users", post(users::create_user))
         .route("/admin/users/{id}", put(users::update_user))
         .route("/admin/users/{id}", delete(users::delete_user))
+        .route("/admin/users/{id}/purge", delete(users::purge_user))
         .route("/admin/users/{id}/approve", post(users::approve_user))
         .route("/admin/users/{id}/disable", post(users::disable_user))
         .route("/admin/users/{id}/enable", post(users::enable_user))

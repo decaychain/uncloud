@@ -43,7 +43,10 @@ pub struct User {
     /// Argon2-hashed one-time recovery codes.
     #[serde(default)]
     pub recovery_codes: Vec<String>,
-    /// True for ephemeral demo accounts (auto-purged).
+    /// Retained after deletion. Only an explicit administrator purge releases the username.
+    #[serde(default)]
+    pub deletion_pending: bool,
+    /// True for temporary demo accounts.
     #[serde(default)]
     pub demo: bool,
     /// Per-user UI preferences (dashboard tiles, etc.).
@@ -71,6 +74,7 @@ impl User {
             totp_secret: None,
             totp_enabled: false,
             recovery_codes: Vec::new(),
+            deletion_pending: false,
             demo: false,
             preferences: UserPreferences::default(),
             created_at: now,

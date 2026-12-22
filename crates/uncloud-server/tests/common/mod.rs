@@ -81,6 +81,7 @@ fn mongo_port() -> u16 {
 }
 
 pub struct TestApp {
+    pub state: Arc<AppState>,
     pub server: TestServer,
     pub db: mongodb::Database,
     /// Kept alive so the temp directory is not deleted before the test ends.
@@ -185,7 +186,7 @@ impl TestApp {
             mail: uncloud_server::services::MailService::new(),
         });
 
-        let router = routes::create_router(state);
+        let router = routes::create_router(state.clone());
         let server = TestServer::new_with_config(
             router,
             TestServerConfig {
@@ -196,6 +197,7 @@ impl TestApp {
         .expect("TestServer");
 
         Self {
+            state,
             server,
             db: db_handle,
             _storage: storage_dir,

@@ -63,7 +63,7 @@ auth:
   #   demo         - shows a "Try Demo" button; creates ephemeral accounts
   registration: open
   # demo_quota_bytes: 52428800   # 50MB quota for demo accounts
-  # demo_ttl_hours: 24           # auto-purge demo accounts after N hours
+  # demo_ttl_hours: 24           # disable demo accounts after N hours
 
 uploads:
   # Max chunk size in bytes

@@ -41,6 +41,7 @@ pub struct UserResponse {
     pub used_bytes: i64,
     pub totp_enabled: bool,
     pub demo: bool,
+    pub deletion_pending: bool,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -57,6 +58,7 @@ impl From<&User> for UserResponse {
             used_bytes: u.used_bytes,
             totp_enabled: u.totp_enabled,
             demo: u.demo,
+            deletion_pending: u.deletion_pending,
             created_at: u.created_at.to_rfc3339(),
             updated_at: u.updated_at.to_rfc3339(),
         }
@@ -264,17 +266,20 @@ pub async fn delete_user(
         return Err(AppError::BadRequest("Cannot delete yourself".to_string()));
     }
 
-    let users_collection = state.db.collection::<User>("users");
+    crate::services::purge::retain_user(&state, user_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
 
-    // Verify user exists
-    if users_collection
-        .find_one(doc! { "_id": user_id })
-        .await?
-        .is_none()
-    {
-        return Err(AppError::NotFound("User not found".to_string()));
+pub async fn purge_user(
+    State(state): State<Arc<AppState>>,
+    admin: AuthUser,
+    Path(id): Path<String>,
+) -> Result<StatusCode> {
+    let user_id = ObjectId::parse_str(&id)
+        .map_err(|_| AppError::BadRequest("Invalid user ID".to_string()))?;
+    if user_id == admin.id {
+        return Err(AppError::BadRequest("Cannot purge yourself".to_string()));
     }
-
     crate::services::purge::purge_user(&state, user_id).await?;
 
     Ok(StatusCode::NO_CONTENT)
