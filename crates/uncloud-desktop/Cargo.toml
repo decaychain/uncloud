@@ -20,7 +20,7 @@ tauri-plugin-dialog = "2"
 tauri-plugin-android-fs = "28"
 tauri-plugin-native-audio = { path = "../../vendor/tauri-plugin-native-audio" }
 tauri-plugin-uncloud-biometric = { path = "../../vendor/tauri-plugin-uncloud-biometric" }
-dirs = "5"
+dirs = "7"
 hostname = "0.4"
 serde.workspace = true
 serde_json.workspace = true
@@ -34,14 +34,14 @@ async-trait = "0.1"
 # with a build-time-embedded key. See build.rs + secret_store.rs.
 aes-gcm = "0.10"
 rand = "0.8"
-base64 = "0.22"
+base64 = "0.23"
 
 # OS keyring + autostart + filesystem watcher — only on the three desktop
 # platforms. Android has its own keystore APIs and a different autostart
 # story; SAF is what surfaces filesystem changes there.
 [target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "vendored"] }
-notify = "6"
+notify = "9"
 # Register the desktop app to auto-launch at OS login. Default-on on
 # first run; user can toggle via Settings.
 tauri-plugin-autostart = "2"

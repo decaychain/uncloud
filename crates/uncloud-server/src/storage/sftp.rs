@@ -2,7 +2,9 @@ use async_trait::async_trait;
 use mongodb::{bson::doc, bson::oid::ObjectId, Database};
 use russh::client::{self, Handler, Msg};
 use russh::keys::PublicKey;
-use russh::keys::{decode_secret_key, HashAlg, PrivateKey, PrivateKeyWithHashAlg};
+use russh::keys::{
+    decode_secret_key, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate,
+};
 use russh::Channel;
 use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::OpenFlags;
@@ -104,8 +106,14 @@ impl Handler for TofuHandler {
 
     async fn check_server_key(
         &mut self,
-        server_public_key: &PublicKey,
+        server_key: &PublicKeyOrCertificate,
     ) -> std::result::Result<bool, Self::Error> {
+        // A host certificate wraps the host key. Pin the key itself, so that
+        // re-issuing the certificate does not look like a changed host.
+        let server_public_key = match server_key {
+            PublicKeyOrCertificate::PublicKey { key, .. } => key.clone(),
+            PublicKeyOrCertificate::Certificate(cert) => PublicKey::from(cert.public_key().clone()),
+        };
         let key_type = server_public_key.algorithm().as_str().to_string();
         let blob = match server_public_key.to_bytes() {
             Ok(b) => b,

@@ -232,6 +232,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return uncloud_server::processing::text_extract::run_extract_pdf_subprocess();
     }
 
+    // Libraries that ask rustls for the process-wide provider would otherwise
+    // panic, since the dependency tree enables both `ring` and `aws-lc-rs`.
+    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
+
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?

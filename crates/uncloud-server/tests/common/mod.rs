@@ -193,8 +193,7 @@ impl TestApp {
                 save_cookies: true,
                 ..Default::default()
             },
-        )
-        .expect("TestServer");
+        );
 
         Self {
             state,

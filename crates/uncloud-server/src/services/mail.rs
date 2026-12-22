@@ -13,7 +13,7 @@ use async_imap::{Client, Session};
 use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use futures::TryStreamExt;
-use imap_proto::types::{BodyContentCommon, BodyParams, BodyStructure};
+use imap_proto::{BodyContentCommon, BodyParams, BodyStructure};
 use kuchikiki::traits::TendrilSink;
 use lettre::transport::smtp::{
     authentication::Credentials,
@@ -635,7 +635,12 @@ fn mail_tls_connector() -> Result<TlsConnector> {
             return Err(message);
         }
 
-        let config = ClientConfig::builder()
+        // Named explicitly: other dependencies enable a second provider, and
+        // rustls then refuses to choose one by itself.
+        let provider = Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
+        let config = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| e.to_string())?
             .with_root_certificates(roots)
             .with_no_client_auth();
         Ok(Arc::new(config))
@@ -2114,17 +2119,16 @@ fn normalize_plain_text(input: &str) -> String {
 mod tests {
     use super::{
         bodystructure_has_attachment, build_smtp_message, decode_imap_utf7,
-        decode_mail_header_text, display_name,
-        flag_store_query, imap_uid_set, latest_cached_refresh_plan, mail_move_unsupported_message,
-        mail_tls_connector, mailbox_from_address, map_imap_command_error, map_imap_login_error,
-        next_uid_sync_plan, parent_path, parse_message_body, quoted_imap_search_string,
-        sync_completed, sync_fetch_plans, updated_uid_cursors, MailService, RemoteMailAddress,
-        RemoteMessageFlag, RemoteOutgoingAttachment, RemoteOutgoingMessage, UidSyncDirection,
-        UidSyncPlan,
+        decode_mail_header_text, display_name, flag_store_query, imap_uid_set,
+        latest_cached_refresh_plan, mail_move_unsupported_message, mail_tls_connector,
+        mailbox_from_address, map_imap_command_error, map_imap_login_error, next_uid_sync_plan,
+        parent_path, parse_message_body, quoted_imap_search_string, sync_completed,
+        sync_fetch_plans, updated_uid_cursors, MailService, RemoteMailAddress, RemoteMessageFlag,
+        RemoteOutgoingAttachment, RemoteOutgoingMessage, UidSyncDirection, UidSyncPlan,
     };
     use crate::error::AppError;
     use async_imap::error::Error as ImapError;
-    use imap_proto::types::{
+    use imap_proto::{
         BodyContentCommon, BodyContentSinglePart, BodyStructure, ContentDisposition,
         ContentEncoding, ContentType,
     };
@@ -2161,10 +2165,7 @@ mod tests {
     #[test]
     fn folder_display_name_decodes_modified_utf7() {
         assert_eq!(display_name("&BCEEPwQwBDw-", Some("/")), "Спам");
-        assert_eq!(
-            display_name("INBOX/&BCEEPwQwBDw-", Some("/")),
-            "Спам"
-        );
+        assert_eq!(display_name("INBOX/&BCEEPwQwBDw-", Some("/")), "Спам");
         assert_eq!(display_name("Drafts", Some("/")), "Drafts");
     }
 

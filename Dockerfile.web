@@ -1,5 +1,5 @@
 # Multi-stage build: Dioxus WASM frontend served by nginx
-FROM rust:1.88-bookworm AS builder
+FROM rust:1.95-bookworm AS builder
 
 # Install Node.js (needed for Tailwind CSS) and wasm target
 RUN curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
@@ -7,7 +7,7 @@ RUN curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
     && rm -rf /var/lib/apt/lists/*
 
 RUN rustup target add wasm32-unknown-unknown
-RUN cargo install dioxus-cli --locked
+RUN cargo install dioxus-cli --version 0.7.10 --locked
 
 WORKDIR /app
 

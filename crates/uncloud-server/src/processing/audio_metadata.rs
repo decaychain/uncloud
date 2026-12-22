@@ -16,6 +16,7 @@ const AUDIO_MIME_TYPES: &[&str] = &[
     "audio/ogg",
     "audio/opus",
     "audio/mp4",
+    "audio/m4a",
     "audio/x-m4a",
     "audio/aac",
     "audio/wav",
@@ -88,16 +89,16 @@ impl FileProcessor for AudioMetadataProcessor {
                     use lofty::tag::ItemKey;
 
                     meta.title = tag
-                        .get_string(&ItemKey::TrackTitle)
+                        .get_string(ItemKey::TrackTitle)
                         .map(str::to_string)
                         .or_else(|| file_name.rsplit_once('.').map(|(stem, _)| stem.to_string()));
-                    meta.artist = tag.get_string(&ItemKey::TrackArtist).map(str::to_string);
-                    meta.album = tag.get_string(&ItemKey::AlbumTitle).map(str::to_string);
-                    meta.album_artist = tag.get_string(&ItemKey::AlbumArtist).map(str::to_string);
-                    meta.genre = tag.get_string(&ItemKey::Genre).map(str::to_string);
+                    meta.artist = tag.get_string(ItemKey::TrackArtist).map(str::to_string);
+                    meta.album = tag.get_string(ItemKey::AlbumTitle).map(str::to_string);
+                    meta.album_artist = tag.get_string(ItemKey::AlbumArtist).map(str::to_string);
+                    meta.genre = tag.get_string(ItemKey::Genre).map(str::to_string);
                     meta.track_number = tag.track();
                     meta.disc_number = tag.disk();
-                    meta.year = tag.year().map(|y| y as i32);
+                    meta.year = tag.date().map(|date| i32::from(date.year));
 
                     // Extract front cover art
                     use lofty::picture::PictureType;
@@ -151,5 +152,23 @@ impl FileProcessor for AudioMetadataProcessor {
             .map_err(|e| format!("Failed to update metadata: {}", e))?;
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn common_music_files_are_recognised_by_extension() {
+        for name in [
+            "a.mp3", "a.flac", "a.ogg", "a.opus", "a.m4a", "a.aac", "a.wav",
+        ] {
+            let mime = mime_guess::from_path(name).first_or_octet_stream();
+            assert!(
+                AUDIO_MIME_TYPES.contains(&mime.essence_str()),
+                "{name} is {mime}"
+            );
+        }
     }
 }
