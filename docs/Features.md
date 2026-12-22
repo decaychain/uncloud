@@ -214,17 +214,23 @@ Standard S3 tools (`s5cmd`, `rclone`, `aws-cli`, Cyberduck) work against Uncloud
 | Operation | HTTP |
 |---|---|
 | `ListBuckets` | `GET /` |
-| `ListObjectsV2` | `GET /{bucket}?list-type=2[&prefix=][&delimiter=]` |
+| `ListObjectsV2` | `GET /{bucket}?list-type=2[&prefix=][&delimiter=][&max-keys=][&start-after=][&continuation-token=]` |
+| `ListObjects` | `GET /{bucket}[?prefix=][&delimiter=][&max-keys=][&marker=]` |
 | `HeadObject` | `HEAD /{bucket}/{key}` |
 | `GetObject` | `GET /{bucket}/{key}` (+ range requests) |
 | `PutObject` | `PUT /{bucket}/{key}` |
+| `CopyObject` | `PUT /{bucket}/{key}` with `x-amz-copy-source` |
 | `DeleteObject` | `DELETE /{bucket}/{key}` |
 | `DeleteObjects` | `POST /{bucket}?delete` (batch, XML body) |
 | `CreateMultipartUpload` | `POST /{bucket}/{key}?uploads` |
 | `UploadPart` | `PUT /{bucket}/{key}?partNumber=N&uploadId=X` |
+| `UploadPartCopy` | same, with `x-amz-copy-source[-range]` |
 | `CompleteMultipartUpload` | `POST /{bucket}/{key}?uploadId=X` |
 | `AbortMultipartUpload` | `DELETE /{bucket}/{key}?uploadId=X` |
 
+- **Uploads** may use `aws-chunked` framing (`routes/s3_body.rs`); parts of a multipart upload may arrive in parallel, in any order, and repeatedly. Overwriting an object archives its previous content as a version. A key ending in `/` creates a folder.
+- **Deletes** go to the trash, like deletes in the web UI, and count against the quota until the trash is emptied.
+- **Limits**: ETags are SHA-256, not MD5. Every key segment must be a valid file name (no empty segment, `.` or `..`). Tagging, ACLs and other object subresources answer `501 NotImplemented`.
 - **XML responses** via `quick-xml` + `serde`; mirrors the official S3 wire format.
 - **Settings UI**: "S3 Access Keys" panel in `settings.rs` (lines ~348–487) — list keys, generate new (one-time secret display + clipboard copy), revoke. Sample `s5cmd` invocation:
   ```bash

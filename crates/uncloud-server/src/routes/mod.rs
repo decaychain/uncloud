@@ -14,6 +14,7 @@ pub mod music;
 pub mod oauth;
 pub mod playlists;
 pub mod s3;
+mod s3_body;
 pub mod s3_credentials;
 pub mod search;
 pub mod shares;

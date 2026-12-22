@@ -144,8 +144,20 @@ pub struct UploadChunk {
     pub chunk_size: i64,
     pub chunks_received: Vec<i32>,
     pub temp_path: String,
+    /// S3 multipart uploads only. Clients send parts in parallel and in any
+    /// order, so each one gets a temp file of its own.
+    #[serde(default)]
+    pub parts: Vec<UploadPart>,
     #[serde(with = "chrono_datetime_as_bson_datetime")]
     pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UploadPart {
+    pub number: i32,
+    pub temp_path: String,
+    pub size_bytes: i64,
+    pub etag: String,
 }
 
 impl UploadChunk {
@@ -170,6 +182,7 @@ impl UploadChunk {
             chunk_size,
             chunks_received: Vec::new(),
             temp_path,
+            parts: Vec::new(),
             created_at: Utc::now(),
         }
     }
