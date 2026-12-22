@@ -635,7 +635,12 @@ fn mail_tls_connector() -> Result<TlsConnector> {
             return Err(message);
         }
 
-        let config = ClientConfig::builder()
+        // Named explicitly: other dependencies enable a second provider, and
+        // rustls then refuses to choose one by itself.
+        let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+        let config = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| e.to_string())?
             .with_root_certificates(roots)
             .with_no_client_auth();
         Ok(Arc::new(config))
