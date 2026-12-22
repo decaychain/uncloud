@@ -35,6 +35,7 @@ crates/uncloud-server/
     auth.rs               ← Authentication tests (login/logout/sessions)
     auth_e2e.rs           ← Extended auth: registration modes, password change, admin user lifecycle
     access_control.rs     ← Credential limits: OAuth scopes, disabled users, password change, TOTP
+    device_sign_in.rs     ← How the native sync engine stays signed in, with and without TOTP
     shares.rs             ← Public share links: anonymous access, passwords, folder browsing, limits
     files.rs              ← File upload/download/CRUD + duplicate-name constraints
     upload_streaming.rs   ← Streamed single-request uploads: integrity, temp cleanup on failure, client disconnect
@@ -147,6 +148,10 @@ Checks that credentials end when they should and reach no further than intended:
 ### Public shares (`tests/shares.rs`)
 
 Opens share links as an anonymous visitor: file view and download, password protection (including that one share's grant does not open another), folder browsing without access to anything outside the shared folder, the download limit under parallel requests, and links to trashed or unshared items.
+
+### Native sign-in (`tests/device_sign_in.rs`)
+
+Drives `Client::sign_in` against a real server with an in-memory credential store: a TOTP account syncs and survives the end of its session, a stored password is traded for a credential that still works after TOTP is enabled, a revoked credential or a password alone asks for a new sign-in, an outage or a locked keyring keeps the credential, and a session renewed by somebody else is picked up instead of renewed twice.
 
 ### Sync engine (`tests/sync_engine.rs`)
 

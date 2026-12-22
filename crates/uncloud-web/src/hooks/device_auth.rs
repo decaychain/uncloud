@@ -112,7 +112,10 @@ pub async fn create_device_token() -> Result<(), String> {
     let device =
         device_info().ok_or_else(|| "Android device information unavailable".to_string())?;
     let response = api::post("/auth/device")
-        .json(&DeviceTokenRequest { device })
+        .json(&DeviceTokenRequest {
+            device,
+            new_session: false,
+        })
         .map_err(|error| error.to_string())?
         .send()
         .await
@@ -130,6 +133,11 @@ pub async fn create_device_token() -> Result<(), String> {
 }
 
 pub async fn refresh_session() -> Result<String, String> {
+    if !tauri::is_android() {
+        let token = tauri::refresh_auth(api::auth_token().as_deref()).await?;
+        api::seed_auth_token(token.clone());
+        return Ok(token);
+    }
     let refresh_token =
         load_refresh_token().ok_or_else(|| "No Android device credential".to_string())?;
     let response = Request::post(&api::api_url("/auth/refresh"))
@@ -160,7 +168,7 @@ pub async fn refresh_session() -> Result<String, String> {
 }
 
 pub fn install_refresh_bridge() {
-    if !tauri::is_android() {
+    if !tauri::is_android() && !tauri::is_tauri() {
         return;
     }
     let callback = Closure::wrap(Box::new(move || {

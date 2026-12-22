@@ -473,13 +473,33 @@ pub async fn create_device_token(
         .and_then(|value| value.to_str().ok())
         .map(str::to_string);
     let ip_address = request_ip(&headers);
-    let token = state
+    let own_session = if req.new_session {
+        Some(
+            state
+                .auth
+                .create_session(user.id, user_agent.clone(), ip_address.clone())
+                .await?,
+        )
+    } else {
+        None
+    };
+    let session_id = own_session.as_ref().map_or(session.id, |own| own.id);
+    let issued = state
         .auth
-        .issue_device_refresh_token(user.id, session.id, &req.device, user_agent, ip_address)
-        .await?;
+        .issue_device_refresh_token(user.id, session_id, &req.device, user_agent, ip_address)
+        .await;
+    let token = match (issued, &own_session) {
+        (Ok(token), _) => token,
+        (Err(e), Some(own)) => {
+            state.auth.logout(&own.token).await?;
+            return Err(e);
+        }
+        (Err(e), None) => return Err(e),
+    };
     Ok(Json(uncloud_common::DeviceTokenResponse {
         refresh_token: token.token,
         refresh_expires_at: token.expires_at.to_rfc3339(),
+        session_token: own_session.map(|own| own.token),
     }))
 }
 
@@ -536,12 +556,7 @@ pub async fn change_password(
     };
     state
         .auth
-        .change_password(
-            user.id,
-            &req.current_password,
-            &req.new_password,
-            current,
-        )
+        .change_password(user.id, &req.current_password, &req.new_password, current)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }

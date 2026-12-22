@@ -5,7 +5,7 @@ use uncloud_common::{
     TotpVerifyRequest, UpdateFeaturesRequest, UserResponse,
 };
 
-use super::api;
+use super::{api, tauri};
 
 /// Fetch server capabilities (registration mode, version).
 pub async fn server_info() -> Result<ServerInfoResponse, String> {
@@ -155,6 +155,18 @@ pub async fn register(
 }
 
 pub async fn logout() -> Result<(), String> {
+    // The desktop web view shares its session with the sync engine, which goes
+    // on until the user disconnects.
+    let token = api::auth_token();
+    let shared = tauri::is_tauri()
+        && !tauri::is_android()
+        && token.is_some()
+        && tauri::get_auth_status().await.and_then(|s| s.token) == token;
+    if shared {
+        api::clear_auth_token();
+        return Ok(());
+    }
+
     let response = api::post("/auth/logout").send().await;
 
     api::clear_auth_token();

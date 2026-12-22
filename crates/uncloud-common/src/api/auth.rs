@@ -81,12 +81,21 @@ pub struct LoginResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeviceTokenRequest {
     pub device: DeviceInfo,
+    /// Give the device a session of its own instead of tying it to the
+    /// caller's. The web view uses this to sign in the native sync engine,
+    /// which cannot answer a TOTP challenge.
+    #[serde(default)]
+    pub new_session: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeviceTokenResponse {
     pub refresh_token: String,
     pub refresh_expires_at: String,
+    /// Set when `new_session` was requested. Servers that predate the field
+    /// leave it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

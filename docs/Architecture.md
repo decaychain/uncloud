@@ -204,7 +204,8 @@ Uncloud/
           api.rs               ← API base URL helpers (seed_api_base for desktop)
           tauri.rs             ← Tauri JS bridge (invoke, get_config, autostart)
           biometric.rs         ← Biometric unlock bridge (desktop / Android)
-          device_auth.rs       ← Android Keystore-backed session refresh bridge
+          device_auth.rs       ← Session refresh bridge (Android Keystore, desktop via the engine)
+          native_session.rs    ← Signs the native sync engine in after a web view login
           use_auth.rs          ← login/logout/register, TOTP, change-password, server-info
           use_files.rs         ← fetch/upload/delete/move/copy file API calls
           use_file_opener.rs   ← native open-with handoff (desktop / Android)
@@ -262,7 +263,7 @@ Uncloud/
 ## Key Conventions
 
 - **Error handling**: `AppError` in `error.rs` maps to HTTP status codes. `AppError::NotFound` -> 404, `AppError::BadRequest` -> 400, etc.
-- **Auth**: cookie-based sessions via `AuthUser` extractor; `Authorization: Bearer <token>` is also accepted (used by native apps and sidecar integrations). Android additionally receives a rotating device credential after login. Its raw value is encrypted by Android Keystore and only a SHA-256 hash is stored in MongoDB; it can mint a new short-lived session after inactivity without storing the user's password. Public auth routes are login, register, refresh, TOTP verify, invite validation, server info, and demo login. All other API routes require auth.
+- **Auth**: cookie-based sessions via `AuthUser` extractor; `Authorization: Bearer <token>` is also accepted (used by native apps and sidecar integrations). Android additionally receives a rotating device credential after login. Its raw value is encrypted by Android Keystore and only a SHA-256 hash is stored in MongoDB; it can mint a new short-lived session after inactivity without storing the user's password. The native sync engine on desktop and Android has a credential and session of its own, which the web view obtains for it after the user signed in (see [Features → Two-Factor Auth](Features.md#two-factor-auth-totp)). Refreshing a credential invalidates the previous one, so the app serialises it with `DesktopState.auth_lock`. Public auth routes are login, register, refresh, TOTP verify, invite validation, server info, and demo login. All other API routes require auth.
 - **Versioned API**: every authenticated route is mounted under both `/api/...` and `/api/v1/...`. The unversioned form is the legacy/internal surface; `/api/v1/` is the long-term stability contract for sidecar apps. A small set of routes are **v1-only**: `auth/tokens`, `s3/credentials`, `apps`, `auth/me/features`, `auth/me/preferences`. Public-only-on-v1: `apps/register`, `apps/webhooks`.
 - **Admin routes**: guarded by `admin_middleware` (`user.role == Admin`). Mounted under `/api/admin/*` and `/api/v1/admin/*`.
 - **App reverse proxy**: requests to `/apps/{name}/*` are authenticated via cookies and proxied to the registered app's `base_url`. This gives sidecar apps single-origin auth for free.
@@ -408,7 +409,7 @@ All authenticated routes are mounted under both `/api/...` and `/api/v1/...`. Th
 | `/api/auth/me` | GET | Current user info |
 | `/api/auth/sessions` | GET | List active sessions |
 | `/api/auth/sessions/{id}` | DELETE | Revoke session |
-| `/api/auth/device` | POST | Upgrade the current native session with a device credential |
+| `/api/auth/device` | POST | Issue a device credential for the current session, or with `new_session` for a new one |
 | `/api/auth/change-password` | POST | Change own password |
 | `/api/auth/totp/setup` | POST | Begin TOTP setup (returns otpauth_uri) |
 | `/api/auth/totp/enable` | POST | Activate TOTP after verifying a code |

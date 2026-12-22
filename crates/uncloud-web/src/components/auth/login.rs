@@ -1,28 +1,8 @@
-use crate::hooks::{tauri, use_auth, use_search};
+use crate::components::auth::totp_form::TotpForm;
+use crate::hooks::{native_session, use_auth, use_search};
 use crate::state::AuthState;
 use dioxus::prelude::*;
 use uncloud_common::RegistrationMode;
-
-/// Set up the desktop's native sync engine when the webview-side login
-/// succeeds outside of first-time setup. Without this, the webview is
-/// authenticated but the Tauri sync engine has no client/credentials —
-/// sync never starts and on next webview open we'd see the login form
-/// again because `state.auth_token` is still empty.
-///
-/// No-op outside of Tauri-desktop. The TOTP / demo / mobile flows all
-/// route through here harmlessly (Android relies on per-folder SAF picks
-/// rather than a global engine, and demo has no real credentials).
-async fn bridge_native_login(username: &str, password: &str) {
-    if !tauri::is_tauri() || tauri::is_android() {
-        return;
-    }
-    let Some(cfg) = tauri::get_config().await else {
-        return;
-    };
-    if let Err(e) = tauri::login(&cfg.server_url, username, password, &cfg.root_path).await {
-        web_sys::console::warn_1(&format!("Native sync engine handoff failed: {e}").into());
-    }
-}
 
 #[component]
 pub fn Login() -> Element {
@@ -115,7 +95,7 @@ pub fn Login() -> Element {
                     if resp.totp_required {
                         totp_token.set(resp.totp_token);
                     } else if let Some(user) = resp.user {
-                        bridge_native_login(&username_val, &password_val).await;
+                        native_session::after_login(&user.username, &password_val).await;
                         complete(user);
                     }
                 }
@@ -128,12 +108,9 @@ pub fn Login() -> Element {
         });
     };
 
-    let on_totp_submit = move |evt: Event<FormData>| {
-        evt.prevent_default();
-
+    let on_totp_submit = move |_: ()| {
         let token = totp_token().unwrap_or_default();
         let code = totp_code();
-        let username_val = username();
         let password_val = password();
         let mut complete = complete_login.clone();
 
@@ -144,7 +121,7 @@ pub fn Login() -> Element {
             match use_auth::totp_verify(&token, &code).await {
                 Ok(resp) => {
                     if let Some(user) = resp.user {
-                        bridge_native_login(&username_val, &password_val).await;
+                        native_session::after_login(&user.username, &password_val).await;
                         complete(user);
                     }
                 }
@@ -201,51 +178,14 @@ pub fn Login() -> Element {
                     }
 
                     if totp_token().is_some() {
-                        // TOTP verification step
-                        form { class: "flex flex-col gap-3", onsubmit: on_totp_submit,
-                            div { class: "text-center text-sm text-base-content/70 mb-2",
-                                "Enter the 6-digit code from your authenticator app"
-                            }
-
-                            div { class: "form-control",
-                                input {
-                                    class: "input input-bordered w-full text-center text-2xl tracking-widest",
-                                    r#type: "text",
-                                    inputmode: "numeric",
-                                    autocomplete: "one-time-code",
-                                    maxlength: "10",
-                                    placeholder: "000000",
-                                    value: "{totp_code}",
-                                    oninput: move |evt| totp_code.set(evt.value()),
-                                    required: true,
-                                }
-                            }
-
-                            button {
-                                class: "btn btn-primary w-full mt-1",
-                                r#type: "submit",
-                                disabled: loading(),
-                                if loading() {
-                                    span { class: "loading loading-spinner loading-sm" }
-                                    "Verifying..."
-                                } else {
-                                    "Verify"
-                                }
-                            }
-
-                            div { class: "text-center text-xs text-base-content/50 mt-1",
-                                "You can also enter a recovery code"
-                            }
-
-                            button {
-                                class: "btn btn-ghost btn-sm w-full",
-                                r#type: "button",
-                                onclick: move |_| {
-                                    totp_token.set(None);
-                                    totp_code.set(String::new());
-                                },
-                                "Back to login"
-                            }
+                        TotpForm {
+                            code: totp_code,
+                            loading: loading(),
+                            on_submit: on_totp_submit,
+                            on_back: move |_| {
+                                totp_token.set(None);
+                                totp_code.set(String::new());
+                            },
                         }
                     } else {
                         // Normal login form

@@ -23,7 +23,8 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_updater::UpdaterExt;
 use tokio::sync::{Mutex, RwLock};
 use tracing::{error, info, warn};
-use uncloud_client::{Client, ClientIdentity};
+use uncloud_client::{Client, ClientIdentity, CredentialStore, DeviceCredential, SignInError};
+use uncloud_common::DeviceInfo;
 use uncloud_sync::{
     BaseSource, SyncEngine, SyncEngineHooks, SyncLogRow, SyncReport, SyncState as EngineState,
 };
@@ -68,6 +69,10 @@ pub struct DesktopState {
     /// manual login or a lazy init; whoever comes second must see the first
     /// one's engine instead of opening the journal a second time.
     pub init_lock: Arc<Mutex<()>>,
+    /// Held while the stored credential is used or replaced: refreshing it
+    /// invalidates the previous one, so two refreshes must not overlap.
+    /// Taken before `init_lock` where both are needed.
+    pub auth_lock: Arc<Mutex<()>>,
     /// Tray icon handle. Stored so the activity listener can swap the
     /// per-state icons on [`EngineState`] transitions. Desktop-only.
     /// `std::sync::Mutex` keeps the call sites lock-free of `.await`.
@@ -166,7 +171,7 @@ impl From<SyncReport> for SyncReportDto {
 
 // ── Persisted config ─────────────────────────────────────────────────────────
 
-/// Non-secret state persisted to disk as JSON. The password lives separately
+/// Non-secret state persisted to disk as JSON. The sign-in lives separately
 /// in the OS keyring (or an AES-GCM-encrypted file fallback) — see
 /// `secret_store.rs`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -576,12 +581,96 @@ fn set_autostart(_app: AppHandle, _enabled: bool) -> Result<(), String> {
 
 // ── Tauri commands ────────────────────────────────────────────────────────────
 
-/// The password saved for `cfg`, or why it cannot be had right now.
-fn stored_password(app: &AppHandle, cfg: &PersistedConfig) -> Result<String, String> {
-    let secrets = secrets_dir(app).ok_or("Cannot determine data directory")?;
-    secret_store::load_password(&secrets, &cfg.server_url, &cfg.username)
-        .map_err(|e| format!("Credential store unavailable: {e}"))?
-        .ok_or_else(|| "No saved credentials".to_string())
+fn account_secrets(
+    app: &AppHandle,
+    cfg: &PersistedConfig,
+) -> Result<secret_store::AccountSecrets, String> {
+    Ok(secret_store::AccountSecrets {
+        dir: secrets_dir(app).ok_or("Cannot determine data directory")?,
+        server_url: cfg.server_url.clone(),
+        username: cfg.username.clone(),
+    })
+}
+
+/// Identifies this installation to the server, which keeps one credential
+/// per device ID and lists the name under the user's sessions.
+fn device_info(app: &AppHandle) -> Result<DeviceInfo, String> {
+    let dir = secrets_dir(app).ok_or("Cannot determine data directory")?;
+    let path = dir.with_file_name("device_id");
+    let id = match std::fs::read_to_string(&path) {
+        Ok(id) if !id.trim().is_empty() => id.trim().to_string(),
+        _ => {
+            let id = format!("sync-{:032x}", rand::random::<u128>());
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            std::fs::write(&path, &id).map_err(|e| format!("write {path:?}: {e}"))?;
+            id
+        }
+    };
+    let name = if cfg!(mobile) {
+        "Android file sync".to_string()
+    } else {
+        let host = hostname::get()
+            .ok()
+            .and_then(|name| name.into_string().ok())
+            .map(|name| {
+                name.chars()
+                    .filter(char::is_ascii_graphic)
+                    .take(60)
+                    .collect::<String>()
+            })
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "Desktop".to_string());
+        format!("{host} (desktop app)")
+    };
+    Ok(DeviceInfo { id, name })
+}
+
+fn current_token(state: &DesktopState) -> Option<String> {
+    state.auth_token.lock().ok().and_then(|token| token.clone())
+}
+
+fn set_current_token(state: &DesktopState, token: Option<String>) {
+    if let Ok(mut current) = state.auth_token.lock() {
+        *current = token;
+    }
+}
+
+/// Sign `client` in with the stored credential and publish the session token
+/// for the webview. `stale` is a token the server has just refused.
+async fn authenticate(
+    app: &AppHandle,
+    cfg: &PersistedConfig,
+    client: &Client,
+    stale: Option<&str>,
+) -> Result<String, SignInError> {
+    let state = app.state::<DesktopState>();
+    let _auth = state.auth_lock.lock().await;
+    let still_ours = || {
+        load_config_from(app)
+            .is_some_and(|now| now.server_url == cfg.server_url && now.username == cfg.username)
+    };
+    if !still_ours() {
+        return Err(SignInError::SignedOut("disconnected".to_string()));
+    }
+    let secrets = account_secrets(app, cfg).map_err(SignInError::SignedOut)?;
+    let device = device_info(app).map_err(SignInError::Temporary)?;
+    let result = client
+        .sign_in(&secrets, &cfg.username, &device, stale)
+        .await;
+    // `disconnect` does not wait for a request that may hang.
+    if !still_ours() {
+        secrets.forget_credential();
+        secrets.forget_password();
+        return Err(SignInError::SignedOut("disconnected".to_string()));
+    }
+    match &result {
+        Ok(token) => set_current_token(&state, Some(token.clone())),
+        Err(SignInError::Temporary(_)) => {}
+        Err(SignInError::Missing | SignInError::SignedOut(_)) => set_current_token(&state, None),
+    }
+    result
 }
 
 /// Ensure the sync engine is initialized. If not, try to load persisted config
@@ -595,9 +684,8 @@ async fn ensure_engine(
         return Ok(eng);
     }
     let cfg = load_config_from(app).ok_or("Not configured (no saved config)")?;
-    let password = stored_password(app, &cfg)?;
     let client = Arc::new(make_client(&cfg.server_url));
-    client.login(&cfg.username, &password).await.map_err(|e| {
+    authenticate(app, &cfg, &client, None).await.map_err(|e| {
         let msg = format!("Login failed during lazy init: {e}");
         eprintln!("[uncloud-desktop] {msg}");
         msg
@@ -697,13 +785,13 @@ async fn run_sync_once(
     *phase.lock().await = start_phase.clone();
     emit_stats(&app, start_phase, start_snapshot);
 
-    // Attempt the sync. If it fails with a 401 (cookie expired mid-process
-    // — the in-memory session is older than `session_duration_hours`),
-    // re-login with stored credentials and retry once. The engine and
-    // its HTTP client share a cookie jar, so the fresh `Set-Cookie` from
-    // login lands automatically and the retry uses the new session.
+    // Attempt the sync. If it fails with a 401 (the session expired or was
+    // revoked), sign in again with the stored credential and retry once. The
+    // engine and its HTTP client share a cookie jar, so the retry uses the
+    // new session.
     // `Box<dyn Error>` from the engine is !Send — drop it before any
     // `.await` by stringifying eagerly and capturing the 401 flag.
+    let token = current_token(&app.state::<DesktopState>());
     let first_attempt = match engine.incremental_sync().await {
         Ok(r) => Ok(r),
         Err(e) => {
@@ -713,9 +801,10 @@ async fn run_sync_once(
     };
     let result = match first_attempt {
         Ok(r) => Ok(r),
-        Err((msg, true)) => match try_reauth_with_stored_password(&app, &engine).await {
+        Err((msg, true)) => match reauthenticate(&app, &engine, token.as_deref()).await {
             Ok(()) => engine.incremental_sync().await.map_err(|e| e.to_string()),
-            Err(reauth_err) => Err(format!("{msg} (re-auth failed: {reauth_err})")),
+            Err(SignInError::Temporary(e)) => Err(format!("{msg} (re-auth failed: {e})")),
+            Err(e) => Err(format!("Signed out: {e}. Open Uncloud and sign in again.")),
         },
         Err((msg, false)) => Err(msg),
     };
@@ -765,23 +854,16 @@ fn is_unauthorized_error(err: &(dyn std::error::Error + 'static)) -> bool {
     false
 }
 
-/// Re-establish the session by pulling the password back out of secret
-/// storage and calling `Client::login` on the engine's existing client.
-/// Returns Err with a human-readable reason if any prerequisite is missing
-/// (no config, no stored password, server rejects the password) — the
-/// caller surfaces this as part of the sync error.
-async fn try_reauth_with_stored_password(
+/// Sign the engine's client in again after the server refused `stale`.
+async fn reauthenticate(
     app: &AppHandle,
     engine: &SyncEngine,
-) -> std::result::Result<(), String> {
-    let cfg = load_config_from(app).ok_or_else(|| "no saved config".to_string())?;
-    let password = stored_password(app, &cfg)?;
-    engine
-        .client()
-        .login(&cfg.username, &password)
+    stale: Option<&str>,
+) -> Result<(), SignInError> {
+    let cfg = load_config_from(app).ok_or(SignInError::Missing)?;
+    authenticate(app, &cfg, &engine.client(), stale)
         .await
         .map(|_| ())
-        .map_err(|e| e.to_string())
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -835,6 +917,9 @@ async fn get_folder_effective_config(
     })
 }
 
+/// Sign in with a password. The webview normally signs in itself and calls
+/// [`adopt_session`]; this is for servers that cannot issue a session for
+/// another device.
 #[tauri::command]
 async fn login(
     app: AppHandle,
@@ -844,19 +929,112 @@ async fn login(
     password: String,
     root_path: String,
 ) -> Result<(), String> {
+    let _auth = state.auth_lock.lock().await;
     let client = Arc::new(make_client(&server));
-    let user_resp = client
-        .login(&username, &password)
+    let (user, credential) = client
+        .login_device(&username, &password, &device_info(&app)?)
         .await
         .map_err(|e| e.to_string())?;
-    if let Ok(mut t) = state.auth_token.lock() {
-        *t = user_resp.session_token.clone();
+    let cfg = PersistedConfig {
+        server_url: server,
+        username,
+        root_path,
+    };
+    install_login(&app, &state, client, &cfg).await?;
+    match &credential {
+        Some(credential) => keep_credential(&app, &cfg, credential)?,
+        None => {
+            let secrets = secrets_dir(&app).ok_or("Cannot determine data directory")?;
+            secret_store::store_password(&secrets, &cfg.server_url, &cfg.username, &password)?;
+        }
     }
-    if let Ok(mut p) = state.auth_pending.lock() {
-        *p = false;
-    }
+    finish_login(&app, &state, &cfg, user.session_token);
+    Ok(())
+}
 
-    let db_path = sync_db_path(&app).ok_or("Cannot determine data directory")?;
+#[tauri::command]
+fn get_device_info(app: AppHandle) -> Result<DeviceInfo, String> {
+    device_info(&app)
+}
+
+/// Start syncing with a session the webview obtained for this device. The
+/// webview has already answered the TOTP challenge if there was one.
+#[tauri::command]
+async fn adopt_session(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+    server: String,
+    username: String,
+    root_path: String,
+    session_token: String,
+    refresh_token: String,
+) -> Result<(), String> {
+    let _auth = state.auth_lock.lock().await;
+    let cfg = PersistedConfig {
+        server_url: server,
+        username,
+        root_path,
+    };
+    let running = match state.engine.read().await.as_ref() {
+        Some(engine) if load_config_from(&app).as_ref() == Some(&cfg) => Some(engine.client()),
+        _ => None,
+    };
+    let reuse = running.is_some();
+    let client = running.unwrap_or_else(|| Arc::new(make_client(&cfg.server_url)));
+    client.resume(&session_token);
+    client.me().await.map_err(|e| e.to_string())?;
+    if !reuse {
+        install_login(&app, &state, client, &cfg).await?;
+    }
+    let credential = DeviceCredential {
+        session_token,
+        refresh_token,
+    };
+    keep_credential(&app, &cfg, &credential)?;
+    finish_login(&app, &state, &cfg, Some(credential.session_token));
+    Ok(())
+}
+
+/// Give the webview a working session token after the server refused
+/// `stale_token`. On desktop it shares the session of the sync engine.
+#[tauri::command]
+async fn refresh_auth(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+    stale_token: Option<String>,
+) -> Result<String, String> {
+    let cfg = load_config_from(&app).ok_or("Not configured (no saved config)")?;
+    let client = state.client.read().await.as_ref().map(Arc::clone);
+    match client {
+        Some(client) => authenticate(&app, &cfg, &client, stale_token.as_deref())
+            .await
+            .map_err(|e| e.to_string()),
+        None => {
+            ensure_engine(&app, &state).await?;
+            current_token(&state).ok_or_else(|| "Not signed in".to_string())
+        }
+    }
+}
+
+fn keep_credential(
+    app: &AppHandle,
+    cfg: &PersistedConfig,
+    credential: &DeviceCredential,
+) -> Result<(), String> {
+    let secrets = account_secrets(app, cfg)?;
+    secrets.save_credential(credential)?;
+    secrets.forget_password();
+    Ok(())
+}
+
+/// Build an engine around a signed-in client and make it the current one.
+async fn install_login(
+    app: &AppHandle,
+    state: &DesktopState,
+    client: Arc<Client>,
+    cfg: &PersistedConfig,
+) -> Result<(), String> {
+    let db_path = sync_db_path(app).ok_or("Cannot determine data directory")?;
     if let Some(parent) = db_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
@@ -865,18 +1043,25 @@ async fn login(
     // an empty string — there is no global sync root on Android, only
     // per-folder picks.
     #[cfg(desktop)]
-    if root_path.is_empty() {
+    if cfg.root_path.is_empty() {
         return Err("A sync folder is required on desktop".to_string());
     }
+    // The watcher cannot start on a missing folder. Only on first setup: later
+    // on, a missing folder may be an unmounted drive, and an empty one in its
+    // place would look like every file had been deleted.
+    #[cfg(desktop)]
+    if load_config_from(app).is_none() {
+        std::fs::create_dir_all(&cfg.root_path).map_err(|e| e.to_string())?;
+    }
 
-    let effective_root: Option<String> = if root_path.is_empty() {
+    let effective_root: Option<String> = if cfg.root_path.is_empty() {
         None
     } else {
-        Some(root_path.clone())
+        Some(cfg.root_path.clone())
     };
 
     let init = state.init_lock.lock().await;
-    let engine = build_engine(&app, &db_path, client.clone(), effective_root)
+    let engine = build_engine(app, &db_path, client.clone(), effective_root)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -898,23 +1083,35 @@ async fn login(
         s.last_sync_at = Some(Utc::now().to_rfc3339());
         s.clone()
     };
-    emit_stats(&app, SyncPhase::Idle, stats_snapshot);
+    emit_stats(app, SyncPhase::Idle, stats_snapshot);
+    Ok(())
+}
 
-    let secrets = secrets_dir(&app).ok_or("Cannot determine data directory")?;
-    secret_store::store_password(&secrets, &server, &username, &password)?;
-    save_config(
-        &app,
-        &PersistedConfig {
-            server_url: server,
-            username,
-            root_path: root_path.clone(),
-        },
-    );
+/// Save the login, publish its token and start the first sync.
+fn finish_login(
+    app: &AppHandle,
+    state: &DesktopState,
+    cfg: &PersistedConfig,
+    session_token: Option<String>,
+) {
+    if let Some(prev) = load_config_from(app) {
+        if (&prev.server_url, &prev.username) != (&cfg.server_url, &cfg.username) {
+            if let Ok(secrets) = account_secrets(app, &prev) {
+                secrets.forget_credential();
+                secrets.forget_password();
+            }
+        }
+    }
+    save_config(app, cfg);
+    set_current_token(state, session_token);
+    if let Ok(mut p) = state.auth_pending.lock() {
+        *p = false;
+    }
     info!("Logged in and sync engine initialised");
 
     #[cfg(desktop)]
-    if !root_path.is_empty() {
-        restart_file_watcher(&app, &state, &root_path);
+    if !cfg.root_path.is_empty() {
+        restart_file_watcher(app, state, &cfg.root_path);
     }
 
     // Sync-on-start: kick off an immediate sync so the user sees the
@@ -926,7 +1123,6 @@ async fn login(
         state.stats.clone(),
         state.run_lock.clone(),
     );
-    Ok(())
 }
 
 #[derive(Serialize)]
@@ -961,10 +1157,8 @@ async fn disconnect(app: AppHandle, state: State<'_, DesktopState>) -> Result<()
     let prev = load_config_from(&app);
 
     *state.engine.write().await = None;
-    *state.client.write().await = None;
-    if let Ok(mut t) = state.auth_token.lock() {
-        *t = None;
-    }
+    let client = state.client.write().await.take();
+    set_current_token(&state, None);
     if let Ok(mut p) = state.auth_pending.lock() {
         *p = false;
     }
@@ -976,8 +1170,14 @@ async fn disconnect(app: AppHandle, state: State<'_, DesktopState>) -> Result<()
     }
     clear_config(&app);
 
-    if let (Some(cfg), Some(secrets)) = (prev, secrets_dir(&app)) {
-        secret_store::delete_password(&secrets, &cfg.server_url, &cfg.username);
+    if let Some(secrets) = prev.and_then(|cfg| account_secrets(&app, &cfg).ok()) {
+        secrets.forget_credential();
+        secrets.forget_password();
+    }
+    // Ends the session and the device credential on the server as well. The
+    // local side is done either way, so an unreachable server is no error.
+    if let Some(client) = client {
+        let _ = tokio::time::timeout(Duration::from_secs(5), client.logout()).await;
     }
 
     emit_stats(&app, SyncPhase::NotConfigured, SyncStats::default());
@@ -1425,19 +1625,6 @@ fn auto_login_retry_delay(attempt: u32) -> Duration {
     Duration::from_secs((1u64 << attempt.min(6)).min(60))
 }
 
-/// Whether the server turned the stored credentials down, as opposed to
-/// being unreachable or temporarily unable to answer.
-fn login_rejected(err: &uncloud_client::ClientError) -> bool {
-    use uncloud_client::ClientError;
-    match err {
-        ClientError::Unauthenticated | ClientError::TotpRequired => true,
-        ClientError::Api { status, .. } => {
-            (400..500).contains(status) && !matches!(status, 408 | 425 | 429)
-        }
-        ClientError::Network(_) | ClientError::Io(_) => false,
-    }
-}
-
 /// True once auto-login has nothing left to do for `cfg`: an engine is
 /// installed, or the user disconnected or signed in as someone else.
 async fn auto_login_obsolete(app: &AppHandle, cfg: &PersistedConfig) -> bool {
@@ -1450,24 +1637,16 @@ async fn auto_login_attempt(app: &AppHandle, cfg: &PersistedConfig, attempt: u32
     if auto_login_obsolete(app, cfg).await {
         return AutoLogin::Done;
     }
-    let Some(secrets) = secrets_dir(app) else {
-        return AutoLogin::Failed("cannot determine data directory".to_string());
-    };
-    let password = match secret_store::load_password(&secrets, &cfg.server_url, &cfg.username) {
-        Ok(Some(password)) => password,
-        Ok(None) if attempt < MISSING_CREDENTIAL_GRACE_ATTEMPTS => {
+    let client = Arc::new(make_client(&cfg.server_url));
+    match authenticate(app, cfg, &client, None).await {
+        Ok(_) => {}
+        Err(SignInError::Missing) if attempt < MISSING_CREDENTIAL_GRACE_ATTEMPTS => {
             return AutoLogin::Retry("no stored credentials yet".to_string());
         }
-        Ok(None) => return AutoLogin::Failed("no stored credentials".to_string()),
-        Err(e) => return AutoLogin::Retry(format!("credential store unavailable: {e}")),
-    };
-
-    let client = Arc::new(make_client(&cfg.server_url));
-    let user_resp = match client.login(&cfg.username, &password).await {
-        Ok(resp) => resp,
-        Err(e) if login_rejected(&e) => return AutoLogin::Failed(format!("login failed: {e}")),
-        Err(e) => return AutoLogin::Retry(format!("login failed: {e}")),
-    };
+        Err(SignInError::Temporary(e)) => return AutoLogin::Retry(e),
+        Err(_) if auto_login_obsolete(app, cfg).await => return AutoLogin::Done,
+        Err(e) => return AutoLogin::Failed(e.to_string()),
+    }
 
     let Some(db) = sync_db_path(app) else {
         return AutoLogin::Failed("cannot determine data directory".to_string());
@@ -1501,9 +1680,6 @@ async fn auto_login_attempt(app: &AppHandle, cfg: &PersistedConfig, attempt: u32
     );
     #[cfg(desktop)]
     spawn_activity_listener(engine.clone(), state.tray.clone());
-    if let Ok(mut t) = state.auth_token.lock() {
-        *t = user_resp.session_token.clone();
-    }
     *state.client.write().await = Some(client);
     *state.engine.write().await = Some(engine);
     *state.phase.lock().await = SyncPhase::Idle;
@@ -1599,6 +1775,7 @@ pub fn run() {
         auth_pending: Arc::new(std::sync::Mutex::new(false)),
         run_lock: Arc::new(Mutex::new(())),
         init_lock: Arc::new(Mutex::new(())),
+        auth_lock: Arc::new(Mutex::new(())),
         #[cfg(desktop)]
         tray: Arc::new(std::sync::Mutex::new(None)),
         #[cfg(desktop)]
@@ -1753,6 +1930,9 @@ pub fn run() {
             get_config,
             get_auth_status,
             login,
+            get_device_info,
+            adopt_session,
+            refresh_auth,
             disconnect,
             sync_now,
             get_local_sync_log,
@@ -1798,7 +1978,6 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use uncloud_client::ClientError;
 
     #[test]
     fn auto_login_retry_delay_doubles_to_a_minute() {
@@ -1807,22 +1986,5 @@ mod tests {
             .collect();
         assert_eq!(secs, [1, 2, 4, 8, 16, 32, 60, 60, 60]);
         assert_eq!(auto_login_retry_delay(u32::MAX).as_secs(), 60);
-    }
-
-    #[test]
-    fn only_a_refusal_of_the_credentials_ends_auto_login() {
-        let api = |status| ClientError::Api {
-            status,
-            message: String::new(),
-        };
-        for status in [400, 401, 403, 404] {
-            assert!(login_rejected(&api(status)), "{status}");
-        }
-        for status in [408, 425, 429, 500, 502, 503, 504] {
-            assert!(!login_rejected(&api(status)), "{status}");
-        }
-        assert!(login_rejected(&ClientError::Unauthenticated));
-        assert!(login_rejected(&ClientError::TotpRequired));
-        assert!(!login_rejected(&ClientError::Io("reset".to_string())));
     }
 }
