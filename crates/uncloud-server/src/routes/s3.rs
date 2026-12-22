@@ -109,38 +109,24 @@ fn xml_escape(s: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-/// Parse `<Delete><Object><Key>...</Key></Object>...</Delete>` XML using quick-xml.
+/// Parse `<Delete><Object><Key>...</Key></Object>...</Delete>`.
 fn parse_delete_keys(body: &[u8]) -> Vec<String> {
-    use quick_xml::events::Event;
-    use quick_xml::Reader;
-
-    let mut reader = Reader::from_reader(body);
-    let mut keys = Vec::new();
-    let mut inside_key = false;
-    let mut buf = Vec::new();
-
-    loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(ref e)) if e.name().as_ref() == b"Key" => {
-                inside_key = true;
-            }
-            Ok(Event::Text(ref e)) if inside_key => {
-                if let Ok(text) = e.unescape() {
-                    keys.push(text.to_string());
-                }
-                inside_key = false;
-            }
-            Ok(Event::End(ref e)) if e.name().as_ref() == b"Key" => {
-                inside_key = false;
-            }
-            Ok(Event::Eof) => break,
-            Err(_) => break,
-            _ => {}
-        }
-        buf.clear();
+    #[derive(serde::Deserialize)]
+    struct DeleteRequest {
+        #[serde(rename = "Object", default)]
+        objects: Vec<DeleteTarget>,
+    }
+    #[derive(serde::Deserialize)]
+    struct DeleteTarget {
+        #[serde(rename = "Key")]
+        key: String,
     }
 
-    keys
+    std::str::from_utf8(body)
+        .ok()
+        .and_then(|xml| quick_xml::de::from_str::<DeleteRequest>(xml).ok())
+        .map(|request| request.objects.into_iter().map(|o| o.key).collect())
+        .unwrap_or_default()
 }
 
 // ---------------------------------------------------------------------------
