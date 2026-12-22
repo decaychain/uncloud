@@ -41,7 +41,9 @@ pub fn validate_filename(name: &str) -> Result<(), &'static str> {
     if name.len() > 255 {
         return Err("Filename too long");
     }
-    if name.contains('/') || name.contains('\\') || name.contains('\0') {
+    // Backslash is an ordinary character on Linux and macOS, where synced files
+    // may well contain it.
+    if name.contains('/') || name.contains('\0') {
         return Err("Filename contains invalid characters");
     }
     if name == "." || name == ".." {

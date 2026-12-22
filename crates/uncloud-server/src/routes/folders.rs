@@ -12,7 +12,6 @@ use mongodb::{
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::io::AsyncReadExt;
 use uncloud_common::{
     EffectiveStorageResponse, EffectiveStrategyResponse, GalleryInclude, InheritableSetting,
     MusicInclude, SyncStrategy,
@@ -21,7 +20,9 @@ use uncloud_common::{
 use crate::error::{AppError, Result};
 use crate::middleware::AuthUser;
 use crate::models::{File, Folder, FolderShare, User};
-use crate::routes::files::{check_name_conflict, resolve_storage_path};
+use crate::routes::files::{
+    check_name_conflict, is_same_or_inside, move_blob_to_trash, resolve_storage_path, validate_name,
+};
 use crate::services::sharing::check_folder_access;
 use crate::AppState;
 
@@ -355,11 +356,7 @@ pub async fn create_folder(
     meta: crate::middleware::RequestMeta,
     Json(req): Json<CreateFolderRequest>,
 ) -> Result<(StatusCode, Json<FolderResponse>)> {
-    if req.name.is_empty() || req.name.len() > 255 {
-        return Err(AppError::Validation(
-            "Folder name must be between 1 and 255 characters".to_string(),
-        ));
-    }
+    validate_name(&req.name)?;
 
     let parent_id = match &req.parent_id {
         Some(id) if !id.is_empty() => Some(
@@ -536,11 +533,7 @@ pub async fn update_folder(
                 }
             }
             if let Some(ref name) = req.name {
-                if name.is_empty() || name.len() > 255 {
-                    return Err(AppError::Validation(
-                        "Folder name must be between 1 and 255 characters".to_string(),
-                    ));
-                }
+                validate_name(name)?;
                 update.insert("mount_name", name.as_str());
             }
             // Route music/gallery inclusion settings to the share record
@@ -590,9 +583,9 @@ pub async fn update_folder(
         Some(pid) => {
             let pid = ObjectId::parse_str(pid)
                 .map_err(|_| AppError::BadRequest("Invalid parent ID".to_string()))?;
-            if pid == folder_id {
+            if is_same_or_inside(&state.db, pid, folder_id).await? {
                 return Err(AppError::BadRequest(
-                    "Cannot move folder into itself".to_string(),
+                    "Cannot move a folder into itself or one of its subfolders".to_string(),
                 ));
             }
             if collection
@@ -607,19 +600,11 @@ pub async fn update_folder(
         None => folder.parent_id,
     };
 
-    if req
-        .name
-        .as_deref()
-        .map(|n| n.is_empty() || n.len() > 255)
-        .unwrap_or(false)
-    {
-        return Err(AppError::Validation(
-            "Folder name must be between 1 and 255 characters".to_string(),
-        ));
-    }
-
     let name_changed = new_name != folder.name.as_str();
     let parent_changed = new_parent_id != folder.parent_id;
+    if name_changed {
+        validate_name(new_name)?;
+    }
 
     if name_changed || parent_changed {
         if check_name_conflict(
@@ -938,11 +923,15 @@ async fn update_folder_file_paths(
             resolve_storage_path(&state.db, user_id, username, Some(folder_id), &file.name).await?;
 
         if new_path != file.storage_path {
-            let disk_ok = match state.storage.get_backend(file.storage_id).await {
-                Ok(backend) => backend.rename(&file.storage_path, &new_path).await.is_ok(),
-                Err(_) => false,
+            let moved = match state.storage.get_backend(file.storage_id).await {
+                Ok(backend) => backend.rename(&file.storage_path, &new_path).await,
+                Err(e) => Err(e),
             };
-            if disk_ok {
+            if let Err(e) = moved {
+                // The row keeps pointing at the old path, so the file stays
+                // readable; only the on-disk layout lags behind.
+                tracing::warn!("File {} stays at `{}`: {e}", file.id, file.storage_path);
+            } else {
                 files_coll
                     .update_one(
                         doc! { "_id": file.id },
@@ -1078,6 +1067,23 @@ pub async fn copy_folder(
         .name
         .filter(|n| !n.is_empty())
         .unwrap_or_else(|| format!("Copy of {}", source.name));
+    validate_name(&dest_name)?;
+
+    if let Some(pid) = dest_parent_id {
+        if is_same_or_inside(&state.db, pid, source_id).await? {
+            return Err(AppError::BadRequest(
+                "Cannot copy a folder into itself or one of its subfolders".to_string(),
+            ));
+        }
+        folders_coll
+            .find_one(doc! { "_id": pid, "owner_id": user.id, "deleted_at": bson::Bson::Null })
+            .await?
+            .ok_or_else(|| AppError::NotFound("Parent folder not found".to_string()))?;
+    }
+
+    if !user.has_quota_space(folder_size(&state, user.id, source_id).await?) {
+        return Err(AppError::Forbidden("Quota exceeded".into()));
+    }
 
     if check_name_conflict(&state.db, user.id, dest_parent_id, &dest_name, None, None).await? {
         return Err(AppError::Conflict(
@@ -1112,8 +1118,35 @@ pub async fn copy_folder(
     Ok((StatusCode::CREATED, Json(resp)))
 }
 
+/// Total size of the live files in a folder and everything below it.
+async fn folder_size(state: &AppState, user_id: ObjectId, folder_id: ObjectId) -> Result<i64> {
+    let mut total = 0;
+    let mut pending = vec![folder_id];
+    while let Some(id) = pending.pop() {
+        let children =
+            doc! { "owner_id": user_id, "parent_id": id, "deleted_at": bson::Bson::Null };
+        let mut files = state
+            .db
+            .collection::<File>("files")
+            .find(children.clone())
+            .await?;
+        while files.advance().await? {
+            total += files.deserialize_current()?.size_bytes;
+        }
+        let mut folders = state
+            .db
+            .collection::<Folder>("folders")
+            .find(children)
+            .await?;
+        while folders.advance().await? {
+            pending.push(folders.deserialize_current()?.id);
+        }
+    }
+    Ok(total)
+}
+
 async fn copy_folder_contents(
-    state: &AppState,
+    state: &Arc<AppState>,
     user_id: ObjectId,
     username: &str,
     source_id: ObjectId,
@@ -1133,15 +1166,8 @@ async fn copy_folder_contents(
         let dst_path =
             resolve_storage_path(&state.db, user_id, username, Some(dest_id), &file.name).await?;
 
-        if let Ok(backend) = state.storage.get_backend(file.storage_id).await {
-            let mut reader = backend.read(&file.storage_path).await?;
-            let mut data = Vec::new();
-            reader
-                .read_to_end(&mut data)
-                .await
-                .map_err(|e| AppError::Storage(format!("Failed to read source file: {}", e)))?;
-            backend.write(&dst_path, &data).await?;
-        }
+        let backend = state.storage.get_backend(file.storage_id).await?;
+        backend.copy(&file.storage_path, &dst_path).await?;
 
         let new_file = File::new(
             file.storage_id,
@@ -1156,6 +1182,7 @@ async fn copy_folder_contents(
         files_coll.insert_one(&new_file).await?;
         total_size += file.size_bytes;
         state.events.emit_file_created(user_id, &new_file).await;
+        state.processing.enqueue(&new_file, state.clone()).await;
     }
 
     if total_size > 0 {
@@ -1284,10 +1311,8 @@ async fn soft_delete_folder_contents(
     while cursor.advance().await? {
         let file: File = cursor.deserialize_current()?;
 
-        // Move blob to trash on storage
-        let tp = crate::routes::files::trash_path(&file.storage_path);
+        let tp = move_blob_to_trash(state, &file).await?;
         if let Ok(backend) = state.storage.get_backend(file.storage_id).await {
-            let _ = backend.move_to_trash(&file.storage_path, &tp).await;
             // Best-effort thumbnail cleanup
             let _ = backend
                 .delete(&format!(".thumbs/{}.jpg", file.id.to_hex()))
@@ -1295,12 +1320,12 @@ async fn soft_delete_folder_contents(
         }
 
         // Soft-delete the file record
-        let _ = files_collection
+        files_collection
             .update_one(
                 doc! { "_id": file.id },
-                doc! { "$set": { "deleted_at": now_bson, "trash_path": &tp, "batch_delete_id": batch_id } },
+                doc! { "$set": { "deleted_at": now_bson, "trash_path": tp, "batch_delete_id": batch_id } },
             )
-            .await;
+            .await?;
 
         deleted_file_ids.push(bson::Bson::ObjectId(file.id));
         if let Err(e) = state.search.delete_file(&file.id.to_hex()).await {

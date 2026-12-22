@@ -14,6 +14,7 @@ pub mod music;
 pub mod oauth;
 pub mod playlists;
 pub mod s3;
+mod s3_body;
 pub mod s3_credentials;
 pub mod search;
 pub mod shares;
@@ -701,6 +702,7 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/admin/users", post(users::create_user))
         .route("/admin/users/{id}", put(users::update_user))
         .route("/admin/users/{id}", delete(users::delete_user))
+        .route("/admin/users/{id}/purge", delete(users::purge_user))
         .route("/admin/users/{id}/approve", post(users::approve_user))
         .route("/admin/users/{id}/disable", post(users::disable_user))
         .route("/admin/users/{id}/enable", post(users::enable_user))

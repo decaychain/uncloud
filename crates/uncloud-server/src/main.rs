@@ -9,7 +9,8 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 use chrono::Utc;
 use mongodb::bson::{self, doc};
-use uncloud_server::models::{File, FileVersion, Folder, UserRole, UserStatus};
+use uncloud_server::models::{File, FileVersion, UserRole, UserStatus};
+use uncloud_server::services::purge::{purge_trash, retain_user};
 
 use uncloud_server::{
     config::Config,
@@ -649,17 +650,25 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // Spawn demo account purge background task
+    // Spawn demo account expiry background task
     if config.auth.registration == uncloud_server::config::RegistrationMode::Demo {
         let state = state.clone();
         tokio::spawn(async move {
             let interval = std::time::Duration::from_secs(3600); // check every hour
             loop {
                 tokio::time::sleep(interval).await;
-                match state.auth.purge_demo_accounts(&state.db).await {
-                    Ok(0) => {}
-                    Ok(n) => tracing::info!("Purged {} expired demo accounts", n),
-                    Err(e) => tracing::error!("Demo account purge error: {}", e),
+                let expired = match state.auth.expired_demo_accounts().await {
+                    Ok(ids) => ids,
+                    Err(e) => {
+                        tracing::error!("Demo account expiry error: {}", e);
+                        continue;
+                    }
+                };
+                for user_id in expired {
+                    match retain_user(&state, user_id).await {
+                        Ok(()) => tracing::info!("Disabled expired demo account {}", user_id),
+                        Err(e) => tracing::error!("Demo account expiry error: {}", e),
+                    }
                 }
             }
         });
@@ -750,66 +759,18 @@ async fn purge_expired_trash(
     retention_days: u32,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let cutoff = Utc::now() - chrono::Duration::days(retention_days as i64);
-    let cutoff_bson = bson::DateTime::from_chrono(cutoff);
-
-    let files_coll = state.db.collection::<File>("files");
-    let folders_coll = state.db.collection::<Folder>("folders");
-    let versions_coll = state.db.collection::<FileVersion>("file_versions");
-
-    // Purge expired trashed files
-    let mut cursor = files_coll
-        .find(doc! { "deleted_at": { "$ne": bson::Bson::Null, "$lt": cutoff_bson } })
-        .await?;
-
-    let mut total_size = 0i64;
-    let mut file_ids = Vec::new();
-    let mut user_sizes: std::collections::HashMap<mongodb::bson::oid::ObjectId, i64> =
-        std::collections::HashMap::new();
-
-    while cursor.advance().await? {
-        let file: File = cursor.deserialize_current()?;
-        if let Ok(backend) = state.storage.get_backend(file.storage_id).await {
-            if let Some(ref tp) = file.trash_path {
-                let _ = backend.delete(tp).await;
-            }
-        }
-        *user_sizes.entry(file.owner_id).or_default() += file.size_bytes;
-        total_size += file.size_bytes;
-        file_ids.push(file.id);
-
-        // Delete versions
-        versions_coll
-            .delete_many(doc! { "file_id": file.id })
-            .await?;
-    }
-
-    if !file_ids.is_empty() {
-        let bson_ids: Vec<bson::Bson> = file_ids
-            .iter()
-            .map(|id| bson::Bson::ObjectId(*id))
-            .collect();
-        files_coll
-            .delete_many(doc! { "_id": { "$in": bson_ids } })
-            .await?;
-    }
-
-    // Update quotas per user
-    for (user_id, size) in &user_sizes {
-        let _ = state.auth.update_user_bytes(*user_id, -*size).await;
-    }
-
-    // Purge expired trashed folders
-    folders_coll
-        .delete_many(doc! { "deleted_at": { "$ne": bson::Bson::Null, "$lt": cutoff_bson } })
-        .await?;
-
-    if total_size > 0 {
+    let (files, _) = purge_trash(
+        state,
+        doc! { "deleted_at": { "$ne": bson::Bson::Null, "$lt": bson::DateTime::from_chrono(cutoff) } },
+    )
+    .await?;
+    if files.count > 0 {
         tracing::info!(
             "Trash auto-purge: removed {} file(s), freed {} bytes",
-            file_ids.len(),
-            total_size
+            files.count,
+            files.bytes
         );
     }
-
+    files.complete()?;
     Ok(())
 }

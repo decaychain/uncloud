@@ -34,6 +34,8 @@ Deletes are soft. Files and folders go to trash and can be recovered. Auto-purge
 - **API**: `GET /api/trash` (list), `POST /api/trash/{id}/restore`, `DELETE /api/trash/{id}` (permanent), `DELETE /api/trash` (empty all)
 - **Frontend**: `trash.rs` component accessible from the sidebar; shows deleted files with original path and deletion date; Restore / Permanently Delete actions
 - **Auto-purge**: background `tokio::spawn` task in `main.rs` checks hourly and purges trashed files older than `versioning.trash_retention_days`; also cleans up associated versions and updates user byte quotas
+- **Restore**: files return to the current location of their folder, even if it was renamed or moved since. Restoring a folder brings back what was deleted together with it; items trashed earlier on their own stay in the trash
+- **Purging**: `services/purge.rs` is the one place that removes files for good (blob, versions, thumbnail, rows, quota). Deleting an account or expiring a demo revokes access and shares. The account stays disabled, reserving its username and retaining files, trash and versions indefinitely. Use Disable for temporary suspensions. Only a separate administrator action permanently removes a deleted account, files, mail and finance data. Shared tasks and shopping lists remain. The purge first checks for files the database does not know and refuses, without deleting anything, until they are rescanned or removed; leftovers inside the user's `.uncloud` directory (such as messages of a removed mail account) are deleted with the account. A storage error can still leave a purge half done; retry it once the storage works. When emptying or auto-purging the trash, a file whose storage fails stays in the trash with its folders and does not hold up the others
 - **Config**: `versioning.trash_retention_days` (default 30, 0 = never auto-purge), `versioning.max_versions` (default 50)
 
 ## Post-Upload Processing Pipeline
@@ -163,7 +165,7 @@ Configurable registration policy + invite-only sign-up.
   - `approval` — anyone can register; account is `pending` until an admin approves it
   - `invite_only` — only users with an invite token can register
   - `disabled` — no public registration (admin can still create users)
-  - `demo` — adds a "Try Demo" button that mints ephemeral accounts (auto-purged after `auth.demo_ttl_hours`)
+  - `demo` — adds a "Try Demo" button that mints ephemeral accounts (disabled after `auth.demo_ttl_hours`)
 - **DB**: `invites` collection with `{ token, comment, role, expires_at, used, used_by }`
 - **API**:
   - `GET /api/auth/server-info` — public; returns registration mode (used by login UI)
@@ -215,17 +217,23 @@ Standard S3 tools (`s5cmd`, `rclone`, `aws-cli`, Cyberduck) work against Uncloud
 | Operation | HTTP |
 |---|---|
 | `ListBuckets` | `GET /` |
-| `ListObjectsV2` | `GET /{bucket}?list-type=2[&prefix=][&delimiter=]` |
+| `ListObjectsV2` | `GET /{bucket}?list-type=2[&prefix=][&delimiter=][&max-keys=][&start-after=][&continuation-token=]` |
+| `ListObjects` | `GET /{bucket}[?prefix=][&delimiter=][&max-keys=][&marker=]` |
 | `HeadObject` | `HEAD /{bucket}/{key}` |
 | `GetObject` | `GET /{bucket}/{key}` (+ range requests) |
 | `PutObject` | `PUT /{bucket}/{key}` |
+| `CopyObject` | `PUT /{bucket}/{key}` with `x-amz-copy-source` |
 | `DeleteObject` | `DELETE /{bucket}/{key}` |
 | `DeleteObjects` | `POST /{bucket}?delete` (batch, XML body) |
 | `CreateMultipartUpload` | `POST /{bucket}/{key}?uploads` |
 | `UploadPart` | `PUT /{bucket}/{key}?partNumber=N&uploadId=X` |
+| `UploadPartCopy` | same, with `x-amz-copy-source[-range]` |
 | `CompleteMultipartUpload` | `POST /{bucket}/{key}?uploadId=X` |
 | `AbortMultipartUpload` | `DELETE /{bucket}/{key}?uploadId=X` |
 
+- **Uploads** may use `aws-chunked` framing (`routes/s3_body.rs`); parts of a multipart upload may arrive in parallel, in any order, and repeatedly. Overwriting an object archives its previous content as a version. A key ending in `/` creates a folder.
+- **Deletes** go to the trash, like deletes in the web UI, and count against the quota until the trash is emptied.
+- **Limits**: ETags are SHA-256, not MD5. Every key segment must be a valid file name (no empty segment, `.` or `..`). Tagging, ACLs and other object subresources answer `501 NotImplemented`.
 - **XML responses** via `quick-xml` + `serde`; mirrors the official S3 wire format.
 - **Settings UI**: "S3 Access Keys" panel in `settings.rs` (lines ~348–487) — list keys, generate new (one-time secret display + clipboard copy), revoke. Sample `s5cmd` invocation:
   ```bash

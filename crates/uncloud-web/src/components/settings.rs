@@ -2378,6 +2378,7 @@ fn UserManagementSection() -> Element {
     let mut loading = use_signal(|| true);
     let mut error = use_signal(|| None::<String>);
     let mut action_loading = use_signal(|| None::<String>);
+    let mut delete_target = use_signal(|| None::<(String, String, bool)>);
     let mut reset_pw_target = use_signal(|| None::<(String, String)>);
     let mut reset_pw_value = use_signal(String::new);
     let mut reset_pw_error = use_signal(|| None::<String>);
@@ -2443,6 +2444,7 @@ fn UserManagementSection() -> Element {
                                 for user in users() {
                                     {
                                         let uid = user.id.clone();
+                                        let delete_info = (uid.clone(), user.username.clone(), user.deletion_pending);
                                         let uid_approve = uid.clone();
                                         let uid_enable = uid.clone();
                                         let uid_disable = uid.clone();
@@ -2476,10 +2478,14 @@ fn UserManagementSection() -> Element {
                                                     }
                                                 }
                                                 td {
-                                                    match user.status {
-                                                        UserStatus::Active => rsx! { span { class: "badge badge-success badge-sm", "Active" } },
-                                                        UserStatus::Pending => rsx! { span { class: "badge badge-warning badge-sm", "Pending" } },
-                                                        UserStatus::Disabled => rsx! { span { class: "badge badge-error badge-sm", "Disabled" } },
+                                                    if user.deletion_pending {
+                                                        span { class: "badge badge-warning badge-sm", "Deleted · files retained" }
+                                                    } else {
+                                                        match user.status {
+                                                            UserStatus::Active => rsx! { span { class: "badge badge-success badge-sm", "Active" } },
+                                                            UserStatus::Pending => rsx! { span { class: "badge badge-warning badge-sm", "Pending" } },
+                                                            UserStatus::Disabled => rsx! { span { class: "badge badge-error badge-sm", "Disabled" } },
+                                                        }
                                                     }
                                                 }
                                                 td {
@@ -2536,7 +2542,7 @@ fn UserManagementSection() -> Element {
                                                                         }
                                                                     }
                                                                 }
-                                                                if user.status == UserStatus::Disabled {
+                                                                if user.status == UserStatus::Disabled && !user.deletion_pending {
                                                                     li {
                                                                         a {
                                                                             onclick: move |_| {
@@ -2552,7 +2558,7 @@ fn UserManagementSection() -> Element {
                                                                         }
                                                                     }
                                                                 }
-                                                                if !is_self {
+                                                                if !is_self && !user.deletion_pending {
                                                                     li {
                                                                         a {
                                                                             onclick: move |_| {
@@ -2579,7 +2585,16 @@ fn UserManagementSection() -> Element {
                                                                         }
                                                                     }
                                                                 }
-                                                                if user.totp_enabled {
+                                                                if !is_self {
+                                                                    li {
+                                                                        a {
+                                                                            class: "text-error",
+                                                                            onclick: move |_| delete_target.set(Some(delete_info.clone())),
+                                                                            if user.deletion_pending { "Permanently delete" } else { "Delete account" }
+                                                                        }
+                                                                    }
+                                                                }
+                                                                if user.totp_enabled && !user.deletion_pending {
                                                                     li {
                                                                         a {
                                                                             onclick: move |_| {
@@ -2609,6 +2624,42 @@ fn UserManagementSection() -> Element {
                 }
 
                 CreateUserSection { on_created: move |_| refresh_users() }
+            }
+        }
+
+        if let Some((id, username, permanent)) = delete_target() {
+            div { class: "modal modal-open", role: "dialog",
+                div { class: "modal-box",
+                    h3 { class: "font-bold text-lg",
+                        if permanent { "Permanently delete {username}?" } else { "Delete account {username}?" }
+                    }
+                    p { class: "py-4",
+                        if permanent {
+                            "This permanently removes files, trash, versions, mail and finance data. This cannot be undone."
+                        } else {
+                            "Access and shares will be revoked. The account will stay disabled and its files will be kept until an administrator permanently deletes them. Use Disable instead if you may need to restore access."
+                        }
+                    }
+                    div { class: "modal-action",
+                        button { class: "btn", onclick: move |_| delete_target.set(None), "Cancel" }
+                        button { class: "btn btn-error",
+                            onclick: move |_| {
+                                let id = id.clone();
+                                delete_target.set(None);
+                                action_loading.set(Some(id.clone()));
+                                error.set(None);
+                                spawn(async move {
+                                    if let Err(e) = use_auth::delete_user(&id, permanent).await {
+                                        error.set(Some(e));
+                                    }
+                                    action_loading.set(None);
+                                    refresh_users();
+                                });
+                            },
+                            if permanent { "Permanently delete" } else { "Delete and keep files" }
+                        }
+                    }
+                }
             }
         }
 

@@ -40,6 +40,8 @@ crates/uncloud-server/
     folders.rs            ← Folder management tests
     sync.rs               ← Sync strategy tests (effective_strategy, sync/tree)
     sync_engine.rs        ← End-to-end two-way sync algorithm tests (uncloud-sync against a real server)
+    storage_integrity.rs  ← Trash, versions, moves, purges and chunked uploads never lose or overwrite content
+    s3_api.rs             ← S3-compatible API driven by the official AWS SDK
     storage_migration.rs  ← Offline `migrate` subcommand: idempotency, hash verification, version archives, cleanup
     storage_s3.rs         ← S3Storage backend against a MinIO container
     storage_sftp.rs       ← SftpStorage backend (password + private-key auth, TOFU host-key pinning)

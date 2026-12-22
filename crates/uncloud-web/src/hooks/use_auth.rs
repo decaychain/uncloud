@@ -371,6 +371,8 @@ pub struct AdminUserResponse {
     #[serde(default)]
     pub totp_enabled: bool,
     #[serde(default)]
+    pub deletion_pending: bool,
+    #[serde(default)]
     pub demo: bool,
     pub created_at: String,
     pub updated_at: String,
@@ -404,6 +406,19 @@ pub async fn approve_user(id: &str) -> Result<(), String> {
     } else {
         let text = response.text().await.unwrap_or_default();
         Err(extract_error(&text))
+    }
+}
+
+pub async fn delete_user(id: &str, permanent: bool) -> Result<(), String> {
+    let suffix = if permanent { "/purge" } else { "" };
+    let response = api::delete(&format!("/admin/users/{id}{suffix}"))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if response.ok() {
+        Ok(())
+    } else {
+        Err(extract_error(&response.text().await.unwrap_or_default()))
     }
 }
 

@@ -122,12 +122,11 @@ impl StorageBackend for LocalStorage {
 
     async fn delete(&self, path: &str) -> Result<()> {
         let full_path = self.resolve_path(path);
-        if full_path.exists() {
-            fs::remove_file(&full_path)
-                .await
-                .map_err(|e| AppError::Storage(format!("Failed to delete file: {}", e)))?;
+        match fs::remove_file(&full_path).await {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(AppError::Storage(format!("Failed to delete file: {e}"))),
         }
-        Ok(())
     }
 
     async fn exists(&self, path: &str) -> Result<bool> {
@@ -224,6 +223,21 @@ impl StorageBackend for LocalStorage {
         Ok(())
     }
 
+    async fn concat_temps(&self, parts: &[String]) -> Result<(String, String)> {
+        let joined = self.create_temp().await?;
+        let sources: Vec<PathBuf> = parts
+            .iter()
+            .map(|part| self.resolve_temp_path(part))
+            .collect();
+        match super::concat_local_files(&sources, &self.resolve_temp_path(&joined)).await {
+            Ok(checksum) => Ok((joined, checksum)),
+            Err(e) => {
+                let _ = self.abort_temp(&joined).await;
+                Err(e)
+            }
+        }
+    }
+
     async fn move_to_trash(&self, current: &str, trash: &str) -> Result<()> {
         self.rename(current, trash).await
     }
@@ -234,16 +248,21 @@ impl StorageBackend for LocalStorage {
 
     async fn scan(&self, prefix: &str) -> Result<Vec<ScanEntry>> {
         let root = self.resolve_path(prefix);
-        if !root.exists() {
+        if !root
+            .try_exists()
+            .map_err(|e| AppError::Storage(e.to_string()))?
+        {
             return Ok(Vec::new());
         }
         let mut out = Vec::new();
         let mut stack: Vec<(PathBuf, String)> =
-            vec![(root, prefix.trim_start_matches('/').to_string())];
+            vec![(root.clone(), prefix.trim_matches('/').to_string())];
 
         while let Some((dir, rel)) = stack.pop() {
             let mut entries = match fs::read_dir(&dir).await {
                 Ok(e) => e,
+                // Deleted or moved while the scan was running.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && dir != root => continue,
                 Err(e) => {
                     return Err(AppError::Storage(format!(
                         "Failed to read directory {:?}: {}",
@@ -264,7 +283,12 @@ impl StorageBackend for LocalStorage {
                 };
                 let meta = match entry.metadata().await {
                     Ok(m) => m,
-                    Err(_) => continue, // skip unreadable entries
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => {
+                        return Err(AppError::Storage(format!(
+                            "Failed to inspect {child_rel}: {e}"
+                        )))
+                    }
                 };
                 if meta.is_dir() {
                     out.push(ScanEntry {
@@ -366,5 +390,26 @@ mod tests {
 
         let result = storage.read_range("no-such-file.bin", 0, 10).await;
         assert!(result.is_err(), "expected error for missing file");
+    }
+
+    #[tokio::test]
+    async fn scan_paths_do_not_depend_on_a_trailing_slash() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("bob/docs")).unwrap();
+        std::fs::write(dir.path().join("bob/docs/a.txt"), b"a").unwrap();
+        let storage = LocalStorage::new(dir.path().to_str().unwrap())
+            .await
+            .unwrap();
+        for prefix in ["bob", "bob/"] {
+            let mut paths: Vec<String> = storage
+                .scan(prefix)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|entry| entry.path)
+                .collect();
+            paths.sort();
+            assert_eq!(paths, ["bob/docs", "bob/docs/a.txt"]);
+        }
     }
 }

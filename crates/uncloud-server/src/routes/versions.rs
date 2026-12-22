@@ -143,9 +143,10 @@ pub async fn restore_version(
     );
     versions_coll.insert_one(&new_version_record).await?;
 
-    // Copy the old version blob over the current path
+    // Copied, not moved: the version stays in the history and can be restored
+    // or downloaded again.
     backend
-        .restore_from_trash(&version.storage_path, &file.storage_path)
+        .copy(&version.storage_path, &file.storage_path)
         .await?;
 
     // Update file metadata

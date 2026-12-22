@@ -341,6 +341,9 @@ async fn migration_fails_on_corrupt_dest_when_hash_verify_enabled() {
         async fn rename(&self, f: &str, t: &str) -> StorageResult<()> {
             self.inner.rename(f, t).await
         }
+        async fn concat_temps(&self, parts: &[String]) -> StorageResult<(String, String)> {
+            self.inner.concat_temps(parts).await
+        }
         async fn archive_version(&self, c: &str, v: &str) -> StorageResult<()> {
             self.inner.archive_version(c, v).await
         }

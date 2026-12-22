@@ -29,8 +29,12 @@ use crate::AppState;
 use std::collections::{HashMap, HashSet};
 use uncloud_common::{FileResponse, InheritableSetting};
 
-/// Strip characters that are unsafe in filesystem path components.
+/// Strip characters that are unsafe in filesystem path components. Names made
+/// of dots would step out of the user's directory, so those are replaced too.
 pub(crate) fn sanitize_path_component(s: &str) -> String {
+    if s == "." || s == ".." {
+        return "_".repeat(s.len());
+    }
     s.chars()
         .map(|c| match c {
             '/' | '\\' | '\0' => '_',
@@ -110,6 +114,36 @@ pub(crate) async fn check_name_conflict(
     Ok(folders_coll.find_one(filter).await?.is_some())
 }
 
+pub(crate) fn validate_name(name: &str) -> Result<()> {
+    uncloud_common::validation::validate_filename(name)
+        .map_err(|e| AppError::Validation(e.to_string()))
+}
+
+/// Deeper than any real tree; stops a corrupt, self-referential parent chain
+/// from looping forever.
+const MAX_FOLDER_DEPTH: usize = 256;
+
+/// Whether `folder_id` is `ancestor_id` or lies somewhere below it.
+pub(crate) async fn is_same_or_inside(
+    db: &Database,
+    folder_id: ObjectId,
+    ancestor_id: ObjectId,
+) -> Result<bool> {
+    let folders = db.collection::<Folder>("folders");
+    let mut current = Some(folder_id);
+    for _ in 0..MAX_FOLDER_DEPTH {
+        let Some(id) = current else { return Ok(false) };
+        if id == ancestor_id {
+            return Ok(true);
+        }
+        current = folders
+            .find_one(doc! { "_id": id })
+            .await?
+            .and_then(|folder| folder.parent_id);
+    }
+    Ok(true)
+}
+
 /// Build a logical storage path: `{username}/{folder/chain}/{filename}`.
 /// Walks the parent folder chain upward through the DB to reconstruct the
 /// full path, so that on-disk layout mirrors the user's logical folder tree.
@@ -125,6 +159,11 @@ pub(crate) async fn resolve_storage_path(
     let mut current = parent_id;
 
     while let Some(id) = current {
+        if segments.len() >= MAX_FOLDER_DEPTH {
+            return Err(AppError::BadRequest(
+                "Folders are nested too deeply".to_string(),
+            ));
+        }
         let folder = collection
             .find_one(doc! { "_id": id, "owner_id": user_id })
             .await?
@@ -464,6 +503,9 @@ pub async fn update_file(
 
     let name_changed = new_name != file.name.as_str();
     let parent_changed = new_parent_id != file.parent_id;
+    if name_changed {
+        validate_name(new_name)?;
+    }
 
     let mut set_doc = doc! { "updated_at": mongodb::bson::DateTime::now() };
 
@@ -624,90 +666,111 @@ pub async fn delete_file(
         });
     }
 
-    let file_owner_id = file.owner_id;
+    trash_file(&state, &file, &meta).await?;
 
-    // Move blob to trash on storage
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Move a blob to the trash and return its new path. `None` means there was no
+/// blob left to move, which must not make the file impossible to delete.
+pub(crate) async fn move_blob_to_trash(state: &AppState, file: &File) -> Result<Option<String>> {
     let backend = state.storage.get_backend(file.storage_id).await?;
-    let tp = trash_path(&file.storage_path);
-    backend.move_to_trash(&file.storage_path, &tp).await?;
+    let path = trash_path(&file.storage_path);
+    if let Err(e) = backend.move_to_trash(&file.storage_path, &path).await {
+        if backend.exists(&file.storage_path).await.unwrap_or(true) {
+            return Err(e);
+        }
+        tracing::warn!("File {} had no blob to move to the trash: {e}", file.id);
+        return Ok(None);
+    }
+    Ok(Some(path))
+}
+
+/// Soft-delete one file with everything that goes along with it. The quota
+/// stays charged until the file is purged from the trash.
+pub(crate) async fn trash_file(
+    state: &Arc<AppState>,
+    file: &File,
+    meta: &crate::middleware::RequestMeta,
+) -> Result<()> {
+    let trash_path = move_blob_to_trash(state, file).await?;
 
     // Best-effort thumbnail cleanup (may not exist yet).
-    let _ = backend
-        .delete(&format!(".thumbs/{}.jpg", file.id.to_hex()))
-        .await;
+    if let Ok(backend) = state.storage.get_backend(file.storage_id).await {
+        let _ = backend
+            .delete(&format!(".thumbs/{}.jpg", file.id.to_hex()))
+            .await;
+    }
 
-    // Soft-delete: set deleted_at and trash_path instead of removing the record.
-    // Quota is NOT updated on soft delete — only on permanent purge.
-    let now = chrono::Utc::now();
-    let batch_id = uuid::Uuid::new_v4().to_string();
-    collection
+    state
+        .db
+        .collection::<File>("files")
         .update_one(
-            doc! { "_id": file_id, "owner_id": file_owner_id },
+            doc! { "_id": file.id },
             doc! { "$set": {
-                "deleted_at": mongodb::bson::DateTime::from_chrono(now),
-                "trash_path": &tp,
-                "batch_delete_id": &batch_id,
+                "deleted_at": mongodb::bson::DateTime::now(),
+                "trash_path": trash_path,
+                "batch_delete_id": Uuid::new_v4().to_string(),
             }},
         )
         .await?;
 
-    // Remove from any playlists
     let _ = state
         .db
         .collection::<bson::Document>("playlists")
         .update_many(
-            doc! { "tracks.file_id": file_id },
-            doc! { "$pull": { "tracks": { "file_id": file_id } } },
+            doc! { "tracks.file_id": file.id },
+            doc! { "$pull": { "tracks": { "file_id": file.id } } },
         )
         .await;
 
-    // Remove from search index
-    if let Err(e) = state.search.delete_file(&id).await {
-        tracing::warn!("Failed to remove file {} from search index: {}", id, e);
+    if let Err(e) = state.search.delete_file(&file.id.to_hex()).await {
+        tracing::warn!("Failed to remove file {} from search index: {}", file.id, e);
     }
 
-    state.events.emit_file_deleted(file_owner_id, file_id).await;
+    state.events.emit_file_deleted(file.owner_id, file.id).await;
 
     state
         .sync_log
         .record(super::audit::file_event(
-            file_owner_id,
+            file.owner_id,
             uncloud_common::SyncOperation::Deleted,
             file.id,
             file.storage_path.clone(),
             None,
-            &meta,
+            meta,
         ))
         .await;
 
-    {
-        let state_clone = state.clone();
-        let file_id_str = id.clone();
-        let owner_id_str = file_owner_id.to_hex();
-        let name = file.name.clone();
-        tokio::spawn(async move {
-            deliver_webhooks(
-                &state_clone,
-                EVENT_FILE_DELETED,
-                serde_json::json!({
-                    "file_id": file_id_str,
-                    "owner_id": owner_id_str,
-                    "name": name,
-                }),
-            )
-            .await;
-        });
-    }
+    let state_clone = state.clone();
+    let payload = serde_json::json!({
+        "file_id": file.id.to_hex(),
+        "owner_id": file.owner_id.to_hex(),
+        "name": file.name,
+    });
+    tokio::spawn(async move {
+        deliver_webhooks(&state_clone, EVENT_FILE_DELETED, payload).await;
+    });
+    Ok(())
+}
 
-    Ok(StatusCode::NO_CONTENT)
+/// Last path component of an archived blob. The random part keeps two deletes
+/// or edits of the same path within one second from overwriting each other.
+fn archive_stamp() -> String {
+    let unique = Uuid::new_v4().simple().to_string();
+    format!(
+        "{}-{}",
+        chrono::Utc::now().format("%Y-%m-%dT%H%M%SZ"),
+        &unique[..8]
+    )
 }
 
 /// Derive the trash path from a file's current storage path.
 ///
 /// `alice/photos/cat.jpg` at `2024-01-15T10:30:00Z`
-/// -> `alice/.uncloud/trash/2024-01-15T103000Z/photos/cat.jpg`
+/// -> `alice/.uncloud/trash/photos/cat.jpg/2024-01-15T103000Z-1a2b3c4d`
 pub(crate) fn trash_path(storage_path: &str) -> String {
-    let timestamp = chrono::Utc::now().format("%Y-%m-%dT%H%M%SZ");
+    let timestamp = archive_stamp();
     match storage_path.splitn(2, '/').collect::<Vec<_>>()[..] {
         [username, rel] => format!("{}/.uncloud/trash/{}/{}", username, rel, timestamp),
         _ => format!("{}/.uncloud/trash/{}", storage_path, timestamp),
@@ -717,9 +780,9 @@ pub(crate) fn trash_path(storage_path: &str) -> String {
 /// Derive the version archive path from the file's current storage path.
 ///
 /// `alice/photos/cat.jpg` at `2024-01-15T10:30:00Z`
-/// → `alice/.uncloud/versions/photos/cat.jpg/2024-01-15T103000Z`
+/// → `alice/.uncloud/versions/photos/cat.jpg/2024-01-15T103000Z-1a2b3c4d`
 pub(crate) fn version_path(storage_path: &str) -> String {
-    let timestamp = chrono::Utc::now().format("%Y-%m-%dT%H%M%SZ");
+    let timestamp = archive_stamp();
     match storage_path.splitn(2, '/').collect::<Vec<_>>()[..] {
         [username, rel] => format!("{}/.uncloud/versions/{}/{}", username, rel, timestamp),
         _ => format!("{}/.versions/{}", storage_path, timestamp),
@@ -827,7 +890,10 @@ pub async fn update_file_content(
         .await?;
 
     if size_delta != 0 {
-        state.auth.update_user_bytes(user.id, size_delta).await?;
+        state
+            .auth
+            .update_user_bytes(file.owner_id, size_delta)
+            .await?;
     }
 
     let updated = File {
@@ -855,12 +921,15 @@ pub async fn update_file_content(
         .delete(&format!(".thumbs/{}.jpg", file_id.to_hex()))
         .await;
 
-    state.events.emit_file_created(user.id, &updated).await;
+    state
+        .events
+        .emit_file_created(updated.owner_id, &updated)
+        .await;
 
     state
         .sync_log
         .record(super::audit::file_event(
-            user.id,
+            updated.owner_id,
             uncloud_common::SyncOperation::ContentReplaced,
             updated.id,
             updated.storage_path.clone(),
@@ -872,7 +941,7 @@ pub async fn update_file_content(
     {
         let state_clone = state.clone();
         let file_id = updated.id.to_hex();
-        let owner_id = user.id.to_hex();
+        let owner_id = updated.owner_id.to_hex();
         let username = user.username.clone();
         let name = updated.name.clone();
         tokio::spawn(async move {
@@ -1148,6 +1217,13 @@ pub async fn init_upload(
     let chunk_size = req
         .chunk_size
         .unwrap_or(state.config.uploads.max_chunk_size as i64);
+    let max_chunk_size = state.config.uploads.max_chunk_size as i64;
+    if req.size < 0 || !(1..=max_chunk_size).contains(&chunk_size) {
+        return Err(AppError::BadRequest(format!(
+            "size must not be negative and chunk_size must be between 1 and {max_chunk_size}"
+        )));
+    }
+    validate_name(&req.filename)?;
 
     let storage_id = state.storage.resolve_storage_for_parent(parent_id).await?;
     let storage = state.storage.get_storage(storage_id).await?;
@@ -1188,11 +1264,12 @@ pub async fn upload_chunk(
     let collection = state.db.collection::<UploadChunk>("upload_chunks");
 
     let upload = collection
-        .find_one(doc! { "upload_id": &upload_id, "user_id": user.id })
+        .find_one(doc! { "upload_id": &upload_id, "user_id": user.id, "chunk_size": { "$gt": 0 } })
         .await?
         .ok_or_else(|| AppError::NotFound("Upload not found".to_string()))?;
 
-    if query.index >= upload.total_chunks() {
+    let total_chunks = upload.total_chunks();
+    if query.index < 0 || query.index >= total_chunks {
         return Err(AppError::BadRequest("Invalid chunk index".to_string()));
     }
 
@@ -1200,16 +1277,47 @@ pub async fn upload_chunk(
         return Ok(StatusCode::OK); // Already received
     }
 
-    let backend = state.storage.get_backend(upload.storage_id).await?;
-    backend.append_temp(&upload.temp_path, &body).await?;
+    let expected = if query.index == total_chunks - 1 {
+        upload.total_size - upload.chunk_size * i64::from(total_chunks - 1)
+    } else {
+        upload.chunk_size
+    };
+    if body.len() as i64 != expected {
+        return Err(AppError::BadRequest(format!(
+            "Chunk {} must be {expected} bytes, got {}",
+            query.index,
+            body.len()
+        )));
+    }
 
-    // Update chunks received
-    collection
+    // Chunks are appended to one temp file, so they have to arrive in order.
+    // Claiming the index in the same filter keeps two parallel requests from
+    // both appending.
+    let claimed = collection
         .update_one(
-            doc! { "upload_id": &upload_id },
+            doc! {
+                "upload_id": &upload_id,
+                "chunks_received": { "$size": query.index },
+            },
             doc! { "$push": { "chunks_received": query.index } },
         )
         .await?;
+    if claimed.modified_count == 0 {
+        return Err(AppError::Conflict(format!(
+            "Chunk {} is out of order",
+            query.index
+        )));
+    }
+
+    let backend = state.storage.get_backend(upload.storage_id).await?;
+    if let Err(e) = backend.append_temp(&upload.temp_path, &body).await {
+        // The temp may hold part of the chunk, so this upload cannot go on.
+        let _ = backend.abort_temp(&upload.temp_path).await;
+        collection
+            .delete_one(doc! { "upload_id": &upload_id })
+            .await?;
+        return Err(e);
+    }
 
     // Emit progress
     let progress = (upload.chunks_received.len() + 1) as f64 / upload.total_chunks() as f64;
@@ -1230,7 +1338,7 @@ pub async fn complete_upload(
     let collection = state.db.collection::<UploadChunk>("upload_chunks");
 
     let upload = collection
-        .find_one(doc! { "upload_id": &upload_id, "user_id": user.id })
+        .find_one(doc! { "upload_id": &upload_id, "user_id": user.id, "chunk_size": { "$gt": 0 } })
         .await?
         .ok_or_else(|| AppError::NotFound("Upload not found".to_string()))?;
 
@@ -1242,28 +1350,26 @@ pub async fn complete_upload(
         )));
     }
 
-    // Resolve effective owner for shared folder uploads
-    let (effective_owner_id, effective_username) = if let Some(pid) = upload.parent_id {
-        let folders_coll = state.db.collection::<Folder>("folders");
-        match folders_coll
-            .find_one(doc! { "_id": pid, "deleted_at": mongodb::bson::Bson::Null })
-            .await?
-        {
-            Some(parent) if parent.owner_id != user.id => {
-                let owner_username = {
-                    let users_coll = state.db.collection::<User>("users");
-                    users_coll
-                        .find_one(doc! { "_id": parent.owner_id })
-                        .await?
-                        .map(|u| u.username)
-                        .unwrap_or_else(|| user.username.clone())
-                };
-                (parent.owner_id, owner_username)
+    // Resolve effective owner for shared folder uploads. The folder may have
+    // been trashed, or the share revoked, since the upload began.
+    let (effective_owner_id, effective_username) = match upload.parent_id {
+        Some(pid) => {
+            let parent = state
+                .db
+                .collection::<Folder>("folders")
+                .find_one(doc! { "_id": pid, "deleted_at": mongodb::bson::Bson::Null })
+                .await?
+                .ok_or_else(|| AppError::NotFound("Parent folder not found".to_string()))?;
+            if !check_folder_access(&state.db, user.id, pid)
+                .await?
+                .can_write()
+            {
+                return Err(AppError::Forbidden("Read-only access".into()));
             }
-            _ => (user.id, user.username.clone()),
+            let owner_username = super::audit::username_of(&state.db, parent.owner_id).await;
+            (parent.owner_id, owner_username)
         }
-    } else {
-        (user.id, user.username.clone())
+        None => (user.id, user.username.clone()),
     };
 
     // Reject duplicate names. The partial unique index on `files` is the
@@ -1414,7 +1520,7 @@ pub async fn copy_file(
     }
 
     if !user.has_quota_space(file.size_bytes) {
-        return Err(AppError::Forbidden("Access denied".into()));
+        return Err(AppError::Forbidden("Quota exceeded".into()));
     }
 
     // Destination parent: None (same as source) | Some("") = root | Some(id) = folder
@@ -1431,6 +1537,7 @@ pub async fn copy_file(
         .name
         .filter(|n| !n.is_empty())
         .unwrap_or_else(|| format!("Copy of {}", file.name));
+    validate_name(&dest_name)?;
 
     // Conflict check
     if check_name_conflict(&state.db, user.id, dest_parent_id, &dest_name, None, None).await? {
@@ -1448,15 +1555,8 @@ pub async fn copy_file(
     )
     .await?;
 
-    // Read source bytes and write to destination
     let backend = state.storage.get_backend(file.storage_id).await?;
-    let mut reader = backend.read(&file.storage_path).await?;
-    let mut data = Vec::new();
-    reader
-        .read_to_end(&mut data)
-        .await
-        .map_err(|e| AppError::Storage(format!("Failed to read source file: {}", e)))?;
-    backend.write(&dst_path, &data).await?;
+    backend.copy(&file.storage_path, &dst_path).await?;
 
     let new_file = File::new(
         file.storage_id,
@@ -1521,7 +1621,7 @@ pub async fn cancel_upload(
     let collection = state.db.collection::<UploadChunk>("upload_chunks");
 
     let upload = collection
-        .find_one(doc! { "upload_id": &upload_id, "user_id": user.id })
+        .find_one(doc! { "upload_id": &upload_id, "user_id": user.id, "chunk_size": { "$gt": 0 } })
         .await?
         .ok_or_else(|| AppError::NotFound("Upload not found".to_string()))?;
 

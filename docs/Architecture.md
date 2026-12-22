@@ -295,18 +295,18 @@ Files are stored at their **logical path** so the filesystem mirrors the user's 
     .uncloud/
       versions/
         photos/vacation/cat.jpg/
-          2024-01-15T103000Z            <- previous version blobs
-          2024-03-10T092215Z
+          2024-01-15T103000Z-1a2b3c4d   <- previous version blobs
+          2024-03-10T092215Z-5e6f7a8b
       trash/
-        2024-03-15T142200Z/
-          photos/vacation/old-photo.jpg <- deleted files at their original paths
+        photos/vacation/old-photo.jpg/
+          2024-03-15T142200Z-9c0d1e2f   <- deleted file
   bob/
     ...
 ```
 
 - **Current file** lives at `{username}/{logical/path/filename}`
-- **Previous versions** live at `{username}/.uncloud/versions/{logical/path/filename}/{iso-timestamp}`
-- **Deleted files** live at `{username}/.uncloud/trash/{deleted-at-iso}/` mirroring original path
+- **Previous versions** live at `{username}/.uncloud/versions/{logical/path/filename}/{iso-timestamp}-{random}`
+- **Deleted files** live at `{username}/.uncloud/trash/{logical/path/filename}/{deleted-at-iso}-{random}`. The random suffix keeps two deletes or edits of one path within the same second apart
 - **Thumbnails** live at `.thumbs/{file_id}.jpg` inside the storage backend
 - The `.uncloud/` directory is hidden from the file browser UI but fully navigable on disk
 
@@ -328,6 +328,8 @@ pub trait StorageBackend: Send + Sync {
     async fn abort_temp(&self, temp_path: &str) -> Result<()>;
     async fn rename(&self, from: &str, to: &str) -> Result<()>;
     async fn archive_version(&self, current: &str, version: &str) -> Result<()>;
+    async fn copy(&self, from: &str, to: &str) -> Result<()>;
+    async fn concat_temps(&self, parts: &[String]) -> Result<(String, String)>;
     async fn move_to_trash(&self, current: &str, trash: &str) -> Result<()>;
     async fn restore_from_trash(&self, trash: &str, restore: &str) -> Result<()>;
 }
@@ -423,7 +425,7 @@ All authenticated routes are mounted under both `/api/...` and `/api/v1/...`. Th
 | `/api/files/{fid}/versions/{vid}/restore` | POST | Restore version |
 | `/api/uploads/init` | POST | Init chunked upload |
 | `/api/uploads/simple` | POST | Simple single-request upload |
-| `/api/uploads/{id}/chunk` | POST | Upload chunk |
+| `/api/uploads/{id}/chunk?index=N` | POST | Upload chunk; in ascending order, each exactly `chunk_size` bytes except the last |
 | `/api/uploads/{id}/complete` | POST | Complete chunked upload |
 | `/api/uploads/{id}` | DELETE | Cancel upload |
 | `/api/folders` | GET/POST | List/create folders |
@@ -518,7 +520,8 @@ All authenticated routes are mounted under both `/api/...` and `/api/v1/...`. Th
 | `/api/admin/rescan-jobs/{id}` | GET | Rescan job status |
 | `/api/admin/rescan-jobs/{id}/cancel` | POST | Cancel rescan job |
 | `/api/admin/users` | GET/POST | List/create users |
-| `/api/admin/users/{id}` | PUT/DELETE | Update/delete user |
+| `/api/admin/users/{id}` | PUT/DELETE | Update user or disable indefinitely and retain files |
+| `/api/admin/users/{id}/purge` | DELETE | Permanently remove a previously deleted account and data (admin only) |
 | `/api/admin/users/{id}/approve` | POST | Approve pending user |
 | `/api/admin/users/{id}/disable` | POST | Disable user account |
 | `/api/admin/users/{id}/enable` | POST | Re-enable user account |
@@ -611,7 +614,7 @@ auth:
   # registration mode: open | approval | invite_only | disabled | demo
   registration: open
   # demo_quota_bytes: 52428800     # 50MB quota for demo accounts
-  # demo_ttl_hours: 24             # auto-purge demo accounts after N hours
+  # demo_ttl_hours: 24             # disable demo accounts after N hours
 
 uploads:
   max_chunk_size: 10485760         # 10MB
