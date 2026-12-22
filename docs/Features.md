@@ -146,7 +146,7 @@ Share a folder directly with another Uncloud user (in addition to anonymous publ
 
 Time-based one-time-password 2FA, opt-in per user.
 
-- **DB**: `User.totp_enabled: bool` + `User.totp_secret: Option<String>` (Base32, **not** encrypted at rest); `totp_challenges` collection holds short-lived two-step-login tokens and their attempt counters
+- **DB**: `User.totp_enabled: bool` + `User.totp_secret: Option<String>` (Base32, **not** encrypted at rest); `totp_challenges` collection holds short-lived two-step-login tokens; `User.totp_attempts` records recent attempts
 - **Setup flow**: `POST /api/auth/totp/setup` returns `{ secret, otpauth_uri, qr_svg, recovery_codes }`, where `qr_svg` is a PNG data URI despite its name; the UI shows the QR code and the secret for manual entry. `POST /api/auth/totp/enable` with a verifying code activates it; `POST /api/auth/totp/disable` removes it (requires a TOTP or recovery code)
 - **Login flow**: `POST /api/auth/login` returns `LoginResponse { totp_required: true, totp_token: <challenge> }` if TOTP is enabled; client then `POST /api/auth/totp/verify` with `{ totp_token, code }` (TOTP or one-time recovery code) and gets a session. After 10 attempts within 15 minutes, counted per user across all challenges, further codes get 429.
 - **Limitation**: the native sync engine (`uncloud-client`, used by the desktop and Android apps) signs in with a stored password and cannot answer a TOTP challenge. Sync stops for accounts that enable TOTP.
