@@ -325,11 +325,50 @@ async fn totp_guessing_is_throttled_across_challenges() {
         }
     }
 
+    // Simulate the TTL monitor removing all expired five-minute challenges.
+    app.db
+        .collection::<Document>("totp_challenges")
+        .delete_many(doc! {})
+        .await
+        .unwrap();
     let challenge = login_challenge(&app, "alice").await;
     assert_eq!(
         verify(&app, &challenge, &current_code(&secret)).await,
         StatusCode::TOO_MANY_REQUESTS,
         "a fresh challenge must not reset the budget"
+    );
+    let old =
+        mongodb::bson::DateTime::from_chrono(chrono::Utc::now() - chrono::Duration::minutes(16));
+    app.db
+        .collection::<Document>("users")
+        .update_one(
+            doc! { "username": "alice" },
+            doc! { "$set": { "totp_attempts": vec![old; 10] } },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        verify(&app, &challenge, &current_code(&secret)).await,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn password_change_invalidates_pending_totp() {
+    let app = TestApp::new().await;
+    app.register_and_login("alice").await;
+    let (secret, _) = enable_totp(&app).await;
+    let challenge = login_challenge(&app, "alice").await;
+    app.server
+        .post("/api/auth/change-password")
+        .json(&json!({
+            "current_password":"password123!", "new_password":"another-password!"
+        }))
+        .await
+        .assert_status_success();
+    assert_eq!(
+        verify(&app, &challenge, &current_code(&secret)).await,
+        StatusCode::UNAUTHORIZED
     );
 }
 
@@ -348,5 +387,24 @@ async fn active_totp_cannot_be_replaced_without_a_code() {
         verify(&app, &challenge, &current_code(&secret)).await,
         StatusCode::OK,
         "the original authenticator keeps working"
+    );
+}
+
+#[tokio::test]
+async fn admin_reset_invalidates_pending_totp() {
+    let app = TestApp::new().await;
+    let user = app.register_and_login("alice").await;
+    let id = user["id"].as_str().unwrap();
+    let (secret, _) = enable_totp(&app).await;
+    let challenge = login_challenge(&app, "alice").await;
+    app.create_admin_and_login("admin", "password123!").await;
+    app.server
+        .post(&format!("/api/admin/users/{id}/reset-password"))
+        .json(&json!({ "new_password": "another-password!" }))
+        .await
+        .assert_status(StatusCode::NO_CONTENT);
+    assert_eq!(
+        verify(&app, &challenge, &current_code(&secret)).await,
+        StatusCode::UNAUTHORIZED
     );
 }

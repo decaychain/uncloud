@@ -415,24 +415,6 @@ pub async fn setup_indexes(db: &Database) -> Result<()> {
         )
         .await?;
 
-    // Kept past their own 5-minute expiry: the TOTP throttle sums attempts over
-    // every challenge a user received inside the window.
-    let totp_challenges = db.collection::<mongodb::bson::Document>("totp_challenges");
-    totp_challenges
-        .create_index(
-            IndexModel::builder()
-                .keys(mongodb::bson::doc! { "created_at": 1 })
-                .options(
-                    IndexOptions::builder()
-                        .expire_after(std::time::Duration::from_secs(
-                            crate::services::auth::TOTP_ATTEMPT_WINDOW_MINUTES as u64 * 60,
-                        ))
-                        .build(),
-                )
-                .build(),
-        )
-        .await?;
-
     // Backup locks — same singleton-by-scope shape; mutually exclusive with
     // migration_locks. Server refuses to start if either is held; backup and
     // migrate refuse to start if the other is held.

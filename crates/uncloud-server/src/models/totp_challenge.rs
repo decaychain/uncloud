@@ -20,9 +20,6 @@ pub struct TotpChallenge {
     pub created_at: DateTime<Utc>,
     #[serde(with = "chrono_datetime_as_bson_datetime")]
     pub expires_at: DateTime<Utc>,
-    /// Codes tried against this challenge. Summed per user to throttle guessing.
-    #[serde(default)]
-    pub attempts: i64,
 }
 
 impl TotpChallenge {
@@ -40,7 +37,6 @@ impl TotpChallenge {
             device_name: device.map(|value| value.name.clone()),
             created_at: now,
             expires_at: now + chrono::Duration::minutes(5),
-            attempts: 0,
         }
     }
 

@@ -26,7 +26,7 @@ const REFRESH_TOKEN_GRACE_MINUTES: i64 = 5;
 /// guessing succeeds within hours. The budget is per user because anyone who
 /// knows the password can request a fresh challenge at will.
 const MAX_TOTP_ATTEMPTS: i64 = 10;
-pub(crate) const TOTP_ATTEMPT_WINDOW_MINUTES: i64 = 15;
+const TOTP_ATTEMPT_WINDOW_MINUTES: i64 = 15;
 
 // ── Return types for login ───────────────────────────────────────────────────
 
@@ -712,9 +712,12 @@ impl AuthService {
 
     // ── Password management ────────────────────────────────────────────────────
 
-    /// End every session and device login of a user, except the session whose
+    /// Clear pending challenges and end every session and device login except the session whose
     /// token is `keep`.
     pub async fn revoke_all_sessions(&self, user_id: ObjectId, keep: Option<&str>) -> Result<()> {
+        self.totp_challenges
+            .delete_many(doc! { "user_id": user_id })
+            .await?;
         let kept = match keep {
             Some(token) => self
                 .sessions
@@ -1103,15 +1106,27 @@ impl AuthService {
             .filter(|user| user.status == UserStatus::Active)
             .ok_or(AppError::Unauthorized)?;
 
-        // Count the attempt before checking the code, so parallel guesses
-        // cannot all slip in under the limit.
-        self.totp_challenges
+        // Reserve a slot atomically on the account. Challenge expiry and TTL
+        // cleanup cannot shorten the window. Rejected guesses never grow it.
+        let window_ms = chrono::Duration::minutes(TOTP_ATTEMPT_WINDOW_MINUTES).num_milliseconds();
+        let recent = doc! { "$filter": {
+            "input": { "$ifNull": ["$totp_attempts", []] },
+            "as": "attempt",
+            "cond": { "$gt": ["$$attempt", { "$subtract": ["$$NOW", window_ms] }] },
+        }};
+        let reserved = self
+            .users
             .update_one(
-                doc! { "_id": challenge.id },
-                doc! { "$inc": { "attempts": 1_i64 } },
+                doc! {
+                    "_id": user.id,
+                    "$expr": { "$lt": [{ "$size": recent.clone() }, MAX_TOTP_ATTEMPTS] },
+                },
+                vec![doc! { "$set": {
+                    "totp_attempts": { "$concatArrays": [recent, ["$$NOW"]] }
+                }}],
             )
             .await?;
-        if self.recent_totp_attempts(user.id).await? > MAX_TOTP_ATTEMPTS {
+        if reserved.matched_count == 0 {
             return Err(AppError::TooManyRequests(
                 "Too many attempts. Please try again later.".to_string(),
             ));
@@ -1134,7 +1149,22 @@ impl AuthService {
             return Err(AppError::BadRequest("Invalid TOTP code".to_string()));
         }
 
-        // Deleting all of them also resets the attempt budget.
+        // A password change or another verification may have consumed it.
+        if self
+            .totp_challenges
+            .delete_one(doc! { "_id": challenge.id })
+            .await?
+            .deleted_count
+            == 0
+        {
+            return Err(AppError::Unauthorized);
+        }
+        self.users
+            .update_one(
+                doc! { "_id": user.id },
+                doc! { "$unset": { "totp_attempts": "" } },
+            )
+            .await?;
         self.totp_challenges
             .delete_many(doc! { "user_id": user.id })
             .await?;
@@ -1165,22 +1195,6 @@ impl AuthService {
         };
 
         Ok((user, session, device_token))
-    }
-
-    async fn recent_totp_attempts(&self, user_id: ObjectId) -> Result<i64> {
-        let since = Utc::now() - chrono::Duration::minutes(TOTP_ATTEMPT_WINDOW_MINUTES);
-        let mut cursor = self
-            .totp_challenges
-            .find(doc! {
-                "user_id": user_id,
-                "created_at": { "$gt": mongodb::bson::DateTime::from_chrono(since) },
-            })
-            .await?;
-        let mut attempts = 0;
-        while cursor.advance().await? {
-            attempts += cursor.deserialize_current()?.attempts;
-        }
-        Ok(attempts)
     }
 
     fn verify_totp_code(&self, secret_b32: &str, code: &str) -> Result<bool> {
