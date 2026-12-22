@@ -530,7 +530,8 @@ pub async fn permanently_delete(
             &state,
             doc! { "_id": item_id, "owner_id": user.id, "deleted_at": { "$ne": bson::Bson::Null } },
         )
-        .await?;
+        .await?
+        .complete()?;
 
         state
             .sync_log
@@ -589,7 +590,9 @@ async fn permanently_delete_folder_recursive(
 ) -> Result<()> {
     let folders_coll = state.db.collection::<Folder>("folders");
 
-    purge_files(state, doc! { "owner_id": user_id, "parent_id": folder_id }).await?;
+    purge_files(state, doc! { "owner_id": user_id, "parent_id": folder_id })
+        .await?
+        .complete()?;
 
     // Recurse into subfolders
     let mut sf_cursor = folders_coll
@@ -631,6 +634,7 @@ pub async fn empty_trash(
             ))
             .await;
     }
+    files.complete()?;
 
     Ok(StatusCode::NO_CONTENT)
 }

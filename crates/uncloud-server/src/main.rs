@@ -771,5 +771,6 @@ async fn purge_expired_trash(
             files.bytes
         );
     }
+    files.complete()?;
     Ok(())
 }

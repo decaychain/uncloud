@@ -296,6 +296,10 @@ pub fn Trash() -> Element {
                                             }
                                             Err(e) => {
                                                 show_empty_confirm.set(false);
+                                                // Some items may be gone even so.
+                                                if let Ok(left) = use_files::list_trash().await {
+                                                    items.set(left);
+                                                }
                                                 error.set(Some(e));
                                             }
                                         }

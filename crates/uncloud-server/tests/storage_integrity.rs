@@ -329,7 +329,16 @@ async fn deleting_a_user_retains_files_until_explicit_admin_purge() {
         .await
         .assert_status(StatusCode::CONFLICT);
     assert_eq!(std::fs::read(&orphan).unwrap(), b"untracked");
+    assert_eq!(
+        std::fs::read(&blob).unwrap(),
+        b"secret",
+        "a refused purge deletes nothing"
+    );
     std::fs::remove_file(orphan).unwrap();
+    // Removing a mail account leaves its messages behind, and a rescan skips them.
+    let mail = app.storage_path().join("bob/.uncloud/mail/v1/accounts/1");
+    std::fs::create_dir_all(&mail).unwrap();
+    std::fs::write(mail.join("raw.eml"), b"mail").unwrap();
     delete(&app, &purge).await;
 
     assert!(files_on_disk(&app.storage_path().join("bob")).is_empty());
@@ -348,6 +357,76 @@ async fn deleting_a_user_retains_files_until_explicit_admin_purge() {
             .unwrap();
         assert_eq!(left, 0, "{collection}");
     }
+}
+
+#[tokio::test]
+async fn purge_spares_an_account_sharing_the_directory() {
+    let app = TestApp::new().await;
+    let user = app.register_and_login("a_b").await;
+    let id = user["id"].as_str().unwrap();
+    app.create_admin_and_login("boss", "password123!").await;
+    // Usernames like this could be registered in the past.
+    app.db
+        .collection::<Document>("users")
+        .update_one(
+            doc! { "username": "boss" },
+            doc! { "$set": { "username": "a\\b" } },
+        )
+        .await
+        .unwrap();
+    let kept = upload(&app, "kept.txt", "kept", None).await;
+
+    let path = format!("/api/admin/users/{id}");
+    delete(&app, &path).await;
+    app.server
+        .delete(&format!("{path}/purge"))
+        .await
+        .assert_status(StatusCode::CONFLICT);
+    assert_eq!(content(&app, &kept).await, "kept");
+}
+
+#[tokio::test]
+async fn a_failing_storage_does_not_hold_up_other_trash() {
+    use uncloud_server::services::purge::purge_trash;
+    let app = TestApp::new().await;
+    let files = app.db.collection::<Document>("files");
+    app.register_and_login("alice").await;
+    let outer = folder(&app, "outer", None).await;
+    let inner = folder(&app, "inner", Some(&outer)).await;
+    let stuck = upload(&app, "stuck.txt", "stuck", Some(&inner)).await;
+    delete(&app, &format!("/api/folders/{outer}")).await;
+    let loose = upload(&app, "loose.txt", "x", None).await;
+    delete(&app, &format!("/api/files/{loose}")).await;
+    let empty = folder(&app, "empty", None).await;
+    delete(&app, &format!("/api/folders/{empty}")).await;
+
+    let by_id = doc! { "_id": ObjectId::parse_str(&stuck).unwrap() };
+    let row = files.find_one(by_id.clone()).await.unwrap().unwrap();
+    let storage_id = row.get_object_id("storage_id").unwrap();
+    let set_storage =
+        |id: ObjectId| files.update_one(by_id.clone(), doc! { "$set": { "storage_id": id } });
+    set_storage(ObjectId::new()).await.unwrap();
+
+    app.server
+        .delete("/api/trash")
+        .await
+        .assert_status(StatusCode::INTERNAL_SERVER_ERROR);
+    let left = trash_names(&app).await;
+    assert!(!left.contains(&"loose.txt".to_string()), "{left:?}");
+    assert!(!left.contains(&"empty".to_string()), "{left:?}");
+
+    for name in ["user1", "user2", "user3", "user4"] {
+        app.register_and_login(name).await;
+        let id = upload(&app, "x.txt", "x", None).await;
+        delete(&app, &format!("/api/files/{id}")).await;
+    }
+    let (purged, _) = purge_trash(&app.state, doc! {}).await.unwrap();
+    assert_eq!((purged.count, purged.failed), (4, 1));
+
+    set_storage(storage_id).await.unwrap();
+    app.login("alice", "password123!").await;
+    assert_eq!(restore(&app, &stuck, json!({})).await, StatusCode::OK);
+    assert_eq!(content(&app, &stuck).await, "stuck");
 }
 
 #[tokio::test]

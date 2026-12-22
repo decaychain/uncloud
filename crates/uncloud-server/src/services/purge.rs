@@ -2,6 +2,7 @@
 //! blobs they point to.
 
 use mongodb::bson::{doc, oid::ObjectId, Bson, Document};
+use std::collections::HashSet;
 use tokio::sync::{Mutex, MutexGuard};
 
 use crate::error::{AppError, Result};
@@ -77,9 +78,26 @@ async fn purge_file_blobs(state: &AppState, file: &File) -> Result<()> {
 }
 
 #[derive(Debug, Default)]
+#[must_use = "files that could not be removed are only reported here"]
 pub struct PurgedFiles {
     pub count: u64,
     pub bytes: i64,
+    /// Files kept, rows included, because their storage failed.
+    pub failed: u64,
+    /// Folders those files are in. Restoring a file needs its folder.
+    failed_parents: HashSet<ObjectId>,
+}
+
+impl PurgedFiles {
+    pub fn complete(&self) -> Result<()> {
+        if self.failed == 0 {
+            return Ok(());
+        }
+        Err(AppError::Storage(format!(
+            "{} file(s) could not be deleted and were kept",
+            self.failed
+        )))
+    }
 }
 
 // Serialize destructive operations with restore and retention in this server.
@@ -105,7 +123,8 @@ pub(crate) async fn lock_trash(state: &AppState, id: ObjectId) -> Result<MutexGu
     Ok(guard)
 }
 
-/// Permanently delete every file matching `filter` and release its quota.
+/// Permanently delete every file matching `filter` and release its quota. A
+/// file whose storage fails is kept for a retry and does not stop the others.
 pub(crate) async fn purge_files(state: &AppState, filter: Document) -> Result<PurgedFiles> {
     let files_coll = state.db.collection::<File>("files");
     let mut purged = PurgedFiles::default();
@@ -113,7 +132,12 @@ pub(crate) async fn purge_files(state: &AppState, filter: Document) -> Result<Pu
     let mut cursor = files_coll.find(filter).await?;
     while cursor.advance().await? {
         let file: File = cursor.deserialize_current()?;
-        purge_file_blobs(state, &file).await?;
+        if let Err(e) = purge_file_blobs(state, &file).await {
+            tracing::warn!("Keeping file {}, its storage failed: {e}", file.id);
+            purged.failed += 1;
+            purged.failed_parents.extend(file.parent_id);
+            continue;
+        }
         // Two purges can overlap (auto-purge and "empty trash"); only the one
         // that removes the row may release its quota.
         if files_coll
@@ -170,19 +194,28 @@ pub async fn purge_trash(state: &AppState, extra: Document) -> Result<(PurgedFil
         let (removed, count) = purge_trash_for_owner(state, filter.clone()).await?;
         total.count += removed.count;
         total.bytes += removed.bytes;
+        total.failed += removed.failed;
         folders += count;
     }
     Ok((total, folders))
 }
 
-async fn purge_trash_for_owner(state: &AppState, filter: Document) -> Result<(PurgedFiles, u64)> {
+async fn purge_trash_for_owner(
+    state: &AppState,
+    mut filter: Document,
+) -> Result<(PurgedFiles, u64)> {
     let files = purge_files(state, filter.clone()).await?;
-    let folders = state
-        .db
-        .collection::<Document>("folders")
-        .delete_many(filter)
-        .await?
-        .deleted_count;
+    let folders_coll = state.db.collection::<Document>("folders");
+    let mut kept = HashSet::new();
+    let mut pending: Vec<ObjectId> = files.failed_parents.iter().copied().collect();
+    while let Some(id) = pending.pop() {
+        if kept.insert(id) {
+            let folder = folders_coll.find_one(doc! { "_id": id }).await?;
+            pending.extend(folder.and_then(|f| f.get_object_id("parent_id").ok()));
+        }
+    }
+    filter.insert("_id", doc! { "$nin": kept.into_iter().collect::<Vec<_>>() });
+    let folders = folders_coll.delete_many(filter).await?.deleted_count;
     Ok((files, folders))
 }
 
@@ -258,6 +291,86 @@ async fn purge_mail_blobs(state: &AppState, user_id: ObjectId) -> Result<()> {
     Ok(())
 }
 
+/// Every blob under a user's directory, with its storage.
+async fn user_blobs(state: &AppState, prefix: &str) -> Result<Vec<(ObjectId, String)>> {
+    let mut blobs = Vec::new();
+    for storage in state.storage.list_storages().await? {
+        let backend = state.storage.get_backend(storage.id).await?;
+        blobs.extend(
+            backend
+                .scan(prefix)
+                .await?
+                .into_iter()
+                .filter(|entry| !entry.is_dir)
+                .map(|entry| (storage.id, entry.path)),
+        );
+    }
+    Ok(blobs)
+}
+
+fn untracked_error(path: &str) -> AppError {
+    AppError::Conflict(format!(
+        "Untracked files remain, for example `{path}`. Rescan the storage or remove them, then retry."
+    ))
+}
+
+/// Refuse a purge that would run into files the database does not know, or
+/// into another account's files, while nothing has been deleted yet.
+async fn check_purgeable(
+    state: &AppState,
+    user: &User,
+    prefix: &str,
+    internal: &str,
+) -> Result<()> {
+    use crate::routes::files::sanitize_path_component;
+
+    let mut others = state
+        .db
+        .collection::<Document>("users")
+        .find(doc! { "_id": { "$ne": user.id } })
+        .projection(doc! { "username": 1 })
+        .await?;
+    while others.advance().await? {
+        let other = others.deserialize_current()?;
+        let name = other.get_str("username").unwrap_or_default();
+        if format!("{}/", sanitize_path_component(name)) == prefix {
+            return Err(AppError::Conflict(format!(
+                "The account `{name}` keeps its files in the same directory"
+            )));
+        }
+    }
+
+    let mut owned = HashSet::new();
+    let mut tracked = HashSet::new();
+    let mut files = state
+        .db
+        .collection::<File>("files")
+        .find(doc! { "owner_id": user.id })
+        .await?;
+    while files.advance().await? {
+        let file = files.deserialize_current()?;
+        owned.insert(file.id);
+        // Like `purge_file_blobs`: a trashed file no longer owns this path.
+        if file.deleted_at.is_none() {
+            tracked.insert((file.storage_id, file.storage_path));
+        }
+        if let Some(path) = file.trash_path {
+            tracked.insert((file.storage_id, path));
+        }
+    }
+    let versions = state.db.collection::<FileVersion>("file_versions");
+    for blob in user_blobs(state, prefix).await? {
+        if blob.1.starts_with(internal) || tracked.contains(&blob) {
+            continue;
+        }
+        let version = versions.find_one(doc! { "storage_path": &blob.1 }).await?;
+        if !version.is_some_and(|v| owned.contains(&v.file_id)) {
+            return Err(untracked_error(&blob.1));
+        }
+    }
+    Ok(())
+}
+
 /// Only the administrator purge route calls this. Keep the disabled user until
 /// every backend confirms cleanup, including any files awaiting a rescan.
 pub async fn purge_user(state: &AppState, user_id: ObjectId) -> Result<()> {
@@ -268,25 +381,30 @@ pub async fn purge_user(state: &AppState, user_id: ObjectId) -> Result<()> {
         .find_one(filter.clone())
         .await?
         .ok_or_else(|| AppError::Conflict("Delete the account before purging it".into()))?;
-    remove_rows(state, user_id, ACCESS_COLLECTIONS).await?;
-    purge_files(state, doc! { "owner_id": user_id }).await?;
-    purge_mail_blobs(state, user_id).await?;
     let prefix = format!(
         "{}/",
         crate::routes::files::sanitize_path_component(&user.username)
     );
-    for storage in state.storage.list_storages().await? {
-        let backend = state.storage.get_backend(storage.id).await?;
-        if backend
-            .scan(&prefix)
-            .await?
-            .iter()
-            .any(|entry| !entry.is_dir)
-        {
-            return Err(AppError::Conflict(
-                "Untracked files remain. Rescan storage before retrying.".into(),
-            ));
+    let internal = format!("{prefix}.uncloud/");
+    check_purgeable(state, &user, &prefix, &internal).await?;
+
+    remove_rows(state, user_id, ACCESS_COLLECTIONS).await?;
+    purge_files(state, doc! { "owner_id": user_id })
+        .await?
+        .complete()?;
+    purge_mail_blobs(state, user_id).await?;
+    // What is left in `.uncloud` belongs to nothing, such as the messages of a
+    // removed mail account. A rescan skips that directory, so it has to go here.
+    for (storage_id, path) in user_blobs(state, &prefix).await? {
+        if !path.starts_with(&internal) {
+            return Err(untracked_error(&path));
         }
+        state
+            .storage
+            .get_backend(storage_id)
+            .await?
+            .delete(&path)
+            .await?;
     }
     remove_rows(state, user_id, USER_COLLECTIONS).await?;
     users.delete_one(filter).await?;
