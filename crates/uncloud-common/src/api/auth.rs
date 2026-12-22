@@ -111,6 +111,8 @@ pub struct TotpVerifyRequest {
 pub struct TotpSetupResponse {
     pub secret: String,
     pub otpauth_uri: String,
+    /// `data:image/png;base64,...` URI, to be used as an image source. The name
+    /// is historical and kept for compatibility with deployed clients.
     pub qr_svg: String,
     pub recovery_codes: Vec<String>,
 }

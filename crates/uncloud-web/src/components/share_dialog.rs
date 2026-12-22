@@ -14,6 +14,7 @@ pub fn ShareDialog(
     let mut max_downloads = use_signal(|| None::<i64>);
     let mut share_url = use_signal(|| None::<String>);
     let mut loading = use_signal(|| false);
+    let mut error = use_signal(|| None::<String>);
 
     let on_create = move |_| {
         let resource_id = resource_id.clone();
@@ -28,6 +29,7 @@ pub fn ShareDialog(
 
         spawn(async move {
             loading.set(true);
+            error.set(None);
 
             match crate::hooks::use_shares::create_share(
                 &resource_id,
@@ -39,14 +41,9 @@ pub fn ShareDialog(
             .await
             {
                 Ok(share) => {
-                    let base = web_sys::window()
-                        .map(|w| w.location().origin().unwrap_or_default())
-                        .unwrap_or_default();
-                    share_url.set(Some(format!("{}/share/{}", base, share.token)));
+                    share_url.set(Some(crate::hooks::use_shares::share_link(&share.token)));
                 }
-                Err(e) => {
-                    web_sys::console::error_1(&e.into());
-                }
+                Err(e) => error.set(Some(e)),
             }
 
             loading.set(false);
@@ -98,6 +95,9 @@ pub fn ShareDialog(
                     }
                 } else {
                     div { class: "flex flex-col gap-4",
+                        if let Some(message) = error() {
+                            div { class: "alert alert-error text-sm", span { "{message}" } }
+                        }
                         div { class: "form-control",
                             label { class: "label cursor-pointer",
                                 span { class: "label-text", "Password protect" }
@@ -168,7 +168,7 @@ pub fn ShareDialog(
                         button {
                             class: "btn btn-primary",
                             onclick: on_create,
-                            disabled: loading(),
+                            disabled: loading() || (use_password() && password().is_empty()),
                             if loading() {
                                 span { class: "loading loading-spinner loading-sm" }
                                 "Creating..."

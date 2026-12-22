@@ -46,6 +46,9 @@ pub enum AppError {
 
     #[error("{0}")]
     MethodNotAllowed(String),
+
+    #[error("{0}")]
+    TooManyRequests(String),
 }
 
 impl IntoResponse for AppError {
@@ -99,6 +102,7 @@ impl IntoResponse for AppError {
                 )
             }
             AppError::MethodNotAllowed(_) => (StatusCode::METHOD_NOT_ALLOWED, self.to_string()),
+            AppError::TooManyRequests(_) => (StatusCode::TOO_MANY_REQUESTS, self.to_string()),
             AppError::RangeNotSatisfiable(total) => {
                 let body = Json(json!({ "error": "Range not satisfiable" }));
                 return (

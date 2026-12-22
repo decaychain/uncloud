@@ -110,12 +110,8 @@ pub async fn create_user(
     State(state): State<Arc<AppState>>,
     Json(req): Json<CreateUserRequest>,
 ) -> Result<(StatusCode, Json<UserResponse>)> {
-    // Validate input
-    if req.username.len() < 3 || req.username.len() > 32 {
-        return Err(AppError::Validation(
-            "Username must be between 3 and 32 characters".to_string(),
-        ));
-    }
+    uncloud_common::validation::validate_username(&req.username)
+        .map_err(|e| AppError::Validation(e.to_string()))?;
     if req.password.len() < 8 {
         return Err(AppError::Validation(
             "Password must be at least 8 characters".to_string(),
@@ -242,6 +238,10 @@ pub async fn update_user(
     collection
         .update_one(doc! { "_id": user_id }, update)
         .await?;
+
+    if req.password.is_some() {
+        state.auth.revoke_all_sessions(user_id, None).await?;
+    }
 
     let updated_user = collection
         .find_one(doc! { "_id": user_id })

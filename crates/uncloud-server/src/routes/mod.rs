@@ -38,8 +38,8 @@ use axum::{
 use std::sync::Arc;
 
 use crate::middleware::{
-    admin_meta_middleware, admin_middleware, auth_middleware, request_meta_middleware,
-    require_files_delete, require_files_write, require_music_feature, require_tasks_feature,
+    admin_meta_middleware, admin_middleware, auth_middleware, deny_scoped_tokens,
+    oauth_scope_guard, request_meta_middleware, require_files_delete, require_files_write, require_music_feature, require_tasks_feature,
     sigv4_middleware,
 };
 use crate::AppState;
@@ -55,6 +55,10 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/auth/totp/verify", post(auth::totp_verify))
         .route("/auth/invite/{token}", get(auth::validate_invite))
         .route("/public/{token}", get(shares::get_public_share))
+        .route(
+            "/public/{token}/contents",
+            get(shares::public_share_contents),
+        )
         .route("/public/{token}/download", get(shares::download_public))
         .route(
             "/public/{token}/verify",
@@ -668,6 +672,7 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .nest("/api", auth_api.clone())
         .nest("/api/v1", auth_api.merge(v1_only))
         .layer(middleware::from_fn(request_meta_middleware))
+        .layer(middleware::from_fn(oauth_scope_guard))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,
@@ -745,6 +750,7 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/apps/{name}", any(apps::proxy_handler))
         .route("/apps/{name}/", any(apps::proxy_handler))
         .route("/apps/{name}/{*path}", any(apps::proxy_handler))
+        .layer(middleware::from_fn(deny_scoped_tokens))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,

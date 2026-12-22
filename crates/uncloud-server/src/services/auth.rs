@@ -22,6 +22,12 @@ use crate::models::{
 
 const REFRESH_TOKEN_GRACE_MINUTES: i64 = 5;
 
+/// A code has six digits and three are valid at any moment, so unthrottled
+/// guessing succeeds within hours. The budget is per user because anyone who
+/// knows the password can request a fresh challenge at will.
+const MAX_TOTP_ATTEMPTS: i64 = 10;
+const TOTP_ATTEMPT_WINDOW_MINUTES: i64 = 15;
+
 // ── Return types for login ───────────────────────────────────────────────────
 
 pub enum LoginOutcome {
@@ -153,12 +159,9 @@ impl AuthService {
         status: UserStatus,
         invite: Option<Invite>,
     ) -> Result<User> {
-        // Validate input
-        if username.len() < 3 || username.len() > 32 {
-            return Err(AppError::Validation(
-                "Username must be between 3 and 32 characters".to_string(),
-            ));
-        }
+        // The username is also the root of the user's storage paths.
+        uncloud_common::validation::validate_username(&username)
+            .map_err(|e| AppError::Validation(e.to_string()))?;
         if password.len() < 8 {
             return Err(AppError::Validation(
                 "Password must be at least 8 characters".to_string(),
@@ -709,12 +712,38 @@ impl AuthService {
 
     // ── Password management ────────────────────────────────────────────────────
 
+    /// Clear pending challenges and end every session and device login except the session whose
+    /// token is `keep`.
+    pub async fn revoke_all_sessions(&self, user_id: ObjectId, keep: Option<&str>) -> Result<()> {
+        self.totp_challenges
+            .delete_many(doc! { "user_id": user_id })
+            .await?;
+        let kept = match keep {
+            Some(token) => self
+                .sessions
+                .find_one(doc! { "token": token, "user_id": user_id })
+                .await?
+                .map(|s| s.id),
+            None => None,
+        };
+        self.device_refresh_tokens
+            .delete_many(doc! { "user_id": user_id, "session_id": { "$ne": kept } })
+            .await?;
+        self.sessions
+            .delete_many(doc! { "user_id": user_id, "_id": { "$ne": kept } })
+            .await?;
+        Ok(())
+    }
+
     /// Change password for the authenticated user (requires current password).
+    /// Signs out every other session, since a password change is how a user
+    /// reacts to a compromised account.
     pub async fn change_password(
         &self,
         user_id: ObjectId,
         current_password: &str,
         new_password: &str,
+        current_session: Option<&str>,
     ) -> Result<()> {
         if new_password.len() < 8 {
             return Err(AppError::Validation(
@@ -745,7 +774,7 @@ impl AuthService {
             )
             .await?;
 
-        Ok(())
+        self.revoke_all_sessions(user_id, current_session).await
     }
 
     /// Admin: reset a user's password without knowing the current one.
@@ -772,7 +801,7 @@ impl AuthService {
             return Err(AppError::NotFound("User not found".to_string()));
         }
 
-        Ok(())
+        self.revoke_all_sessions(user_id, None).await
     }
 
     /// Admin: change a user's role.
@@ -925,12 +954,12 @@ impl AuthService {
         .map_err(|e| AppError::Internal(format!("TOTP creation failed: {}", e)))?;
 
         let otpauth_uri = totp.get_url();
-        let qr_svg = totp
+        let qr_png = totp
             .get_qr_png()
             .map_err(|e| AppError::Internal(format!("QR generation failed: {}", e)))?;
-        let qr_base64 = format!(
+        let qr_data_uri = format!(
             "data:image/png;base64,{}",
-            base64::engine::general_purpose::STANDARD.encode(&qr_svg)
+            base64::engine::general_purpose::STANDARD.encode(&qr_png)
         );
 
         // Generate 8 recovery codes
@@ -943,10 +972,12 @@ impl AuthService {
             recovery_codes_hashed.push(hash);
         }
 
-        // Store secret and hashed recovery codes (but don't enable yet)
-        self.users
+        // Store secret and hashed recovery codes (but don't enable yet). Must not
+        // touch an active second factor: replacing it takes a code, via disable.
+        let result = self
+            .users
             .update_one(
-                doc! { "_id": user_id },
+                doc! { "_id": user_id, "totp_enabled": { "$ne": true } },
                 doc! { "$set": {
                     "totp_secret": &secret_base32,
                     "recovery_codes": &recovery_codes_hashed,
@@ -954,11 +985,16 @@ impl AuthService {
                 }},
             )
             .await?;
+        if result.matched_count == 0 {
+            return Err(AppError::BadRequest(
+                "Two-factor authentication is already enabled".to_string(),
+            ));
+        }
 
         Ok(TotpSetupData {
             secret: secret_base32,
             otpauth_uri,
-            qr_svg: qr_base64,
+            qr_svg: qr_data_uri,
             recovery_codes: recovery_codes_plain,
         })
     }
@@ -993,7 +1029,8 @@ impl AuthService {
         Ok(())
     }
 
-    /// Disable TOTP for a user (requires a valid TOTP code as confirmation).
+    /// Disable TOTP for a user. A recovery code is accepted too: someone who
+    /// lost the authenticator has no other way to set up a new one.
     pub async fn disable_totp(&self, user_id: ObjectId, code: &str) -> Result<()> {
         let user = self
             .users
@@ -1010,7 +1047,11 @@ impl AuthService {
             .as_deref()
             .ok_or_else(|| AppError::Internal("TOTP enabled but no secret".to_string()))?;
 
-        if !self.verify_totp_code(secret_b32, code)? {
+        if !self.verify_totp_code(secret_b32, code)?
+            && !self
+                .try_recovery_code(user_id, &user.recovery_codes, code)
+                .await?
+        {
             return Err(AppError::BadRequest("Invalid TOTP code".to_string()));
         }
 
@@ -1062,7 +1103,34 @@ impl AuthService {
             .users
             .find_one(doc! { "_id": challenge.user_id })
             .await?
+            .filter(|user| user.status == UserStatus::Active)
             .ok_or(AppError::Unauthorized)?;
+
+        // Reserve a slot atomically on the account. Challenge expiry and TTL
+        // cleanup cannot shorten the window. Rejected guesses never grow it.
+        let window_ms = chrono::Duration::minutes(TOTP_ATTEMPT_WINDOW_MINUTES).num_milliseconds();
+        let recent = doc! { "$filter": {
+            "input": { "$ifNull": ["$totp_attempts", []] },
+            "as": "attempt",
+            "cond": { "$gt": ["$$attempt", { "$subtract": ["$$NOW", window_ms] }] },
+        }};
+        let reserved = self
+            .users
+            .update_one(
+                doc! {
+                    "_id": user.id,
+                    "$expr": { "$lt": [{ "$size": recent.clone() }, MAX_TOTP_ATTEMPTS] },
+                },
+                vec![doc! { "$set": {
+                    "totp_attempts": { "$concatArrays": [recent, ["$$NOW"]] }
+                }}],
+            )
+            .await?;
+        if reserved.matched_count == 0 {
+            return Err(AppError::TooManyRequests(
+                "Too many attempts. Please try again later.".to_string(),
+            ));
+        }
 
         let secret_b32 = user
             .totp_secret
@@ -1081,9 +1149,24 @@ impl AuthService {
             return Err(AppError::BadRequest("Invalid TOTP code".to_string()));
         }
 
-        // Delete the challenge
-        self.totp_challenges
+        // A password change or another verification may have consumed it.
+        if self
+            .totp_challenges
             .delete_one(doc! { "_id": challenge.id })
+            .await?
+            .deleted_count
+            == 0
+        {
+            return Err(AppError::Unauthorized);
+        }
+        self.users
+            .update_one(
+                doc! { "_id": user.id },
+                doc! { "$unset": { "totp_attempts": "" } },
+            )
+            .await?;
+        self.totp_challenges
+            .delete_many(doc! { "user_id": user.id })
             .await?;
 
         // Create session
@@ -1139,21 +1222,21 @@ impl AuthService {
         hashed_codes: &[String],
         code: &str,
     ) -> Result<bool> {
-        for (i, hash) in hashed_codes.iter().enumerate() {
+        for hash in hashed_codes {
             if self.verify_password(code, hash)? {
-                // Remove the used recovery code
-                let mut remaining = hashed_codes.to_vec();
-                remaining.remove(i);
-                self.users
+                // The filter makes redemption atomic: of two requests racing
+                // on the same code, only one still finds it.
+                let result = self
+                    .users
                     .update_one(
-                        doc! { "_id": user_id },
-                        doc! { "$set": {
-                            "recovery_codes": remaining,
-                            "updated_at": mongodb::bson::DateTime::now(),
-                        }},
+                        doc! { "_id": user_id, "recovery_codes": hash },
+                        doc! {
+                            "$pull": { "recovery_codes": hash },
+                            "$set": { "updated_at": mongodb::bson::DateTime::now() },
+                        },
                     )
                     .await?;
-                return Ok(true);
+                return Ok(result.modified_count == 1);
             }
         }
         Ok(false)

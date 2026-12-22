@@ -6,8 +6,8 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::json;
 use tracing::instrument;
 use uncloud_common::{
-    CreateFolderRequest, EffectiveStrategyResponse, FileResponse, FolderResponse, SyncTreeResponse,
-    UpdateFolderRequest, UserResponse,
+    CreateFolderRequest, EffectiveStrategyResponse, FileResponse, FolderResponse, LoginResponse,
+    SyncTreeResponse, UpdateFolderRequest, UserResponse,
 };
 
 mod error;
@@ -102,7 +102,11 @@ impl Client {
             .json(&body)
             .send()
             .await?;
-        self.parse(resp).await
+        let login: LoginResponse = self.parse(resp).await?;
+        if login.totp_required {
+            return Err(ClientError::TotpRequired);
+        }
+        login.user.ok_or(ClientError::Unauthenticated)
     }
 
     pub async fn logout(&self) -> Result<()> {

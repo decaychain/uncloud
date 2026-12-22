@@ -8,7 +8,7 @@ use axum_extra::extract::CookieJar;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
-use crate::models::{ApiToken, User, UserRole};
+use crate::models::{ApiToken, User, UserRole, UserStatus};
 use crate::AppState;
 
 const SESSION_COOKIE: &str = "session";
@@ -77,7 +77,9 @@ async fn resolve_bearer_token(
             return None;
         }
         if let Ok(Some(user)) = state.auth.get_user_by_id(api_token.user_id).await {
-            return Some((user, api_token.scopes));
+            if user.status == UserStatus::Active {
+                return Some((user, api_token.scopes));
+            }
         }
     }
 
@@ -90,26 +92,6 @@ pub async fn auth_middleware(
     mut request: Request,
     next: Next,
 ) -> Response {
-    // Try cookie first
-    let cookie_val = jar.get(SESSION_COOKIE).map(|c| c.value().to_string());
-    let bearer_val = request
-        .headers()
-        .get("Authorization")
-        .and_then(|h| h.to_str().ok())
-        .map(|s| s.to_string());
-    let origin_val = request
-        .headers()
-        .get("Origin")
-        .and_then(|h| h.to_str().ok())
-        .map(|s| s.to_string());
-    tracing::debug!(
-        "AUTH: cookie={:?}, bearer={:?}, origin={:?}, uri={}",
-        cookie_val,
-        bearer_val,
-        origin_val,
-        request.uri()
-    );
-
     if let Some(cookie) = jar.get(SESSION_COOKIE) {
         if let Ok((user, _session)) = state.auth.validate_session(cookie.value()).await {
             request.extensions_mut().insert(AuthUser(user));
@@ -199,7 +181,19 @@ pub async fn admin_middleware(
             .and_then(|h| h.to_str().ok())
             .and_then(|h| h.strip_prefix("Bearer "))
         {
-            resolved_user = resolve_bearer_token(&state, bearer).await.map(|(u, _)| u);
+            // There is no admin scope, so an OAuth app must not reach admin
+            // routes even when the person who authorized it is an admin.
+            resolved_user = match resolve_bearer_token(&state, bearer).await {
+                Some((_, Some(_))) => {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        "Not available to third-party applications",
+                    )
+                        .into_response();
+                }
+                Some((user, None)) => Some(user),
+                None => None,
+            };
         }
     }
 

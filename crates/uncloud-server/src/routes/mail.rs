@@ -7,7 +7,7 @@ use std::{
 use axum::{
     body::Body,
     extract::{Multipart, Path, Query, State},
-    http::{header, StatusCode},
+    http::{header, HeaderValue, StatusCode},
     response::Response,
     Json,
 };
@@ -48,7 +48,10 @@ use crate::models::{
     MailFolder, MailIdentity, MailMessage, MailServerConfig, User,
 };
 use crate::routes::apps::{deliver_webhooks, EVENT_FILE_CREATED};
-use crate::routes::files::{check_name_conflict, file_to_response, resolve_storage_path};
+use crate::routes::files::{
+    check_name_conflict, content_disposition, file_to_response, is_safe_inline,
+    resolve_storage_path,
+};
 use crate::services::mail::{
     decode_imap_utf7_path, decode_mail_header_text, RemoteMailAddress, RemoteMailbox,
     RemoteMessageBody,
@@ -4038,20 +4041,26 @@ async fn stream_attachment_response(
         .as_deref()
         .filter(|value| !value.trim().is_empty())
         .unwrap_or("attachment");
-    let content_disposition = format!(
-        "{disposition}; filename=\"{}\"",
-        filename.replace('"', "\\\"")
-    );
+    // The sender chose this value, so it may not even be a legal header.
     let content_type = attachment
         .content_type
         .as_deref()
         .filter(|value| !value.trim().is_empty())
-        .unwrap_or("application/octet-stream");
+        .and_then(|value| HeaderValue::from_str(value).ok())
+        .unwrap_or_else(|| HeaderValue::from_static("application/octet-stream"));
+    let disposition = match content_type.to_str() {
+        Ok(mime) if is_safe_inline(mime) => disposition,
+        _ => "attachment",
+    };
 
     let mut response = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type)
-        .header(header::CONTENT_DISPOSITION, content_disposition);
+        .header(
+            header::CONTENT_DISPOSITION,
+            content_disposition(disposition, filename),
+        )
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
     if let Some(size) = attachment.size_bytes {
         response = response.header(header::CONTENT_LENGTH, size);
     }

@@ -501,7 +501,9 @@ impl SyncEngine {
         while let Some(e) = current {
             if let Some(ce) = e.downcast_ref::<ClientError>() {
                 return match ce {
-                    ClientError::Network(_) | ClientError::Unauthenticated => {
+                    ClientError::Network(_)
+                    | ClientError::Unauthenticated
+                    | ClientError::TotpRequired => {
                         SyncState::NotConnected
                     }
                     ClientError::Api { status, .. } if *status == 401 || *status == 403 => {

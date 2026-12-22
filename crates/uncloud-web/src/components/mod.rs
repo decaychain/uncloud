@@ -20,6 +20,7 @@ pub mod music;
 pub mod oauth_consent;
 pub mod passwords;
 pub mod player;
+pub mod public_share;
 pub mod right_drawer;
 pub mod scroll_sentinel;
 pub mod search;

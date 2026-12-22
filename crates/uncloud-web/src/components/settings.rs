@@ -1692,7 +1692,7 @@ fn ChangePasswordSection() -> Element {
 
 #[component]
 fn TotpSection() -> Element {
-    let auth_state = use_context::<Signal<AuthState>>();
+    let mut auth_state = use_context::<Signal<AuthState>>();
     let totp_enabled = auth_state()
         .user
         .as_ref()
@@ -1707,6 +1707,7 @@ fn TotpSection() -> Element {
     let mut success = use_signal(|| None::<String>);
     let mut recovery_codes = use_signal(|| None::<Vec<String>>);
     let mut show_disable = use_signal(|| false);
+    let mut secret_copied = use_signal(|| false);
 
     let on_setup = move |_| {
         spawn(async move {
@@ -1735,7 +1736,7 @@ fn TotpSection() -> Element {
                     confirm_code.set(String::new());
                     success.set(Some("Two-factor authentication enabled.".to_string()));
                     if let Ok(user) = use_auth::me().await {
-                        use_context::<Signal<AuthState>>().write().user = Some(user);
+                        auth_state.write().user = Some(user);
                     }
                 }
                 Err(e) => error.set(Some(e)),
@@ -1756,7 +1757,7 @@ fn TotpSection() -> Element {
                     disable_code.set(String::new());
                     success.set(Some("Two-factor authentication disabled.".to_string()));
                     if let Ok(user) = use_auth::me().await {
-                        use_context::<Signal<AuthState>>().write().user = Some(user);
+                        auth_state.write().user = Some(user);
                     }
                 }
                 Err(e) => error.set(Some(e)),
@@ -1814,12 +1815,11 @@ fn TotpSection() -> Element {
                         form { class: "flex items-end gap-2 mt-2", onsubmit: on_disable,
                             div { class: "form-control flex-1",
                                 label { class: "label",
-                                    span { class: "label-text text-sm", "Enter TOTP code to confirm" }
+                                    span { class: "label-text text-sm", "Enter a TOTP or recovery code to confirm" }
                                 }
                                 input {
                                     class: "input input-bordered input-sm",
                                     r#type: "text",
-                                    inputmode: "numeric",
                                     placeholder: "000000",
                                     value: "{disable_code}",
                                     oninput: move |evt| disable_code.set(evt.value()),
@@ -1848,9 +1848,49 @@ fn TotpSection() -> Element {
                         p { class: "text-sm text-base-content/70 text-center",
                             "Scan this QR code with your authenticator app, then enter the 6-digit code to confirm."
                         }
-                        div {
-                            class: "p-4 bg-white rounded-lg",
-                            dangerous_inner_html: "{data.qr_svg}",
+                        div { class: "alert alert-warning text-sm",
+                            span {
+                                "File sync in the desktop and Android apps cannot sign in with two-factor authentication yet. It will stop working once their current session ends."
+                            }
+                        }
+                        img {
+                            class: "p-4 bg-white rounded-lg w-56 h-56",
+                            style: "image-rendering: pixelated",
+                            src: "{data.qr_svg}",
+                            alt: "QR code for two-factor setup",
+                        }
+                        div { class: "form-control w-full",
+                            label { class: "label", r#for: "totp-secret",
+                                span { class: "label-text text-sm", "Can't scan it? Enter this key manually" }
+                            }
+                            div { class: "join w-full",
+                                input {
+                                    id: "totp-secret",
+                                    class: "input input-bordered input-sm join-item flex-1 min-w-0 font-mono",
+                                    readonly: true,
+                                    value: "{data.secret}",
+                                }
+                                button {
+                                    class: "btn btn-sm join-item",
+                                    r#type: "button",
+                                    onclick: move |_| {
+                                        let secret = data.secret.clone();
+                                        spawn(async move {
+                                            let Some(window) = web_sys::window() else { return };
+                                            let write = window.navigator().clipboard().write_text(&secret);
+                                            if wasm_bindgen_futures::JsFuture::from(write).await.is_ok() {
+                                                secret_copied.set(true);
+                                                gloo_timers::future::TimeoutFuture::new(2000).await;
+                                                secret_copied.set(false);
+                                            }
+                                        });
+                                    },
+                                    if secret_copied() { "Copied" } else { "Copy" }
+                                }
+                            }
+                            span { class: "label-text-alt mt-1 text-base-content/60",
+                                "Time-based (TOTP), SHA-1, 6 digits, 30 seconds"
+                            }
                         }
                         form { class: "flex items-end gap-2 w-full", onsubmit: on_enable,
                             div { class: "form-control flex-1",

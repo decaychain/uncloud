@@ -11,6 +11,9 @@ pub enum ClientError {
     #[error("not authenticated")]
     Unauthenticated,
 
+    #[error("two-factor authentication is not supported by this app yet")]
+    TotpRequired,
+
     #[error("I/O error: {0}")]
     Io(String),
 }

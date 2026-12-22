@@ -62,11 +62,13 @@ A request hits a protected route. The middleware:
 2. If the token has `expires_at` and it's past, rejects.
 3. Attaches `(AuthUser, Option<Vec<Scope>>)` to the request extensions.
    Sessions and legacy PATs attach `None` (= "no scope filter, full access").
-4. Routes that opt in to scope checking (Phase 1+ work) extract the scopes
-   and gate behaviour. Routes that don't (everything today) ignore them.
+4. `oauth_scope_guard` (`middleware/scope.rs`) checks scoped tokens against an
+   allow-list of file-related routes and denies everything else with 403:
+   token, credential, mail, finance, sharing, consent, admin and app-proxy
+   routes. A new route is therefore closed to OAuth apps until it is listed.
+   `/mcp` checks scopes per tool.
 
-This keeps the blast radius of Phase 0 tiny: the entire existing API
-surface is unchanged for sessions and PATs.
+Sessions and PATs are not affected.
 
 ## Scopes (initial set)
 
