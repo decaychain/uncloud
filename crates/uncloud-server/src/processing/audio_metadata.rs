@@ -16,6 +16,7 @@ const AUDIO_MIME_TYPES: &[&str] = &[
     "audio/ogg",
     "audio/opus",
     "audio/mp4",
+    "audio/m4a",
     "audio/x-m4a",
     "audio/aac",
     "audio/wav",
@@ -151,5 +152,23 @@ impl FileProcessor for AudioMetadataProcessor {
             .map_err(|e| format!("Failed to update metadata: {}", e))?;
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn common_music_files_are_recognised_by_extension() {
+        for name in [
+            "a.mp3", "a.flac", "a.ogg", "a.opus", "a.m4a", "a.aac", "a.wav",
+        ] {
+            let mime = mime_guess::from_path(name).first_or_octet_stream();
+            assert!(
+                AUDIO_MIME_TYPES.contains(&mime.essence_str()),
+                "{name} is {mime}"
+            );
+        }
     }
 }
