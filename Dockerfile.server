@@ -41,7 +41,7 @@ COPY crates/uncloud-common/ crates/uncloud-common/
 RUN cd crates/uncloud-web && dx build --release
 
 # Stage 2: Build the server with embedded frontend
-FROM rust:1.91-bookworm AS builder
+FROM rust:1.95-bookworm AS builder
 
 # RUST_TARGET selects which musl triple to build for. Caller passes either
 # x86_64-unknown-linux-musl (default) or aarch64-unknown-linux-musl, matching
