@@ -38,9 +38,9 @@ hex.workspace = true
 md-5 = "0.10"
 serde_yaml.workspace = true
 futures.workspace = true
-async-imap = { version = "0.11", default-features = false, features = ["runtime-tokio"] }
-imap-proto = "0.16"
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+async-imap = { version = "0.12", default-features = false, features = ["runtime-tokio"] }
+imap-proto = "0.17"
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
 rustls-native-certs = "0.8"
 lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1-rustls-tls", "pool"] }
 mail-parser = "0.11"
@@ -49,21 +49,21 @@ kuchikiki = "0.8.8-speedreader"
 aes-gcm = "0.10"
 
 # Additional server deps
-axum-extra = { version = "0.10", features = ["cookie"] }
+axum-extra = { version = "0.12", features = ["cookie"] }
 tower-cookies = "0.11"
-base64 = "0.22"
+base64 = "0.23"
 libc = "0.2"
 tokio-util = { version = "0.7", features = ["io"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
-kamadak-exif = "0.5"
-lofty = "0.22"
-meilisearch-sdk = "0.28"
-pdf-extract = "0.7"
+kamadak-exif = "0.6"
+lofty = "0.26"
+meilisearch-sdk = "0.33"
+pdf-extract = "0.12"
 hmac = "0.12"
 totp-rs = { version = "5", features = ["otpauth", "qr", "gen_secret"] }
 http-body-util = "0.1"
 subtle = "2"
-quick-xml = { version = "0.37", features = ["serialize"] }
+quick-xml = { version = "0.43", features = ["serialize"] }
 urlencoding = "2"
 url = "2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
@@ -72,7 +72,7 @@ clap = { version = "4", features = ["derive"] }
 aws-sdk-s3 = { version = "1", default-features = false, features = ["behavior-version-latest", "rt-tokio", "rustls"] }
 aws-credential-types = "1"
 aws-smithy-types = { version = "1", features = ["rt-tokio"] }
-russh = "0.60"
+russh = "0.66"
 russh-sftp = "2"
 rustic_core = "0.11"
 rustic_backend = "0.6"
@@ -87,9 +87,8 @@ regex = "1"
 jiff = "0.2"
 
 [dev-dependencies]
-testcontainers = "0.23"
-testcontainers-modules = { version = "0.11", features = ["mongo"] }
-axum-test = "17"
+testcontainers = "0.29"
+axum-test = "21"
 tempfile = "3"
 uncloud-sync = { path = "../uncloud-sync" }
 uncloud-client = { path = "../uncloud-client" }

@@ -12,9 +12,9 @@ serde_json.workspace = true
 chrono.workspace = true
 
 # Web-specific
-gloo-net = "0.6"
-gloo-storage = "0.3"
-gloo-timers = { version = "0.3", features = ["futures"] }
+gloo-net = "0.8"
+gloo-storage = "0.4"
+gloo-timers = { version = "0.4", features = ["futures"] }
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 web-sys = { version = "0.3", features = [
@@ -52,7 +52,7 @@ web-sys = { version = "0.3", features = [
 js-sys = "0.3"
 futures = "0.3"
 urlencoding = "2"
-pulldown-cmark = { version = "0.12", default-features = false, features = ["html"] }
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 keepass = { git = "https://github.com/decaychain/keepass-rs", features = ["save_kdbx4"] }
 totp-rs = { version = "5", features = ["otpauth"] }
 uuid = { version = "1", features = ["v4", "js"] }

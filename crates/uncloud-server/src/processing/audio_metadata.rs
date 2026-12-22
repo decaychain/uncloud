@@ -88,16 +88,16 @@ impl FileProcessor for AudioMetadataProcessor {
                     use lofty::tag::ItemKey;
 
                     meta.title = tag
-                        .get_string(&ItemKey::TrackTitle)
+                        .get_string(ItemKey::TrackTitle)
                         .map(str::to_string)
                         .or_else(|| file_name.rsplit_once('.').map(|(stem, _)| stem.to_string()));
-                    meta.artist = tag.get_string(&ItemKey::TrackArtist).map(str::to_string);
-                    meta.album = tag.get_string(&ItemKey::AlbumTitle).map(str::to_string);
-                    meta.album_artist = tag.get_string(&ItemKey::AlbumArtist).map(str::to_string);
-                    meta.genre = tag.get_string(&ItemKey::Genre).map(str::to_string);
+                    meta.artist = tag.get_string(ItemKey::TrackArtist).map(str::to_string);
+                    meta.album = tag.get_string(ItemKey::AlbumTitle).map(str::to_string);
+                    meta.album_artist = tag.get_string(ItemKey::AlbumArtist).map(str::to_string);
+                    meta.genre = tag.get_string(ItemKey::Genre).map(str::to_string);
                     meta.track_number = tag.track();
                     meta.disc_number = tag.disk();
-                    meta.year = tag.year().map(|y| y as i32);
+                    meta.year = tag.date().map(|date| i32::from(date.year));
 
                     // Extract front cover art
                     use lofty::picture::PictureType;

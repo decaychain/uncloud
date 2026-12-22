@@ -18,7 +18,7 @@ async-trait.workspace = true
 sha2.workspace = true
 bytes = "1"
 
-sqlx = { version = "0.8", features = ["sqlite", "runtime-tokio", "chrono", "migrate"] }
+sqlx = { version = "0.9", features = ["sqlite", "runtime-tokio", "chrono", "migrate"] }
 walkdir = "2"
 uuid.workspace = true
 

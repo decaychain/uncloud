@@ -49,7 +49,6 @@ crates/uncloud-server/
 | Crate | Purpose |
 |---|---|
 | `testcontainers` | Start/stop Docker containers from Rust |
-| `testcontainers-modules` | Pre-built MongoDB container |
 | `axum-test` | In-process TestServer with cookie jar |
 | `tempfile` | Isolated storage directories per test |
 
