@@ -6,6 +6,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::JsValue;
 
 use crate::components::icons::{IconCheck, IconCopy, IconX};
+use crate::hooks::clipboard;
 
 struct ListenerGuard {
     cb: Closure<dyn FnMut(web_sys::Event)>,
@@ -48,15 +49,6 @@ fn short_location(path: &str, fallback_name: &str) -> String {
         .filter(|s| !s.is_empty())
         .unwrap_or("Downloads");
     format!("{file} in {folder}")
-}
-
-fn copy_to_clipboard(path: &str) {
-    if path.is_empty() {
-        return;
-    }
-    if let Some(window) = web_sys::window() {
-        let _ = window.navigator().clipboard().write_text(path);
-    }
 }
 
 #[component]
@@ -166,8 +158,8 @@ pub fn DownloadToast() -> Element {
                                 button {
                                     class: "btn btn-xs btn-ghost",
                                     onclick: move |_| {
-                                        copy_to_clipboard(&full_path_for_copy);
-                                        copied.set(true);
+                                        let path = full_path_for_copy.clone();
+                                        spawn(async move { copied.set(clipboard::copy_text(&path).await) });
                                     },
                                     if copied_now {
                                         IconCheck { class: "w-3.5 h-3.5" }

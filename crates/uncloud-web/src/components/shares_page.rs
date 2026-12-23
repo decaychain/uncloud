@@ -3,7 +3,7 @@ use crate::components::icons::{
     IconUsers, IconX,
 };
 use crate::components::shared_with_me::PermissionBadge;
-use crate::hooks::{use_folder_shares, use_shares};
+use crate::hooks::{clipboard, use_folder_shares, use_shares};
 use crate::router::Route;
 use dioxus::prelude::*;
 use uncloud_common::{FolderShareResponse, ServerEvent, ShareResourceType, ShareResponse};
@@ -149,11 +149,7 @@ fn ShareLinksPanel() -> Element {
                                                         let id = share_id_copy.clone();
                                                         spawn(async move {
                                                             let url = use_shares::share_link(&token);
-                                                            if let Some(window) = web_sys::window() {
-                                                                let clipboard = window.navigator().clipboard();
-                                                                let _ = wasm_bindgen_futures::JsFuture::from(
-                                                                    clipboard.write_text(&url)
-                                                                ).await;
+                                                            if clipboard::copy_text(&url).await {
                                                                 copied_id.set(Some(id));
                                                                 gloo_timers::future::TimeoutFuture::new(2000).await;
                                                                 copied_id.set(None);

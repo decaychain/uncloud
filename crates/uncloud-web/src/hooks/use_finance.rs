@@ -41,7 +41,7 @@ pub async fn create_account(req: &CreateAccountRequest) -> Result<AccountRespons
     if r.ok() || r.status() == 201 {
         r.json::<AccountResponse>().await.map_err(|e| e.to_string())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -58,7 +58,7 @@ pub async fn update_account(
     if r.ok() {
         r.json::<AccountResponse>().await.map_err(|e| e.to_string())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -70,7 +70,7 @@ pub async fn delete_account(id: &str) -> Result<(), String> {
     if r.ok() || r.status() == 204 {
         Ok(())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -118,7 +118,7 @@ pub async fn create_category(
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -137,7 +137,7 @@ pub async fn update_category(
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -149,7 +149,7 @@ pub async fn delete_category(id: &str) -> Result<(), String> {
     if r.ok() || r.status() == 204 {
         Ok(())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -223,7 +223,7 @@ pub async fn transaction_category_summary(
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -241,7 +241,7 @@ pub async fn create_transaction(
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -260,7 +260,7 @@ pub async fn update_transaction(
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -272,7 +272,7 @@ pub async fn delete_transaction(id: &str) -> Result<(), String> {
     if r.ok() || r.status() == 204 {
         Ok(())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -305,7 +305,7 @@ pub async fn list_settlements(
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -319,7 +319,7 @@ pub async fn get_settlement(id: &str) -> Result<FinanceSettlementDetailResponse,
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -337,7 +337,7 @@ pub async fn create_settlement(
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -356,7 +356,7 @@ pub async fn update_settlement(
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -368,7 +368,7 @@ pub async fn delete_settlement(id: &str) -> Result<(), String> {
     if r.ok() || r.status() == 204 {
         Ok(())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -387,7 +387,7 @@ pub async fn create_settlement_entry(
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -407,15 +407,7 @@ pub async fn delete_settlement_entry(
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err(extract_error(r).await)
-    }
-}
-
-async fn extract_error(r: gloo_net::http::Response) -> String {
-    let status = r.status();
-    match r.text().await {
-        Ok(t) if !t.is_empty() => t,
-        _ => format!("HTTP {}", status),
+        Err(api::error_text(r).await)
     }
 }
 
@@ -431,7 +423,7 @@ pub async fn list_import_schemas() -> Result<Vec<ImportSchemaResponse>, String> 
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -449,7 +441,7 @@ pub async fn create_import_schema(
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -468,7 +460,7 @@ pub async fn update_import_schema(
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -480,7 +472,7 @@ pub async fn delete_import_schema(id: &str) -> Result<(), String> {
     if r.ok() {
         Ok(())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -494,7 +486,7 @@ pub async fn clone_import_schema(id: &str) -> Result<ImportSchemaResponse, Strin
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -535,7 +527,7 @@ pub async fn import_csv(
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err(extract_error(resp).await)
+        Err(api::error_text(resp).await)
     }
 }
 
@@ -549,7 +541,7 @@ pub async fn list_import_runs() -> Result<Vec<ImportRunResponse>, String> {
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -563,7 +555,7 @@ pub async fn revert_import_run(id: &str) -> Result<ImportRunResponse, String> {
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -582,7 +574,7 @@ pub async fn reconcile_preview(
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -601,7 +593,7 @@ pub async fn reconcile_apply(
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -617,7 +609,7 @@ pub async fn list_account_snapshots(
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -631,7 +623,7 @@ pub async fn recompute_snapshot(id: &str) -> Result<BalanceSnapshotResponse, Str
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -643,7 +635,7 @@ pub async fn delete_snapshot(id: &str) -> Result<(), String> {
     if r.ok() {
         Ok(())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -657,7 +649,7 @@ pub async fn list_rules() -> Result<Vec<FinanceRuleResponse>, String> {
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -673,7 +665,7 @@ pub async fn create_rule(req: &FinanceRuleRequest) -> Result<FinanceRuleResponse
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -692,7 +684,7 @@ pub async fn update_rule(
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -704,7 +696,7 @@ pub async fn delete_rule(id: &str) -> Result<(), String> {
     if r.ok() {
         Ok(())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -721,7 +713,7 @@ pub async fn reorder_rules(rule_ids: &[String]) -> Result<(), String> {
     if r.ok() || r.status() == 204 {
         Ok(())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -735,7 +727,7 @@ pub async fn apply_rules() -> Result<ApplyRulesResponse, String> {
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -751,6 +743,6 @@ pub async fn test_rule(req: &TestRuleRequest) -> Result<TestRuleResponse, String
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }

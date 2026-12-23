@@ -27,7 +27,7 @@ pub async fn list_accounts() -> Result<Vec<MailAccountResponse>, String> {
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -43,7 +43,7 @@ pub async fn create_account(req: &CreateMailAccountRequest) -> Result<MailAccoun
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -62,7 +62,7 @@ pub async fn update_account(
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -74,7 +74,7 @@ pub async fn delete_account(account_id: &str) -> Result<(), String> {
     if r.ok() || r.status() == 204 {
         Ok(())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -96,7 +96,7 @@ pub async fn set_credential(
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -112,7 +112,7 @@ pub async fn diagnostics(account_id: &str) -> Result<MailProviderDiagnosticsResp
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -131,7 +131,7 @@ pub async fn send_message(
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -145,7 +145,7 @@ pub async fn list_drafts(account_id: &str) -> Result<Vec<MailDraftResponse>, Str
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -164,7 +164,7 @@ pub async fn create_draft(
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -183,7 +183,7 @@ pub async fn update_draft(
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -195,7 +195,7 @@ pub async fn delete_draft(draft_id: &str) -> Result<(), String> {
     if r.ok() || r.status() == 204 {
         Ok(())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -219,7 +219,7 @@ pub async fn upload_draft_attachment(
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -233,7 +233,7 @@ pub async fn delete_draft_attachment(draft_id: &str, attachment_id: &str) -> Res
     if r.ok() || r.status() == 204 {
         Ok(())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -247,7 +247,7 @@ pub async fn list_folders(account_id: &str) -> Result<Vec<MailFolderResponse>, S
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -261,7 +261,7 @@ pub async fn list_identities() -> Result<Vec<MailIdentityResponse>, String> {
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -279,7 +279,7 @@ pub async fn create_identity(
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -298,7 +298,7 @@ pub async fn update_identity(
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -310,7 +310,7 @@ pub async fn delete_identity(identity_id: &str) -> Result<(), String> {
     if r.ok() || r.status() == 204 {
         Ok(())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -326,7 +326,7 @@ pub async fn refresh_folders(account_id: &str) -> Result<Vec<MailFolderResponse>
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -346,7 +346,7 @@ pub async fn update_folder(
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -368,7 +368,7 @@ pub async fn sync_account(
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -393,7 +393,7 @@ pub async fn sync_folder(
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -412,7 +412,7 @@ pub async fn mark_folder_read(
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -426,7 +426,7 @@ pub async fn mark_account_read(account_id: &str) -> Result<MailFolderMarkReadRes
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -448,7 +448,7 @@ pub async fn list_messages(
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -462,7 +462,7 @@ pub async fn get_message(message_id: &str) -> Result<MailMessageDetailResponse, 
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -485,7 +485,7 @@ pub async fn mutate_message(
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -509,7 +509,7 @@ pub async fn bulk_mutate_messages(
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
@@ -533,14 +533,7 @@ pub async fn save_attachment(
             .map(|response| response.file)
             .map_err(|e| e.to_string())
     } else {
-        Err(extract_error(r).await)
+        Err(api::error_text(r).await)
     }
 }
 
-async fn extract_error(r: gloo_net::http::Response) -> String {
-    let status = r.status();
-    match r.text().await {
-        Ok(t) if !t.is_empty() => t,
-        _ => format!("HTTP {status}"),
-    }
-}

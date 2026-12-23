@@ -2,6 +2,7 @@ use dioxus::prelude::*;
 use gloo_storage::{LocalStorage, Storage};
 
 use crate::components::dashboard::{all_tile_ids, default_tile_ids, tile_label};
+use crate::hooks::clipboard;
 use crate::hooks::tauri::{self, SyncLogRow, SyncPhase, SyncState, TauriListener};
 use crate::hooks::use_auth;
 use crate::hooks::use_preferences;
@@ -469,11 +470,7 @@ fn S3AccessKeysSection() -> Element {
                                                     "[default]\naws_access_key_id = {}\naws_secret_access_key = {}",
                                                     secret_ak, secret_sk
                                                 );
-                                                if let Some(window) = web_sys::window() {
-                                                    let clipboard = window.navigator().clipboard();
-                                                    let _ = clipboard.write_text(&text);
-                                                    copied.set(true);
-                                                }
+                                                spawn(async move { copied.set(clipboard::copy_text(&text).await) });
                                             },
                                             if copied() { "Copied!" } else { "Copy as credentials file" }
                                         }
@@ -682,11 +679,8 @@ fn SubsonicAppPasswordsSection() -> Element {
                                         button {
                                             class: "btn btn-sm btn-outline",
                                             onclick: move |_| {
-                                                if let Some(window) = web_sys::window() {
-                                                    let clipboard = window.navigator().clipboard();
-                                                    let _ = clipboard.write_text(&password);
-                                                    copied.set(true);
-                                                }
+                                                let password = password.clone();
+                                                spawn(async move { copied.set(clipboard::copy_text(&password).await) });
                                             },
                                             if copied() { "Copied!" } else { "Copy password" }
                                         }
@@ -1874,9 +1868,7 @@ fn TotpSection() -> Element {
                                     onclick: move |_| {
                                         let secret = data.secret.clone();
                                         spawn(async move {
-                                            let Some(window) = web_sys::window() else { return };
-                                            let write = window.navigator().clipboard().write_text(&secret);
-                                            if wasm_bindgen_futures::JsFuture::from(write).await.is_ok() {
+                                            if clipboard::copy_text(&secret).await {
                                                 secret_copied.set(true);
                                                 gloo_timers::future::TimeoutFuture::new(2000).await;
                                                 secret_copied.set(false);
@@ -2034,11 +2026,8 @@ fn InviteManagementSection() -> Element {
                                         button {
                                             class: "btn btn-sm btn-outline",
                                             onclick: move |_| {
-                                                if let Some(window) = web_sys::window() {
-                                                    let clipboard = window.navigator().clipboard();
-                                                    let _ = clipboard.write_text(&link_copy);
-                                                    copied.set(true);
-                                                }
+                                                let link = link_copy.clone();
+                                                spawn(async move { copied.set(clipboard::copy_text(&link).await) });
                                             },
                                             if copied() { "Copied!" } else { "Copy link" }
                                         }
