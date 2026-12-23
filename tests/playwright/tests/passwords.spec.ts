@@ -243,6 +243,26 @@ test.describe("Passwords", () => {
     await save(page);
   });
 
+  test("a save that arrives after the timeout is not taken for somebody else's", async ({ page }) => {
+    await page.clock.install();
+    const name = await createVault(page);
+    await addEntry(page, { Title: "Slow line" });
+    await page.route("**/content?expected_checksum=*", (route) => route.fetch().then(() => {}));
+    const arrived = page.waitForRequest(/content\?expected_checksum=/);
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await arrived;
+    await page.waitForTimeout(1500);
+    await page.clock.fastForward(16000);
+    await expect(page.getByText(/Saving timed out/)).toBeVisible();
+    await page.unroute("**/content?expected_checksum=*");
+    await addEntry(page, { Title: "Added later" });
+    await save(page);
+    await page.reload();
+    await unlock(page, name);
+    await expect(page.getByRole("button", { name: /Slow line/ })).toBeVisible();
+    await expect(page.getByRole("button", { name: /Added later/ })).toBeVisible();
+  });
+
   test("sign-out locks immediately and joins an in-flight save", async ({ page }) => {
     await page.clock.install();
     await page.context().clearCookies();

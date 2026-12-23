@@ -21,6 +21,9 @@ pub struct VaultState {
     pub converted_from: Option<String>,
     revision: u64,
     saved_revision: u64,
+    /// Revision and checksum of uploads without a confirmed result. The server
+    /// may have stored one of them although the answer never arrived.
+    unconfirmed: Vec<(u64, String)>,
 }
 
 impl VaultState {
@@ -40,6 +43,7 @@ impl VaultState {
             converted_from: None,
             revision: 0,
             saved_revision: 0,
+            unconfirmed: Vec::new(),
         }
     }
 
@@ -60,6 +64,30 @@ impl VaultState {
         self.saved_revision = revision;
         self.checksum = checksum;
         self.converted_from = None;
+        self.unconfirmed.clear();
+    }
+
+    pub fn upload_started(&mut self, revision: u64, checksum: String) {
+        self.unconfirmed.push((revision, checksum));
+    }
+
+    pub fn has_unconfirmed(&self) -> bool {
+        !self.unconfirmed.is_empty()
+    }
+
+    /// If the stored file is one of this vault's own unconfirmed uploads, go
+    /// on from there instead of taking it for somebody else's change.
+    pub fn adopt_upload(&mut self, stored: &str) -> bool {
+        let Some((revision, checksum)) = self
+            .unconfirmed
+            .iter()
+            .find(|(_, checksum)| checksum.eq_ignore_ascii_case(stored))
+            .cloned()
+        else {
+            return false;
+        };
+        self.mark_saved(revision, checksum);
+        true
     }
 }
 
@@ -180,6 +208,26 @@ mod vault_session_tests {
         assert!(vault.is_dirty());
         assert_eq!(vault.checksum, "new");
         vault.mark_saved(vault.revision(), "newer".into());
+        assert!(!vault.is_dirty());
+    }
+
+    #[test]
+    fn an_unconfirmed_upload_is_recognised_but_a_foreign_change_is_not() {
+        let mut session = session();
+        let vault = session.vault.as_mut().unwrap();
+        vault.mark_changed();
+        vault.upload_started(vault.revision(), "first".into());
+        assert!(!vault.adopt_upload("foreign"));
+        assert_eq!(vault.checksum, "old");
+
+        vault.mark_changed();
+        assert!(vault.adopt_upload("first"));
+        assert_eq!(vault.checksum, "first");
+        assert!(vault.is_dirty(), "the later edit is not stored yet");
+        assert!(!vault.has_unconfirmed());
+
+        vault.upload_started(vault.revision(), "second".into());
+        assert!(vault.adopt_upload("second"));
         assert!(!vault.is_dirty());
     }
 

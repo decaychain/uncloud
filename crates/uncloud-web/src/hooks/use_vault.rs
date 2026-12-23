@@ -15,7 +15,19 @@ use crate::vault;
 
 /// How long an unlocked vault may sit unused before it is locked.
 const IDLE_LOCK_MINUTES: i64 = 5;
-const SAVE_TIMEOUT_MS: u32 = 15_000;
+/// How long the server may take to answer, on top of the time for sending.
+const RESPONSE_TIMEOUT_MS: u32 = 15_000;
+/// Slowest connection (about 0.5 Mbit/s) a save still has to work on. Browsers
+/// do not report upload progress to `fetch`, so the limit goes by size.
+const SLOWEST_UPLOAD_BYTES_PER_MS: usize = 64;
+
+fn save_timeout_ms(size: usize) -> u32 {
+    let sending = u32::try_from(size / SLOWEST_UPLOAD_BYTES_PER_MS).unwrap_or(u32::MAX);
+    // Browsers keep timer delays in a signed 32-bit number.
+    RESPONSE_TIMEOUT_MS
+        .saturating_add(sending)
+        .min(i32::MAX as u32)
+}
 
 /// Encrypting blocks the page, so give it a moment to show the spinner first.
 async fn let_page_paint() {
@@ -157,7 +169,7 @@ pub async fn save(
     }
     let_page_paint().await;
 
-    let result = save_with_timeout(session, mode).await;
+    let result = upload_current(session, mode).await;
     let mut session = session.write();
     session.saving = false;
     session.save_error = result.clone().err();
@@ -167,29 +179,70 @@ pub async fn save(
     result
 }
 
-async fn save_with_timeout(
-    session: Signal<VaultSession>,
-    mode: SaveMode,
-) -> Result<(), VaultSaveError> {
+/// Runs a request and aborts it when it takes longer than `timeout_ms`.
+async fn with_timeout<T, F: std::future::Future<Output = T>>(
+    timeout_ms: u32,
+    request: impl FnOnce(web_sys::AbortSignal) -> F,
+) -> Option<T> {
     use futures::future::{select, Either};
-    let controller = web_sys::AbortController::new()
-        .map_err(|_| VaultSaveError::Failed("Could not start the upload.".into()))?;
-    let upload = upload_current(session, mode, controller.signal());
-    match select(Box::pin(upload), TimeoutFuture::new(SAVE_TIMEOUT_MS)).await {
-        Either::Left((result, _)) => result,
+    let controller = web_sys::AbortController::new().ok()?;
+    let request = request(controller.signal());
+    match select(Box::pin(request), TimeoutFuture::new(timeout_ms)).await {
+        Either::Left((result, _)) => Some(result),
         Either::Right(_) => {
             controller.abort();
-            Err(VaultSaveError::Failed(
-                "Saving timed out. Your changes are still in this browser.".into(),
-            ))
+            None
         }
     }
 }
 
+/// Look whether an earlier upload arrived although its answer did not.
+async fn adopt_own_upload(mut session: Signal<VaultSession>) -> bool {
+    let file_id = match session.peek().vault.as_ref() {
+        Some(vault) if vault.has_unconfirmed() => vault.file_id.clone(),
+        _ => return false,
+    };
+    let path = format!("/files/{file_id}");
+    let stored = with_timeout(RESPONSE_TIMEOUT_MS, |signal| async move {
+        let response = api::get(&path)
+            .abort_signal(Some(&signal))
+            .send()
+            .await
+            .ok()?;
+        response.json::<FileResponse>().await.ok()?.checksum_sha256
+    })
+    .await
+    .flatten();
+    let Some(stored) = stored else { return false };
+    session
+        .write()
+        .vault
+        .as_mut()
+        .filter(|vault| vault.file_id == file_id)
+        .is_some_and(|vault| vault.adopt_upload(&stored))
+}
+
 async fn upload_current(
+    session: Signal<VaultSession>,
+    mode: SaveMode,
+) -> Result<(), VaultSaveError> {
+    if adopt_own_upload(session).await && !session.peek().is_dirty() {
+        return Ok(());
+    }
+    match replace_stored(session, mode).await {
+        // An aborted upload can still reach the file after the first look.
+        Err(VaultSaveError::Conflict) if adopt_own_upload(session).await => {}
+        result => return result,
+    }
+    if !session.peek().is_dirty() {
+        return Ok(());
+    }
+    replace_stored(session, mode).await
+}
+
+async fn replace_stored(
     mut session: Signal<VaultSession>,
     mode: SaveMode,
-    signal: web_sys::AbortSignal,
 ) -> Result<(), VaultSaveError> {
     let failed = VaultSaveError::Failed;
     let (file_id, file_name, expected, revision, bytes) = {
@@ -209,24 +262,36 @@ async fn upload_current(
         SaveMode::Checked => format!("/files/{file_id}/content?expected_checksum={expected}"),
         SaveMode::Overwrite => format!("/files/{file_id}/content"),
     };
-    let response = api::post(&path)
-        .abort_signal(Some(&signal))
-        .body(file_form(&bytes, &file_name, None).map_err(failed)?)
-        .map_err(|e| failed(e.to_string()))?
-        .send()
-        .await
-        .map_err(|_| failed("The server could not be reached.".to_string()))?;
-    match response.status() {
-        409 => return Err(VaultSaveError::Conflict),
-        404 => {
-            return Err(failed(
+    let form = file_form(&bytes, &file_name, None).map_err(failed)?;
+    let checksum = vault::sha256_hex(&bytes);
+    if let Some(vault) = session.write().vault.as_mut() {
+        vault.upload_started(revision, checksum.clone());
+    }
+
+    with_timeout(save_timeout_ms(bytes.len()), |signal| async move {
+        let response = api::post(&path)
+            .abort_signal(Some(&signal))
+            .body(form)
+            .map_err(|e| failed(e.to_string()))?
+            .send()
+            .await
+            .map_err(|_| failed("The server could not be reached.".to_string()))?;
+        match response.status() {
+            409 => Err(VaultSaveError::Conflict),
+            404 => Err(failed(
                 "The vault file no longer exists. Save it as a copy to keep your changes."
                     .to_string(),
-            ))
+            )),
+            _ if !response.ok() => Err(failed(api::error_text(response).await)),
+            _ => Ok(()),
         }
-        _ if !response.ok() => return Err(failed(api::error_text(response).await)),
-        _ => {}
-    }
+    })
+    .await
+    .unwrap_or_else(|| {
+        Err(failed(
+            "Saving timed out. Your changes are still in this browser.".into(),
+        ))
+    })?;
 
     let mut session = session.write();
     if let Some(vault) = session
@@ -234,7 +299,7 @@ async fn upload_current(
         .as_mut()
         .filter(|vault| vault.file_id == file_id)
     {
-        vault.mark_saved(revision, vault::sha256_hex(&bytes));
+        vault.mark_saved(revision, checksum);
     }
     Ok(())
 }
@@ -393,4 +458,16 @@ pub async fn remove_recent(file_id: &str) -> Result<(), String> {
         return Err(api::error_text(response).await);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_vaults_get_more_time_to_upload() {
+        assert_eq!(save_timeout_ms(2_000), 15_031);
+        assert_eq!(save_timeout_ms(6_400_000), 115_000);
+        assert_eq!(save_timeout_ms(usize::MAX), i32::MAX as u32);
+    }
 }
