@@ -1610,6 +1610,9 @@ fn ChangePasswordSection() -> Element {
 
             match use_auth::change_password(&current, &new_pw).await {
                 Ok(()) => {
+                    // The change signed every other session out, the sync
+                    // engine's among them.
+                    crate::hooks::native_session::renew_android().await;
                     success.set(true);
                     current_password.set(String::new());
                     new_password.set(String::new());
@@ -1847,11 +1850,6 @@ fn TotpSection() -> Element {
                     div { class: "flex flex-col items-center gap-3",
                         p { class: "text-sm text-base-content/70 text-center",
                             "Scan this QR code with your authenticator app, then enter the 6-digit code to confirm."
-                        }
-                        div { class: "alert alert-warning text-sm",
-                            span {
-                                "File sync in the desktop and Android apps cannot sign in with two-factor authentication yet. It will stop working once their current session ends."
-                            }
                         }
                         img {
                             class: "p-4 bg-white rounded-lg w-56 h-56",

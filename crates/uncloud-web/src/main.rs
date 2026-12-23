@@ -26,6 +26,7 @@ fn main() {
                     hooks::tauri::mark_needs_setup();
                 } else {
                     hooks::device_auth::prepare_android_auth().await;
+                    wasm_bindgen_futures::spawn_local(hooks::native_session::repair_android());
                 }
             } else {
                 match hooks::tauri::get_config().await {

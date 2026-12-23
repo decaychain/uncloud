@@ -433,7 +433,9 @@ pub async fn get_config() -> Option<DesktopConfig> {
     })
 }
 
-/// Set up the sync engine via Tauri. Uses camelCase keys as Tauri 2 expects.
+/// Set up the sync engine with a password. Only for servers that cannot issue
+/// a session for another device, see `hooks::native_session`. Uses camelCase
+/// keys as Tauri 2 expects.
 pub async fn login(
     server: &str,
     username: &str,
@@ -462,6 +464,58 @@ pub async fn login(
         &JsValue::from_str(root_path),
     );
     invoke_raw("login", &args).await.map(|_| ())
+}
+
+/// Device ID and name the native side identifies itself with.
+pub async fn get_device_info() -> Result<uncloud_common::DeviceInfo, String> {
+    let info = invoke_raw("get_device_info", &Object::new()).await?;
+    let field = |key: &str| {
+        Reflect::get(&info, &JsValue::from_str(key))
+            .ok()
+            .and_then(|value| value.as_string())
+            .ok_or_else(|| format!("device info has no {key}"))
+    };
+    Ok(uncloud_common::DeviceInfo {
+        id: field("id")?,
+        name: field("name")?,
+    })
+}
+
+/// Hand the native sync engine a session of its own.
+pub async fn adopt_session(
+    server: &str,
+    username: &str,
+    root_path: &str,
+    session_token: &str,
+    refresh_token: &str,
+) -> Result<(), String> {
+    let args = Object::new();
+    for (key, value) in [
+        ("server", server),
+        ("username", username),
+        ("rootPath", root_path),
+        ("sessionToken", session_token),
+        ("refreshToken", refresh_token),
+    ] {
+        let _ = Reflect::set(&args, &JsValue::from_str(key), &JsValue::from_str(value));
+    }
+    invoke_raw("adopt_session", &args).await.map(|_| ())
+}
+
+/// Ask the native side for a working session token after `stale` was refused.
+pub async fn refresh_auth(stale: Option<&str>) -> Result<String, String> {
+    let args = Object::new();
+    if let Some(stale) = stale {
+        let _ = Reflect::set(
+            &args,
+            &JsValue::from_str("staleToken"),
+            &JsValue::from_str(stale),
+        );
+    }
+    invoke_raw("refresh_auth", &args)
+        .await?
+        .as_string()
+        .ok_or_else(|| "no session token".to_string())
 }
 
 pub async fn disconnect() -> Result<(), String> {

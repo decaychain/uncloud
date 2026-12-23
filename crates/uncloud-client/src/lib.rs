@@ -3,15 +3,17 @@ use std::sync::Arc;
 
 use reqwest::cookie::Jar;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
-use serde_json::json;
 use tracing::instrument;
 use uncloud_common::{
-    CreateFolderRequest, EffectiveStrategyResponse, FileResponse, FolderResponse, LoginResponse,
-    SyncTreeResponse, UpdateFolderRequest, UserResponse,
+    CreateFolderRequest, DeviceInfo, EffectiveStrategyResponse, FileResponse, FolderResponse,
+    LoginRequest, LoginResponse, RefreshSessionRequest, RefreshSessionResponse, SyncTreeResponse,
+    UpdateFolderRequest, UserResponse,
 };
 
 mod error;
+mod session;
 pub use error::{ClientError, Result};
+pub use session::{CredentialStore, DeviceCredential, SignInError};
 
 /// Caller identity advertised on every request via `X-Uncloud-*` headers so the
 /// server's audit log can attribute writes. The desktop/mobile apps pass one
@@ -39,6 +41,7 @@ impl ClientIdentity {
 /// is automatically sent on subsequent requests.
 pub struct Client {
     base_url: String,
+    jar: Arc<Jar>,
     http: reqwest::Client,
 }
 
@@ -49,7 +52,7 @@ impl Client {
 
     pub fn with_identity(base_url: &str, identity: ClientIdentity) -> Self {
         let jar = Arc::new(Jar::default());
-        let mut builder = reqwest::Client::builder().cookie_provider(jar);
+        let mut builder = reqwest::Client::builder().cookie_provider(Arc::clone(&jar));
 
         let mut headers = HeaderMap::new();
         if let Some(src) = identity.source.as_deref() {
@@ -74,6 +77,7 @@ impl Client {
         let http = builder.build().expect("failed to build reqwest client");
         Self {
             base_url: base_url.trim_end_matches('/').to_owned(),
+            jar,
             http,
         }
     }
@@ -95,18 +99,83 @@ impl Client {
 
     #[instrument(skip(self, password))]
     pub async fn login(&self, username: &str, password: &str) -> Result<UserResponse> {
-        let body = json!({ "username": username, "password": password });
+        Ok(self.request_login(username, password, None).await?.0)
+    }
+
+    /// Log in and ask for a credential that keeps this device signed in
+    /// without the password. Servers that predate device credentials return
+    /// none.
+    #[instrument(skip(self, password))]
+    pub async fn login_device(
+        &self,
+        username: &str,
+        password: &str,
+        device: &DeviceInfo,
+    ) -> Result<(UserResponse, Option<DeviceCredential>)> {
+        self.request_login(username, password, Some(device.clone()))
+            .await
+    }
+
+    async fn request_login(
+        &self,
+        username: &str,
+        password: &str,
+        device: Option<DeviceInfo>,
+    ) -> Result<(UserResponse, Option<DeviceCredential>)> {
         let resp = self
             .http
             .post(self.url("/api/auth/login"))
-            .json(&body)
+            .json(&LoginRequest {
+                username: username.to_owned(),
+                password: password.to_owned(),
+                device,
+            })
             .send()
             .await?;
         let login: LoginResponse = self.parse(resp).await?;
         if login.totp_required {
             return Err(ClientError::TotpRequired);
         }
-        login.user.ok_or(ClientError::Unauthenticated)
+        let user = login.user.ok_or(ClientError::Unauthenticated)?;
+        let credential = user.session_token.clone().zip(login.refresh_token).map(
+            |(session_token, refresh_token)| DeviceCredential {
+                session_token,
+                refresh_token,
+            },
+        );
+        if let Some(token) = &user.session_token {
+            self.resume(token);
+        }
+        Ok((user, credential))
+    }
+
+    /// Use an existing session. The cookie carries no expiry of its own: the
+    /// server extends sessions while they are used, but does not send the
+    /// cookie again.
+    pub fn resume(&self, session_token: &str) {
+        if let Ok(url) = self.base_url.parse() {
+            self.jar
+                .add_cookie_str(&format!("session={session_token}; Path=/; HttpOnly"), &url);
+        }
+    }
+
+    /// Trade a device's refresh token for a new session. The server replaces
+    /// the refresh token too, so the result has to be saved.
+    pub async fn refresh(&self, refresh_token: &str) -> Result<DeviceCredential> {
+        let resp = self
+            .http
+            .post(self.url("/api/auth/refresh"))
+            .json(&RefreshSessionRequest {
+                refresh_token: refresh_token.to_owned(),
+            })
+            .send()
+            .await?;
+        let refreshed: RefreshSessionResponse = self.parse(resp).await?;
+        self.resume(&refreshed.session_token);
+        Ok(DeviceCredential {
+            session_token: refreshed.session_token,
+            refresh_token: refreshed.refresh_token,
+        })
     }
 
     pub async fn logout(&self) -> Result<()> {

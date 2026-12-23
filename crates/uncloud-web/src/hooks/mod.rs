@@ -3,6 +3,7 @@ pub mod biometric;
 pub mod device_auth;
 pub mod media_session;
 pub mod native_audio;
+pub mod native_session;
 pub mod tauri;
 pub mod use_apps;
 pub mod use_auth;

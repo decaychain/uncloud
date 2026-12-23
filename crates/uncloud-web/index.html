@@ -49,7 +49,7 @@
                     // invalid refresh credential. Protected auth endpoints
                     // such as /auth/me still need transparent recovery.
                     if (!isCredentialRequest(url)) {
-                        if (isAndroid() && typeof window.__uncloud_refresh_auth === 'function') {
+                        if (typeof window.__uncloud_refresh_auth === 'function') {
                             return refreshAuth().then(function (token) {
                                 var retryInit = Object.assign({}, init || {});
                                 var sourceHeaders = retryInit.headers ||

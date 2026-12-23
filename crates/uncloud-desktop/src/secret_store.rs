@@ -6,7 +6,10 @@
 //! to an AES-GCM-encrypted file in the app data dir, using a key embedded
 //! at build time (see `build.rs`). The fallback is weak security by design:
 //! it stops casual file inspection but anyone who can run our binary can
-//! extract the key. The longer-term plan is server-issued bearer tokens.
+//! extract the key.
+//!
+//! What is stored is a credential the server issued for this device. The
+//! password is kept only for servers that do not issue one.
 
 use std::path::{Path, PathBuf};
 
@@ -15,6 +18,8 @@ use aes_gcm::{Aes256Gcm, Nonce};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
 use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use uncloud_client::{CredentialStore, DeviceCredential};
 
 include!(concat!(env!("OUT_DIR"), "/fallback_key.rs"));
 
@@ -36,14 +41,17 @@ pub fn store_password(
     username: &str,
     password: &str,
 ) -> Result<(), String> {
-    let account = account_key(server_url, username);
-    if let Err(e) = keyring_set(&account, password) {
+    store_secret(fallback_dir, &account_key(server_url, username), password)
+}
+
+fn store_secret(fallback_dir: &Path, account: &str, secret: &str) -> Result<(), String> {
+    if let Err(e) = keyring_set(account, secret) {
         tracing::warn!("Keyring unavailable, using encrypted file fallback: {e}");
-        write_fallback_file(fallback_dir, &account, password)?;
+        write_fallback_file(fallback_dir, account, secret)?;
     } else {
         // Best-effort: scrub any stale fallback file so the keyring is the
         // single source of truth from now on.
-        let _ = std::fs::remove_file(fallback_path(fallback_dir, &account));
+        let _ = std::fs::remove_file(fallback_path(fallback_dir, account));
     }
     Ok(())
 }
@@ -55,7 +63,7 @@ pub fn store_password(
 /// file, so a password may well be stored: at session start the keyring
 /// service can come up after the app does. `Ok(None)` means the keyring
 /// answered and neither place holds one.
-pub fn load_password(
+fn load_password(
     fallback_dir: &Path,
     server_url: &str,
     username: &str,
@@ -72,15 +80,81 @@ pub fn load_password(
 }
 
 /// Remove the password from both keyring and fallback file. Idempotent —
-/// errors are swallowed (this is called from `disconnect`).
-pub fn delete_password(fallback_dir: &Path, server_url: &str, username: &str) {
-    let account = account_key(server_url, username);
-    let _ = keyring_delete(&account);
-    let _ = std::fs::remove_file(fallback_path(fallback_dir, &account));
+/// errors are swallowed.
+fn delete_password(fallback_dir: &Path, server_url: &str, username: &str) {
+    delete_secret(fallback_dir, &account_key(server_url, username));
+}
+
+fn delete_secret(fallback_dir: &Path, account: &str) {
+    let _ = keyring_delete(account);
+    let _ = std::fs::remove_file(fallback_path(fallback_dir, account));
 }
 
 fn account_key(server_url: &str, username: &str) -> String {
     format!("{server_url}::{username}")
+}
+
+/// A device credential with its age. The refresh token changes over time, so
+/// when the keyring was down for one save, it and the fallback file disagree
+/// and only the newer one works.
+#[derive(Serialize, Deserialize)]
+struct SavedCredential {
+    saved_at: i64,
+    #[serde(flatten)]
+    credential: DeviceCredential,
+}
+
+/// The stored secrets of one account.
+pub struct AccountSecrets {
+    pub dir: PathBuf,
+    pub server_url: String,
+    pub username: String,
+}
+
+impl AccountSecrets {
+    fn credential_account(&self) -> String {
+        format!("{}::device", account_key(&self.server_url, &self.username))
+    }
+}
+
+fn newest(candidates: impl IntoIterator<Item = String>) -> Option<DeviceCredential> {
+    candidates
+        .into_iter()
+        .filter_map(|json| serde_json::from_str::<SavedCredential>(&json).ok())
+        .max_by_key(|saved| saved.saved_at)
+        .map(|saved| saved.credential)
+}
+
+impl CredentialStore for AccountSecrets {
+    fn credential(&self) -> Result<Option<DeviceCredential>, String> {
+        let account = self.credential_account();
+        let file = read_fallback_file(&self.dir, &account).ok();
+        match keyring_get(&account) {
+            Ok(keyring) => Ok(newest(keyring.into_iter().chain(file))),
+            Err(e) => newest(file).map(Some).ok_or(e),
+        }
+    }
+
+    fn save_credential(&self, credential: &DeviceCredential) -> Result<(), String> {
+        let json = serde_json::to_string(&SavedCredential {
+            saved_at: chrono::Utc::now().timestamp_millis(),
+            credential: credential.clone(),
+        })
+        .map_err(|e| e.to_string())?;
+        store_secret(&self.dir, &self.credential_account(), &json)
+    }
+
+    fn forget_credential(&self) {
+        delete_secret(&self.dir, &self.credential_account());
+    }
+
+    fn password(&self) -> Result<Option<String>, String> {
+        load_password(&self.dir, &self.server_url, &self.username)
+    }
+
+    fn forget_password(&self) {
+        delete_password(&self.dir, &self.server_url, &self.username);
+    }
 }
 
 // ── Keyring ──────────────────────────────────────────────────────────────────
@@ -210,7 +284,11 @@ fn write_fallback_file(dir: &Path, account: &str, password: &str) -> Result<(), 
     blob.extend_from_slice(&ciphertext);
     let encoded = B64.encode(&blob);
 
-    std::fs::write(fallback_path(dir, account), encoded).map_err(|e| format!("write: {e}"))
+    // Renamed into place so that a crash cannot leave a truncated credential.
+    let path = fallback_path(dir, account);
+    let partial = path.with_extension("tmp");
+    std::fs::write(&partial, encoded).map_err(|e| format!("write: {e}"))?;
+    std::fs::rename(&partial, &path).map_err(|e| format!("rename: {e}"))
 }
 
 fn read_fallback_file(dir: &Path, account: &str) -> Result<String, String> {
@@ -229,4 +307,29 @@ fn read_fallback_file(dir: &Path, account: &str) -> Result<String, String> {
         .decrypt(Nonce::from_slice(nonce_bytes), ciphertext)
         .map_err(|e| format!("decrypt (wrong key or tampered file): {e}"))?;
     String::from_utf8(plaintext).map_err(|e| format!("utf-8: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn saved(saved_at: i64, session: &str) -> String {
+        serde_json::to_string(&SavedCredential {
+            saved_at,
+            credential: DeviceCredential {
+                session_token: session.to_string(),
+                refresh_token: "r".to_string(),
+            },
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn the_newest_credential_wins() {
+        let pick = |list: &[String]| newest(list.to_vec()).map(|c| c.session_token);
+        assert_eq!(pick(&[saved(1, "old"), saved(2, "new")]).unwrap(), "new");
+        assert_eq!(pick(&[saved(2, "new"), saved(1, "old")]).unwrap(), "new");
+        assert_eq!(pick(&["garbage".into(), saved(1, "ok")]).unwrap(), "ok");
+        assert_eq!(pick(&["garbage".into()]), None);
+    }
 }
