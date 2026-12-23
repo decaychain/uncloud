@@ -314,8 +314,9 @@ pub struct SendMailMessageRequest {
     pub in_reply_to: Option<String>,
     #[serde(default)]
     pub references: Vec<String>,
-    #[serde(default)]
-    pub attachment_ids: Vec<String>,
+    /// Omit to use all draft attachments. An explicit empty list sends none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment_ids: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

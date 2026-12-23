@@ -223,6 +223,65 @@ async fn synced_mail_can_be_read_forwarded_and_synced_again() {
     assert_eq!(copied.as_array().unwrap().len(), 1);
     assert_eq!(copied[0]["filename"], "notes.txt");
 
+    // A missing second blob must roll back only this attempt. The original
+    // attachment remains and the first source must not appear twice.
+    let sources = app
+        .db
+        .collection::<mongodb::bson::Document>("mail_attachments");
+    let mut missing = sources.find_one(doc! {}).await.unwrap().unwrap();
+    missing.remove("_id");
+    missing.insert("created_at", mongodb::bson::DateTime::now());
+    missing.insert("storage_path", "missing-source-blob");
+    missing.insert("filename", "missing.txt");
+    let extra = sources.insert_one(missing).await.unwrap();
+    let failed = app
+        .server
+        .post(&format!("{draft_path}/source-attachments"))
+        .await;
+    assert!(!failed.status_code().is_success());
+    let drafts = get(&app, &format!("{account_path}/drafts")).await;
+    assert_eq!(drafts[0]["attachments"].as_array().unwrap().len(), 1);
+    assert_eq!(drafts[0]["attachments"][0]["id"], copied[0]["id"]);
+    sources
+        .delete_one(doc! { "_id": extra.inserted_id })
+        .await
+        .unwrap();
+
+    // Check actual delivery, including compatibility with clients that omit
+    // the selection and expect every attachment on the draft.
+    for (subject, count) in [("Explicitly empty", 0), ("Omitted selection", 1)] {
+        let outgoing = post(
+            &app,
+            &format!("{account_path}/drafts"),
+            json!({"mode":"forward","source_message_id":summary["id"],"subject":subject}),
+        )
+        .await;
+        let path = format!(
+            "/api/mail/drafts/{}/source-attachments",
+            outgoing["id"].as_str().unwrap()
+        );
+        post(&app, &path, json!({})).await;
+        let mut request = json!({"draft_id": outgoing["id"], "to":[{"address":USER}], "subject":subject,"body_text":"Test delivery"});
+        if count == 0 {
+            request["attachment_ids"] = json!([]);
+        }
+        post(&app, &format!("{account_path}/send"), request).await;
+        post(&app, &format!("{folder_path}/sync"), json!({})).await;
+        let inbox = get(&app, &format!("{folder_path}/messages")).await;
+        let received = inbox["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["subject"] == subject)
+            .expect("delivered message");
+        let body = get(
+            &app,
+            &format!("/api/mail/messages/{}", received["id"].as_str().unwrap()),
+        )
+        .await;
+        assert_eq!(body["attachments"].as_array().unwrap().len(), count);
+    }
+
     // Someone else may not copy from this draft.
     app.register_and_login("mallory").await;
     app.server

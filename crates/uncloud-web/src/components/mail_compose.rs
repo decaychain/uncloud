@@ -397,6 +397,14 @@ pub fn ComposeWindow(
                     return;
                 }
                 if let Ok(rows) = rows {
+                    // A failed request may have reached the server. Reconcile
+                    // the visible selection before enabling Send again.
+                    if result.is_err() {
+                        let id = saver.draft_id();
+                        if let Some(draft) = rows.iter().find(|row| Some(&row.id) == id.as_ref()) {
+                            attachments.set(draft.attachments.clone());
+                        }
+                    }
                     drafts.set(rows);
                 }
                 if let Err(e) = result {
@@ -465,7 +473,7 @@ pub fn ComposeWindow(
                     body_html: non_empty(&form.body_html),
                     in_reply_to: form.in_reply_to,
                     references: form.references,
-                    attachment_ids,
+                    attachment_ids: Some(attachment_ids),
                 };
                 match use_mail::send_message(&saver.account_id, &request).await {
                     Ok(sent) if saver.window_open.get() => {

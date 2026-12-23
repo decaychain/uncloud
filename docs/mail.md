@@ -65,7 +65,8 @@ Authenticated routes are mounted under both `/api` and `/api/v1`:
 - `POST /mail/accounts/{id}/test-imap`
 - `POST /mail/accounts/{id}/test-smtp`
 - `POST /mail/accounts/{id}/diagnostics`
-- `POST /mail/accounts/{id}/send`
+- `POST /mail/accounts/{id}/send` (omit `attachment_ids` to send all draft
+  attachments, pass `[]` to send none, or list the IDs to send)
 - `POST /mail/accounts/{id}/sync`
 - `GET /mail/accounts/{id}/drafts`
 - `POST /mail/accounts/{id}/drafts`

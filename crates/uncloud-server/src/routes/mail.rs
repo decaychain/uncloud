@@ -1902,9 +1902,12 @@ async fn load_outgoing_attachments(
     owner_id: ObjectId,
     account_id: ObjectId,
     draft_id: Option<ObjectId>,
-    attachment_ids: &[String],
+    attachment_ids: Option<&[String]>,
 ) -> Result<Vec<RemoteOutgoingAttachment>> {
-    if draft_id.is_none() && !attachment_ids.is_empty() {
+    if attachment_ids == Some(&[]) {
+        return Ok(Vec::new());
+    }
+    if draft_id.is_none() && attachment_ids.is_some() {
         return Err(AppError::BadRequest(
             "mail attachments require a saved draft".into(),
         ));
@@ -1913,9 +1916,7 @@ async fn load_outgoing_attachments(
         return Ok(Vec::new());
     };
 
-    let attachments = if attachment_ids.is_empty() {
-        list_draft_attachments(state, owner_id, draft_id).await?
-    } else {
+    let attachments = if let Some(attachment_ids) = attachment_ids {
         let ids = attachment_ids
             .iter()
             .map(|id| parse_oid(id, "mail draft attachment id"))
@@ -1941,6 +1942,8 @@ async fn load_outgoing_attachments(
             ));
         }
         out
+    } else {
+        list_draft_attachments(state, owner_id, draft_id).await?
     };
 
     let total_size: u64 = attachments
@@ -1993,9 +1996,14 @@ pub async fn send_account_message(
     let password = resolve_mail_password(&state, &account, None)?;
     let identity =
         resolve_send_identity(&state, user.id, &account, req.identity_id.as_deref()).await?;
-    let outgoing_attachments =
-        load_outgoing_attachments(&state, user.id, account.id, draft_id, &req.attachment_ids)
-            .await?;
+    let outgoing_attachments = load_outgoing_attachments(
+        &state,
+        user.id,
+        account.id,
+        draft_id,
+        req.attachment_ids.as_deref(),
+    )
+    .await?;
     let message_id = message_id_for_sender(&identity.email_address);
     let accepted_recipients = recipient_count(&req);
     let remote = RemoteOutgoingMessage {
@@ -2445,15 +2453,41 @@ pub async fn upload_draft_attachment(
     let Some((filename, content_type, data)) = upload else {
         return Err(AppError::BadRequest("attachment file is required".into()));
     };
-    let attachment =
-        add_draft_attachment(&state, &user, &account, &draft, filename, content_type, data).await?;
+    let existing = list_draft_attachments(&state, user.id, draft.id).await?;
+    check_attachment_total(existing.iter().map(|a| a.size_bytes).sum(), data.len())?;
+    let attachment = stage_draft_attachment(
+        &state,
+        &user,
+        &account,
+        &draft,
+        filename,
+        content_type,
+        data,
+    )
+    .await?;
+    let batch = std::slice::from_ref(&attachment);
+    if let Err(err) = publish_attachments(&state, &draft, batch).await {
+        rollback_attachments(&state, batch).await;
+        return Err(err);
+    }
     Ok((
         StatusCode::CREATED,
         Json(draft_attachment_to_response(&attachment)),
     ))
 }
 
-async fn add_draft_attachment(
+fn check_attachment_total(total: u64, size: usize) -> Result<u64> {
+    let next = total.saturating_add(size as u64);
+    if next > MAX_DRAFT_ATTACHMENT_TOTAL_BYTES {
+        return Err(AppError::BadRequest(format!(
+            "mail attachments are limited to {} MiB total",
+            MAX_DRAFT_ATTACHMENT_TOTAL_BYTES / 1024 / 1024
+        )));
+    }
+    Ok(next)
+}
+
+async fn stage_draft_attachment(
     state: &AppState,
     user: &AuthUser,
     account: &MailAccount,
@@ -2462,19 +2496,6 @@ async fn add_draft_attachment(
     content_type: String,
     data: Vec<u8>,
 ) -> Result<MailDraftAttachment> {
-    let size = data.len() as u64;
-    let existing_total: u64 = list_draft_attachments(state, user.id, draft.id)
-        .await?
-        .iter()
-        .map(|attachment| attachment.size_bytes)
-        .sum();
-    if existing_total.saturating_add(size) > MAX_DRAFT_ATTACHMENT_TOTAL_BYTES {
-        return Err(AppError::BadRequest(format!(
-            "mail attachments are limited to {} MiB total",
-            MAX_DRAFT_ATTACHMENT_TOTAL_BYTES / 1024 / 1024
-        )));
-    }
-
     let now = Utc::now();
     let attachment_id = ObjectId::new();
     let stored = store_draft_attachment(
@@ -2487,7 +2508,7 @@ async fn add_draft_attachment(
         &data,
     )
     .await?;
-    let attachment = MailDraftAttachment {
+    Ok(MailDraftAttachment {
         id: attachment_id,
         owner_id: user.id,
         account_id: draft.account_id,
@@ -2498,29 +2519,65 @@ async fn add_draft_attachment(
         storage_id: stored.storage_id,
         storage_path: stored.storage_path,
         created_at: now,
-    };
+    })
+}
 
-    if let Err(err) = state
-        .db
-        .collection::<MailDraftAttachment>(DRAFT_ATTACHMENTS)
-        .insert_one(&attachment)
-        .await
-    {
-        if let Ok(backend) = state.storage.get_backend(attachment.storage_id).await {
-            let _ = backend.delete(&attachment.storage_path).await;
-        }
-        return Err(err.into());
+async fn publish_attachments(
+    state: &AppState,
+    draft: &MailDraft,
+    batch: &[MailDraftAttachment],
+) -> Result<()> {
+    if batch.is_empty() {
+        return Ok(());
     }
     state
         .db
+        .collection::<MailDraftAttachment>(DRAFT_ATTACHMENTS)
+        .insert_many(batch)
+        .await?;
+    let updated = state
+        .db
         .collection::<MailDraft>(DRAFTS)
         .update_one(
-            doc! { "_id": draft.id, "owner_id": user.id },
-            doc! { "$set": { "updated_at": bson::DateTime::from_chrono(now) } },
+            doc! { "_id": draft.id, "owner_id": draft.owner_id },
+            doc! { "$set": { "updated_at": bson::DateTime::now() } },
         )
         .await?;
+    if updated.matched_count == 0 {
+        return Err(AppError::NotFound("Mail draft".into()));
+    }
+    Ok(())
+}
 
-    Ok(attachment)
+// insert_many can partially succeed. Only undo this batch, preserving files
+// that were already attached to the draft or added by another request.
+async fn rollback_attachments(state: &AppState, batch: &[MailDraftAttachment]) {
+    if batch.is_empty() {
+        return;
+    }
+    let ids: Vec<_> = batch.iter().map(|a| a.id).collect();
+    if let Err(err) = state
+        .db
+        .collection::<MailDraftAttachment>(DRAFT_ATTACHMENTS)
+        .delete_many(doc! { "_id": { "$in": ids } })
+        .await
+    {
+        tracing::warn!(%err, "failed to roll back mail attachment records");
+    }
+    for attachment in batch {
+        let deleted = async {
+            state
+                .storage
+                .get_backend(attachment.storage_id)
+                .await?
+                .delete(&attachment.storage_path)
+                .await
+        }
+        .await;
+        if let Err(err) = deleted {
+            tracing::warn!(%err, id = %attachment.id, "failed to roll back mail attachment blob");
+        }
+    }
 }
 
 /// Copies the attachments of the message a draft forwards onto that draft.
@@ -2536,29 +2593,46 @@ pub async fn copy_source_attachments(
         .source_message_id
         .ok_or_else(|| AppError::BadRequest("The draft does not forward a message".into()))?;
     let mut existing = list_draft_attachments(&state, user.id, draft.id).await?;
-    for source in list_message_attachments(&state, user.id, source_id).await? {
-        let (Some(storage_id), Some(path)) = (source.storage_id, source.storage_path.as_deref())
-        else {
-            continue;
-        };
-        let data = state
-            .storage
-            .get_backend(storage_id)
-            .await?
-            .read_all(path)
-            .await?;
-        let attachment = add_draft_attachment(
-            &state,
-            &user,
-            &account,
-            &draft,
-            clean_attachment_filename(source.filename.as_deref())?,
-            clean_attachment_content_type(source.content_type.as_deref()),
-            data,
-        )
-        .await?;
-        existing.push(attachment);
+    let sources = list_message_attachments(&state, user.id, source_id).await?;
+    let mut batch = Vec::new();
+    let result = async {
+        let mut total = existing.iter().map(|a| a.size_bytes).sum();
+        for source in sources {
+            let (Some(storage_id), Some(path)) =
+                (source.storage_id, source.storage_path.as_deref())
+            else {
+                return Err(AppError::NotFound(
+                    "Source attachment is unavailable".into(),
+                ));
+            };
+            let data = state
+                .storage
+                .get_backend(storage_id)
+                .await?
+                .read_all(path)
+                .await?;
+            total = check_attachment_total(total, data.len())?;
+            batch.push(
+                stage_draft_attachment(
+                    &state,
+                    &user,
+                    &account,
+                    &draft,
+                    clean_attachment_filename(source.filename.as_deref())?,
+                    clean_attachment_content_type(source.content_type.as_deref()),
+                    data,
+                )
+                .await?,
+            );
+        }
+        publish_attachments(&state, &draft, &batch).await
     }
+    .await;
+    if let Err(err) = result {
+        rollback_attachments(&state, &batch).await;
+        return Err(err);
+    }
+    existing.extend(batch);
     Ok(Json(
         existing.iter().map(draft_attachment_to_response).collect(),
     ))
@@ -4879,7 +4953,7 @@ mod tests {
             body_html: None,
             in_reply_to: None,
             references: Vec::new(),
-            attachment_ids: Vec::new(),
+            attachment_ids: Some(Vec::new()),
         };
 
         assert!(validate_send_request(&req).is_err());
