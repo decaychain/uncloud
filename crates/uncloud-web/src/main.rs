@@ -3,6 +3,7 @@ mod components;
 mod hooks;
 mod router;
 mod state;
+mod vault;
 
 fn main() {
     console_error_panic_hook::set_once();

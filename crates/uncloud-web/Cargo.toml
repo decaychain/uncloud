@@ -42,7 +42,6 @@ web-sys = { version = "0.3", features = [
     "ScrollBehavior",
     "HtmlTextAreaElement",
     "BlobPropertyBag",
-    "Crypto",
     "CustomEvent",
     "CustomEventInit",
     "IntersectionObserver",
@@ -53,7 +52,12 @@ js-sys = "0.3"
 futures = "0.3"
 urlencoding = "2"
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
-keepass = { git = "https://github.com/decaychain/keepass-rs", features = ["save_kdbx4"] }
+keepass = { version = "0.18.9", features = ["save_kdbx4"] }
+# Names the Argon2 version type in keepass's settings; keep in step with keepass.
+argon2 = { package = "rust-argon2", version = "3" }
+getrandom = { version = "0.4", features = ["wasm_js"] }
+sha2 = "0.11"
+hex = "0.4"
+base64 = "0.22"
 totp-rs = { version = "5", features = ["otpauth"] }
-uuid = { version = "1", features = ["v4", "js"] }
 console_error_panic_hook = "0.1"

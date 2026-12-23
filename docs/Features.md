@@ -6,7 +6,7 @@ Detailed feature inventory. For the route table see [Architecture.md](Architectu
 
 - **Upload**: drag-and-drop zone (shown only when folder is empty) + toolbar Upload button; hidden `<input>` always present for the button; supports simple upload and chunked upload for large files; `POST /api/uploads/init`, `POST /api/uploads/{id}/chunk`, `POST /api/uploads/{id}/complete`; also `POST /api/uploads/simple` for single-request uploads, which the server streams to storage rather than buffering (see [Architecture → Streaming uploads](Architecture.md#streaming-uploads))
 - **Download**: `GET /api/files/{id}/download` with range request support; desktop-native downloads show a toast while saving, then a shortened Downloads location with Open and Copy path actions
-- **Update content**: `POST /api/files/{id}/content` replaces file content (creates a new version)
+- **Update content**: `POST /api/files/{id}/content` replaces file content (creates a new version). With `?expected_checksum=<sha256>` it answers 409 when the stored file is not the one the change was based on
 - **Rename**: file and folder, via context menu -> modal
 - **Move**: file and folder (single and bulk), via context menu or selection toolbar -> folder-picker dialog; recursive storage-path sync on folder move
 - **Copy**: file (single and bulk) and folder (single and bulk, recursive); `POST /api/files/{id}/copy`, `POST /api/folders/{id}/copy`
@@ -275,9 +275,13 @@ Todoist-style task manager with projects, sections, subtasks, comments, attachme
 Open KeePass-format password databases (`.kdbx`) directly in the browser.
 
 - The vault file lives in normal Uncloud storage like any other file; opening it decrypts in the browser only — the server never sees the master key.
+- **Formats**: reads KDBX 3 and KDBX 4 and always writes KDBX 4.1 (new vaults use Argon2id). The page says so before an older vault is converted. Files are read and written with the `keepass` crate.
+- **Entries**: search, groups, custom and protected fields, a password generator, history on every edit, TOTP codes (all common KeePass ways of storing the secret), and the vault's own recycle bin with restore.
+- **Saving**: changes stay in the browser until "Save". The save sends the checksum of the version that was opened, so a vault changed elsewhere in the meantime is not overwritten: the page offers "Save as a copy" or "Overwrite" (the replaced file stays in the version history).
+- **Locking**: the vault stays open while moving between pages. It is saved and locked after five minutes without use, when signing out, and when another vault is opened. If that save fails, the changes are kept in memory and can be saved after unlocking.
 - **Recent vaults**: per-user list of last-opened vaults, persisted server-side so it follows you across devices. Backed by `vault_recents` (a key on `user_preferences` documents).
   - `GET /api/vault-recents`, `POST /api/vault-recents` (capped at 10, dedupes by file_id, MRU-ordered), `DELETE /api/vault-recents/{file_id}`
-- **Frontend**: `components/passwords.rs` (route `/passwords`) lists recents and opens a vault into a viewer rendered via `file_viewer.rs`.
+- **Frontend**: `components/passwords.rs` (route `/passwords`) has the vault picker and the vault browser; `vault.rs` holds the vault logic without any UI, `hooks/use_vault.rs` opens, saves and locks, and the app-wide `VaultSession` in `state.rs` keeps the open vault.
 
 ## Dashboard
 

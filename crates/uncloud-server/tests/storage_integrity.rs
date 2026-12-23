@@ -629,3 +629,60 @@ async fn chunked_upload_enforces_order_and_size() {
             .assert_status(StatusCode::BAD_REQUEST);
     }
 }
+
+#[tokio::test]
+async fn a_replacement_based_on_outdated_content_is_refused() {
+    use axum_test::multipart::{MultipartForm, Part};
+    use sha2::{Digest, Sha256};
+
+    let app = TestApp::new().await;
+    app.register_and_login("alice").await;
+    let id = upload(&app, "vault.kdbx", "one", None).await;
+    let based_on = |base: &str, new: &str| {
+        let checksum = hex::encode(Sha256::digest(base));
+        app.server
+            .post(&format!(
+                "/api/files/{id}/content?expected_checksum={checksum}"
+            ))
+            .multipart(MultipartForm::new().add_part(
+                "file",
+                Part::bytes(new.as_bytes().to_vec()).file_name("vault.kdbx"),
+            ))
+    };
+
+    based_on("one", "two").await.assert_status_ok();
+    based_on("one", "three")
+        .await
+        .assert_status(StatusCode::CONFLICT);
+    assert_eq!(content(&app, &id).await, "two");
+
+    // The refused attempt leaves no version behind.
+    let versions: Value = app
+        .server
+        .get(&format!("/api/files/{id}/versions"))
+        .await
+        .json();
+    assert_eq!(versions.as_array().unwrap().len(), 1);
+
+    based_on("two", "three").await.assert_status_ok();
+    assert_eq!(content(&app, &id).await, "three");
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn reopening_a_recent_vault_keeps_its_folder_path() {
+    let app = TestApp::new().await;
+    app.register_and_login("alice").await;
+    let id = upload(&app, "vault.kdbx", "x", None).await;
+    let add = |body: Value| app.server.post("/api/vault-recents").json(&body);
+
+    add(json!({ "file_id": id, "file_name": "vault.kdbx", "folder_path": "Private/Keys" }))
+        .await
+        .assert_status_ok();
+    let list: Value = add(json!({ "file_id": id, "file_name": "vault.kdbx" }))
+        .await
+        .json();
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["folder_path"], "Private/Keys");
+    app.cleanup().await;
+}

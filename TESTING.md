@@ -22,6 +22,17 @@ cargo test -p uncloud-server
 
 Docker must be accessible without `sudo` (user should be in the `docker` group).
 
+```bash
+# Logic of the web frontend; its own target directory keeps it from
+# rebuilding what `dx` builds
+CARGO_TARGET_DIR=target/uc-webtest cargo test -p uncloud-web
+```
+
+Browser tests (Playwright) live in `tests/playwright/`. `./tests/playwright/run.sh`
+starts a temporary server and runs all of them; `BASE_URL`, `MONGO_URI` and
+`MONGO_DB` point `npx playwright test` at a server that is already running. Use a
+throwaway database, because the tests register a user and make it an admin.
+
 ## Test Structure
 
 ```

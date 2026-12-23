@@ -140,6 +140,7 @@ Uncloud/
         app.rs                 ← App root, provides AuthState + ThemeState + PlayerState contexts
         router.rs              ← Dioxus Router (Home, Dashboard, Folder, Shares, Gallery,
                                  Music, Trash, Passwords, Tasks, Shopping, Settings)
+        vault.rs               ← KeePass vault logic without UI (open, edit, TOTP, generator)
         state.rs               ← AuthState, ThemeState, Section, FileBrowserState, ViewMode,
                                  PlayerState
         components/
@@ -196,7 +197,7 @@ Uncloud/
           shopping.rs          ← Shopping page: lists, items, categories, shops, share list
           mail.rs              ← Experimental read-only IMAP/SMTP mail client shell
                                  with account/folder navigation and folder settings
-          passwords.rs         ← KeePass-format password vaults (browse, open, recents)
+          passwords.rs         ← KeePass-format password vaults (picker, browser, entry editor)
           auth/
             login.rs
             register.rs
@@ -204,6 +205,7 @@ Uncloud/
           api.rs               ← API base URL helpers (seed_api_base for desktop)
           tauri.rs             ← Tauri JS bridge (invoke, get_config, autostart)
           biometric.rs         ← Biometric unlock bridge (desktop / Android)
+          clipboard.rs         ← Copy text, also on plain http where navigator.clipboard is missing
           device_auth.rs       ← Session refresh bridge (Android Keystore, desktop via the engine)
           native_session.rs    ← Signs the native sync engine in after a web view login
           use_auth.rs          ← login/logout/register, TOTP, change-password, server-info
@@ -211,6 +213,7 @@ Uncloud/
           use_file_opener.rs   ← native open-with handoff (desktop / Android)
           use_drag_cleanup.rs  ← document-level pointerup safety net for drag operations
           use_events.rs        ← SSE subscription hook (FnMut handler)
+          use_vault.rs         ← open, save and lock the password vault; idle lock
           use_music.rs         ← music track/artist/album API calls (with LibraryScope)
           use_music_categories.rs ← music category CRUD
           use_player.rs        ← audio player state management
@@ -432,7 +435,7 @@ All authenticated routes are mounted under both `/api/...` and `/api/v1/...`. Th
 | `/api/files/{id}/download` | GET | Download file (range support) |
 | `/api/files/{id}/copy` | POST | Copy file |
 | `/api/files/{id}/thumb` | GET | Get thumbnail |
-| `/api/files/{id}/content` | POST | Replace file content |
+| `/api/files/{id}/content` | POST | Replace file content (`?expected_checksum=` refuses with 409 if it changed) |
 | `/api/files/{id}/versions` | GET | List versions |
 | `/api/files/{fid}/versions/{vid}` | GET | Download version |
 | `/api/files/{fid}/versions/{vid}/restore` | POST | Restore version |

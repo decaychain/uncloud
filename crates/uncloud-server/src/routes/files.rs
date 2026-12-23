@@ -790,14 +790,32 @@ pub(crate) fn version_path(storage_path: &str) -> String {
     }
 }
 
+#[derive(Debug, Deserialize)]
+pub struct UpdateContentQuery {
+    /// SHA-256 of the content the client's changes are based on. When the
+    /// stored file is a different one by now, the request fails with 409
+    /// instead of replacing it.
+    pub expected_checksum: Option<String>,
+}
+
+fn check_expected_checksum(file: &File, query: &UpdateContentQuery) -> Result<()> {
+    match &query.expected_checksum {
+        Some(expected) if !expected.eq_ignore_ascii_case(&file.checksum_sha256) => Err(
+            AppError::Conflict("The file was changed since it was opened".to_string()),
+        ),
+        _ => Ok(()),
+    }
+}
+
 /// Replace a file's content, archiving the current blob as a version first.
 ///
-/// `POST /api/files/{id}/content`
+/// `POST /api/files/{id}/content[?expected_checksum=<sha256>]`
 pub async fn update_file_content(
     State(state): State<Arc<AppState>>,
     user: AuthUser,
     meta: crate::middleware::RequestMeta,
     Path(id): Path<String>,
+    Query(query): Query<UpdateContentQuery>,
     mut multipart: Multipart,
 ) -> Result<Json<FileResponse>> {
     let file_id = ObjectId::parse_str(&id)
@@ -818,6 +836,8 @@ pub async fn update_file_content(
         });
     }
 
+    check_expected_checksum(&file, &query)?;
+
     let backend = state.storage.get_backend(file.storage_id).await?;
 
     // The current blob stays untouched until the whole body has arrived: the
@@ -836,6 +856,13 @@ pub async fn update_file_content(
     let staged = staged
         .filter(|s| s.size_bytes() > 0)
         .ok_or_else(|| AppError::BadRequest("No file data provided".to_string()))?;
+
+    // The upload may have taken a while, so look at the file again.
+    let file = collection
+        .find_one(doc! { "_id": file_id, "deleted_at": mongodb::bson::Bson::Null })
+        .await?
+        .ok_or_else(|| AppError::NotFound("File not found".to_string()))?;
+    check_expected_checksum(&file, &query)?;
 
     // 1. Count existing versions to determine the next version number.
     let versions_coll = state.db.collection::<FileVersion>("file_versions");

@@ -50,15 +50,28 @@ pub async fn add_recent_vault(
     let file_id = ObjectId::parse_str(&req.file_id)
         .map_err(|_| AppError::BadRequest("Invalid file_id".into()))?;
 
-    let now = Utc::now();
+    let coll = state.db.collection::<VaultRecentsDoc>("user_preferences");
+
+    // Unlocking a listed vault sends no path; keep the one it was added with.
+    let folder_path = match req.folder_path {
+        Some(path) => Some(path),
+        None => coll
+            .find_one(doc! { "user_id": user.id })
+            .await?
+            .and_then(|prefs| {
+                prefs
+                    .recent_vaults
+                    .into_iter()
+                    .find(|vault| vault.file_id == file_id)
+            })
+            .and_then(|vault| vault.folder_path),
+    };
     let new_entry = RecentVault {
         file_id,
         file_name: req.file_name,
-        folder_path: req.folder_path,
-        last_opened_at: now,
+        folder_path,
+        last_opened_at: Utc::now(),
     };
-
-    let coll = state.db.collection::<VaultRecentsDoc>("user_preferences");
 
     // Pull any existing entry for this file_id first, then push the new one
     // This is done in two operations to act as an upsert-then-reorder.

@@ -1,5 +1,6 @@
 pub mod api;
 pub mod biometric;
+pub mod clipboard;
 pub mod device_auth;
 pub mod media_session;
 pub mod native_audio;
@@ -30,3 +31,4 @@ pub mod use_storages;
 pub mod use_subsonic;
 pub mod use_sync_events;
 pub mod use_tasks;
+pub mod use_vault;
