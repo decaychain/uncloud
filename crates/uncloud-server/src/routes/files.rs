@@ -340,7 +340,10 @@ pub async fn get_file(
         return Err(AppError::NotFound("File not found".to_string()));
     }
 
-    Ok(Json(file_to_response(&file)))
+    Ok(Json(FileResponse {
+        checksum_sha256: Some(file.checksum_sha256.clone()),
+        ..file_to_response(&file)
+    }))
 }
 
 /// Parse a `Range: bytes=start-end` header value into (start, optional end).
@@ -799,6 +802,15 @@ pub(crate) async fn lock_content(id: ObjectId) -> tokio::sync::MutexGuard<'stati
     LOCKS[id.bytes()[11] as usize].lock().await
 }
 
+/// Run `work` to its end even when the client goes away. The server drops a
+/// handler as soon as its connection closes, which could otherwise fall
+/// between replacing the content and recording its checksum.
+pub(crate) async fn finish_after_disconnect<T: Send + 'static>(
+    work: impl std::future::Future<Output = T> + Send + 'static,
+) -> std::result::Result<T, tokio::task::JoinError> {
+    tokio::spawn(work).await
+}
+
 #[derive(Debug, Deserialize)]
 pub struct UpdateContentQuery {
     /// SHA-256 of the content the client's changes are based on. When the
@@ -866,9 +878,34 @@ pub async fn update_file_content(
         .filter(|s| s.size_bytes() > 0)
         .ok_or_else(|| AppError::BadRequest("No file data provided".to_string()))?;
 
-    // Stage outside the lock so a slow upload does not block other saves.
+    finish_after_disconnect(replace_content(
+        state,
+        user,
+        meta,
+        query,
+        file_id,
+        file.storage_id,
+        backend,
+        staged,
+    ))
+    .await
+    .map_err(|e| AppError::Internal(e.to_string()))?
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn replace_content(
+    state: Arc<AppState>,
+    user: AuthUser,
+    meta: crate::middleware::RequestMeta,
+    query: UpdateContentQuery,
+    file_id: ObjectId,
+    staged_storage: ObjectId,
+    backend: Arc<dyn StorageBackend>,
+    staged: StagedUpload,
+) -> Result<Json<FileResponse>> {
+    let collection = state.db.collection::<File>("files");
+    // Staged outside the lock so a slow upload does not block other saves.
     let _guard = lock_content(file_id).await;
-    let staged_storage = file.storage_id;
     let file = collection
         .find_one(doc! { "_id": file_id, "deleted_at": mongodb::bson::Bson::Null })
         .await?

@@ -60,6 +60,13 @@ pub async fn call(
     state: &Arc<AppState>,
     user: &AuthUser,
 ) -> Result<Value, ToolError> {
+    let (args, state, user) = (args.clone(), state.clone(), user.clone());
+    crate::routes::files::finish_after_disconnect(async move { write(&args, &state, &user).await })
+        .await
+        .map_err(|e| ToolError::exec(format!("write failed: {e}")))?
+}
+
+async fn write(args: &Value, state: &Arc<AppState>, user: &AuthUser) -> Result<Value, ToolError> {
     let path_str = args
         .get("path")
         .and_then(|v| v.as_str())

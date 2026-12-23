@@ -131,6 +131,7 @@ crates/uncloud-server/
 | `chunked_content_update_without_content_length_arrives_intact` | same for content replacement |
 | `disconnect_during_simple_upload_leaves_no_temp_and_no_file` | client abandons the request after 6 MiB; temp removed |
 | `disconnect_during_content_update_keeps_existing_content` | same for content replacement; current content and version list unchanged |
+| `disconnect_after_a_complete_body_never_leaves_a_half_replaced_file` | client disconnects at 40 points around the replacement; content, checksum and version list always agree |
 | `large_upload_does_not_grow_resident_memory` (`#[ignore]`, Linux) | 256 MiB upload must grow peak RSS by less than 48 MiB |
 
 The ignored memory test writes 256 MiB to the temp dir; run it with:

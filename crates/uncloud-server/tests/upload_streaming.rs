@@ -814,6 +814,78 @@ async fn disconnect_during_content_update_keeps_existing_content() {
     app.db.drop().await.ok();
 }
 
+/// Browsers give up on a slow save, which must not stop the server between
+/// replacing the content and recording its checksum.
+#[tokio::test]
+async fn disconnect_after_a_complete_body_never_leaves_a_half_replaced_file() {
+    use std::time::{Duration, Instant};
+    const ROUNDS: u32 = 40;
+
+    let app = BoundTestApp::new().await;
+    let alice = HttpUser::register(&app, "alice").await;
+    let original = pattern(MIB, 1);
+    let mut full_time = Duration::ZERO;
+    let mut broken = Vec::new();
+
+    // Round 0 runs undisturbed and tells how far to spread the disconnects.
+    for round in 0..=ROUNDS {
+        let name = format!("doc{round}.bin");
+        let (_, file) = alice
+            .upload_streamed("/api/uploads/simple", &name, &original, None)
+            .await;
+        let id = file["id"].as_str().expect("file id").to_string();
+
+        let started = Instant::now();
+        let (tx, response) = alice.start_multipart(&format!("/api/files/{id}/content"));
+        tx.send(Ok(file_part_head(&name))).await.unwrap();
+        tx.send(Ok(pattern(MIB, 2 + round))).await.unwrap();
+        tx.send(Ok(closing_boundary())).await.unwrap();
+        drop(tx);
+        if round == 0 {
+            assert!(response.await.unwrap().unwrap().status().is_success());
+            full_time = started.elapsed();
+        } else {
+            let disconnect_at = full_time * round / ROUNDS;
+            tokio::time::sleep(disconnect_at.saturating_sub(started.elapsed())).await;
+            response.abort();
+            let _ = response.await;
+        }
+
+        // A replacement that has begun may still be finishing.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let blob = std::fs::read(app.storage_path().join(format!("alice/{name}"))).unwrap();
+            let changed = blob != original;
+            let checksum_ok = file_doc(&app.db, &id)
+                .await
+                .get_str("checksum_sha256")
+                .unwrap()
+                == sha256_hex(&blob);
+            let versions = alice.get_json(&format!("/api/files/{id}/versions")).await;
+            let versions = versions.as_array().expect("versions array").len();
+            let archived = app
+                .storage_path()
+                .join(format!("alice/.uncloud/versions/{name}"));
+            let archived = std::fs::read_dir(archived).map_or(0, |dir| dir.count());
+            if checksum_ok && versions == archived && versions == changed as usize {
+                break;
+            }
+            if Instant::now() > deadline {
+                broken.push(format!(
+                    "round {round}: changed={changed} checksum_ok={checksum_ok} \
+                     versions={versions} archived={archived}"
+                ));
+                break;
+            }
+        }
+    }
+
+    assert!(broken.is_empty(), "{broken:#?}");
+    assert_no_temp_files(app.storage_path()).await;
+    app.db.drop().await.ok();
+}
+
 // ── Real HTTP: memory stays flat for a large body ────────────────────────────
 
 #[cfg(target_os = "linux")]

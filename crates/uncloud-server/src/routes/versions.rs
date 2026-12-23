@@ -109,6 +109,18 @@ pub async fn restore_version(
     let version_id = ObjectId::parse_str(&version_id_str)
         .map_err(|_| AppError::BadRequest("Invalid version ID".to_string()))?;
 
+    super::files::finish_after_disconnect(restore(state, user, meta, file_id, version_id))
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?
+}
+
+async fn restore(
+    state: Arc<AppState>,
+    user: AuthUser,
+    meta: crate::middleware::RequestMeta,
+    file_id: ObjectId,
+    version_id: ObjectId,
+) -> Result<StatusCode> {
     let _guard = super::files::lock_content(file_id).await;
     let files_coll = state.db.collection::<File>("files");
     let file = files_coll

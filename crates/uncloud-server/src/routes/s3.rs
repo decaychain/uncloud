@@ -1056,13 +1056,18 @@ async fn commit_object(
     target: Target,
     staged: Staged,
 ) -> S3Result<File> {
-    let backend = target.backend.clone();
-    let temp_path = staged.temp_path.clone();
-    let result = commit_staged(state, user, target, staged).await;
-    if result.is_err() {
-        let _ = backend.abort_temp(&temp_path).await;
-    }
-    result
+    let (state, user) = (state.clone(), user.clone());
+    super::files::finish_after_disconnect(async move {
+        let backend = target.backend.clone();
+        let temp_path = staged.temp_path.clone();
+        let result = commit_staged(&state, &user, target, staged).await;
+        if result.is_err() {
+            let _ = backend.abort_temp(&temp_path).await;
+        }
+        result
+    })
+    .await
+    .map_err(internal_error)?
 }
 
 async fn commit_staged(
