@@ -394,3 +394,107 @@ async fn import_without_account_rejects_schema_without_iban_column() {
 
     app.cleanup().await;
 }
+
+fn row(date: &str, text: &str, amount: &str, currency: &str) -> String {
+    format!(
+        "DE12345;{date};{date};KARTE;{text};;;;;;;Shop;SE1;X;{amount};{currency};Umsatz gebucht\n"
+    )
+}
+
+fn csv_with(rows: &[String]) -> Vec<u8> {
+    let fixture = String::from_utf8(fixture_csv().to_vec()).unwrap();
+    let header = fixture.lines().next().unwrap();
+    format!("{header}\n{}", rows.concat()).into_bytes()
+}
+
+async fn import(app: &TestApp, account_id: &str, schema_id: &str, rows: &[String]) -> Value {
+    app.server
+        .post("/api/finance/import")
+        .multipart(import_form(account_id, schema_id, &csv_with(rows)))
+        .await
+        .json()
+}
+
+#[tokio::test]
+async fn equal_rows_in_one_file_are_separate_payments() {
+    let app = TestApp::new().await;
+    app.register_and_login("alice").await;
+    let account_id = create_account(&app).await;
+    let schema_id = sparkasse_schema_id(&app).await;
+    let ticket = row("05.03.26", "Bus ticket", "-3,20", "EUR");
+
+    // An export from noon has one ticket, the one from the evening both.
+    let noon = import(&app, &account_id, &schema_id, &[ticket.clone()]).await;
+    assert_eq!(noon["imported"], 1);
+    let both = [ticket.clone(), ticket];
+    let evening = import(&app, &account_id, &schema_id, &both).await;
+    assert_eq!(
+        (&evening["imported"], &evening["skipped"]),
+        (&1.into(), &1.into())
+    );
+    let again = import(&app, &account_id, &schema_id, &both).await;
+    assert_eq!(
+        (&again["imported"], &again["skipped"]),
+        (&0.into(), &2.into())
+    );
+
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn rows_in_another_currency_are_reported() {
+    let app = TestApp::new().await;
+    app.register_and_login("alice").await;
+    let account_id = create_account(&app).await;
+    let schema_id = sparkasse_schema_id(&app).await;
+    let result = import(
+        &app,
+        &account_id,
+        &schema_id,
+        &[
+            row("05.03.26", "Hotel", "-90,00", "USD"),
+            row("05.03.26", "Bakery", "-4,50", "EUR"),
+        ],
+    )
+    .await;
+    assert_eq!(
+        (&result["imported"], &result["errors"]),
+        (&1.into(), &1.into())
+    );
+    assert_eq!(result["error_details"][0]["line"], 2);
+    assert!(result["error_details"][0]["message"]
+        .as_str()
+        .unwrap()
+        .contains("USD"));
+
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn archived_accounts_take_no_new_entries() {
+    let app = TestApp::new().await;
+    app.register_and_login("alice").await;
+    let account_id = create_account(&app).await;
+    let schema_id = sparkasse_schema_id(&app).await;
+    app.server
+        .put(&format!("/api/finance/accounts/{account_id}"))
+        .json(&serde_json::json!({"archived": true}))
+        .await
+        .assert_status_ok();
+
+    app.server
+        .post("/api/finance/import")
+        .multipart(import_form(&account_id, &schema_id, fixture_csv()))
+        .await
+        .assert_status_bad_request();
+    app.server
+        .post("/api/finance/transactions")
+        .json(&serde_json::json!({
+            "account_id": account_id, "date": "2026-03-05",
+            "amount_minor": 100, "description": "x",
+        }))
+        .await
+        .assert_status_bad_request();
+
+    app.cleanup().await;
+}

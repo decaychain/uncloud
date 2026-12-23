@@ -148,6 +148,19 @@ async fn synced_mail_can_be_read_forwarded_and_synced_again() {
     )
     .await;
     let account_path = format!("/api/mail/accounts/{}", account["id"].as_str().unwrap());
+    let identities = get(&app, "/api/mail/identities").await;
+    let identity = format!(
+        "/api/mail/identities/{}",
+        identities[0]["id"].as_str().unwrap()
+    );
+    for (sent, stored) in [("Kind regards", json!("Kind regards")), ("", Value::Null)] {
+        let response = app
+            .server
+            .put(&identity)
+            .json(&json!({"signature": sent}))
+            .await;
+        assert_eq!(response.json::<Value>()["signature"], stored);
+    }
     app.server
         .put(&format!("{account_path}/credential"))
         .json(&json!({"password": PASSWORD}))

@@ -2639,8 +2639,8 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
                                                                     let req = UpdateMailIdentityRequest {
                                                                         display_name: Some(display),
                                                                         email_address: Some(email),
-                                                                        reply_to: Some(reply_to),
-                                                                        signature: Some(signature),
+                                                                        reply_to: Some(Some(reply_to.unwrap_or_default())),
+                                                                        signature: Some(Some(signature.unwrap_or_default())),
                                                                         is_default: if is_default { Some(true) } else { None },
                                                                     };
                                                                     use_mail::update_identity(&editing_id, &req).await
@@ -2802,7 +2802,7 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
                                                             }),
                                                             sort_order: Some(sort_order),
                                                             sync_enabled: Some(sync_enabled),
-                                                            sync_interval_secs: Some(sync_interval_secs),
+                                                            sync_interval_secs: Some(Some(sync_interval_secs.unwrap_or(0))),
                                                         };
                                                         match use_mail::update_account(&account_id, &req).await {
                                                             Ok(updated) => {

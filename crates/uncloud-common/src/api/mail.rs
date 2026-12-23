@@ -90,6 +90,8 @@ pub struct UpdateMailAccountRequest {
     pub smtp: Option<MailServerSettings>,
     pub sort_order: Option<i32>,
     pub sync_enabled: Option<bool>,
+    /// Zero goes back to the server's default. `Some(None)` cannot: it is sent
+    /// as `null`, which reads as "leave alone".
     pub sync_interval_secs: Option<Option<u64>>,
 }
 
@@ -123,7 +125,10 @@ pub struct CreateMailIdentityRequest {
 pub struct UpdateMailIdentityRequest {
     pub display_name: Option<String>,
     pub email_address: Option<String>,
+    /// An empty string clears it. `Some(None)` cannot: it is sent as `null`,
+    /// which reads as "leave alone".
     pub reply_to: Option<Option<String>>,
+    /// An empty string clears it.
     pub signature: Option<Option<String>>,
     pub is_default: Option<bool>,
 }

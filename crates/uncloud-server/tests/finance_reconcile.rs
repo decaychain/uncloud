@@ -237,3 +237,43 @@ async fn delete_snapshot_removes_its_adjustment() {
 
     app.cleanup().await;
 }
+
+#[tokio::test]
+async fn deleting_the_adjustment_removes_the_balance_check() {
+    let app = TestApp::new().await;
+    app.register_and_login("alice").await;
+    let account_id = create_account(&app, 1000).await;
+    let snapshot: Value = app
+        .server
+        .post(&format!(
+            "/api/finance/accounts/{account_id}/reconcile/apply"
+        ))
+        .json(&serde_json::json!({"on_date": "2026-03-31", "actual_balance_minor": 1500}))
+        .await
+        .json();
+    let adjustment = format!(
+        "/api/finance/transactions/{}",
+        snapshot["adjustment_transaction_id"].as_str().unwrap()
+    );
+
+    app.server
+        .put(&adjustment)
+        .json(&serde_json::json!({"amount_minor": 1}))
+        .await
+        .assert_status_bad_request();
+    app.server
+        .put(&adjustment)
+        .json(&serde_json::json!({"amount_minor": 500, "notes": "bank fee"}))
+        .await
+        .assert_status_ok();
+
+    app.server.delete(&adjustment).await.assert_status_success();
+    let snapshots: Value = app
+        .server
+        .get(&format!("/api/finance/accounts/{account_id}/snapshots"))
+        .await
+        .json();
+    assert_eq!(snapshots, serde_json::json!([]));
+
+    app.cleanup().await;
+}

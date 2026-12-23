@@ -443,6 +443,18 @@ async fn validate_optional_transaction_link(
     Ok(Some(oid))
 }
 
+/// Fails for an archived account: it is hidden from the account list, so new
+/// entries in it would change totals nobody sees.
+fn require_active(account: &FinanceAccount) -> Result<()> {
+    if account.archived_at.is_some() {
+        return Err(AppError::BadRequest(format!(
+            "The account \"{}\" is archived. Restore it first.",
+            account.name
+        )));
+    }
+    Ok(())
+}
+
 async fn find_account(
     state: &AppState,
     owner_id: ObjectId,
@@ -813,6 +825,20 @@ pub async fn delete_category(
             .build(),
     )
     .await?;
+    // A rule cannot exist without its category.
+    state
+        .db
+        .collection::<FinanceRule>(RULES)
+        .delete_many(doc! { "owner_id": user.id, "category_id": id })
+        .await?;
+    state
+        .db
+        .collection::<FinanceSettlement>(SETTLEMENTS)
+        .update_many(
+            doc! { "owner_id": user.id, "category_id": id },
+            doc! { "$unset": { "category_id": "" } },
+        )
+        .await?;
     coll.delete_one(doc! { "_id": id, "owner_id": user.id })
         .await?;
     Ok(StatusCode::NO_CONTENT)
@@ -928,7 +954,7 @@ pub async fn transaction_category_summary(
         doc! { "$match": filter },
         doc! { "$unwind": "$legs" },
         doc! { "$group": {
-            "_id": "$legs.category_id",
+            "_id": { "category": "$legs.category_id", "currency": "$currency" },
             "income": { "$sum": {
                 "$cond": [ { "$gte": ["$legs.amount_minor", 0] }, "$legs.amount_minor", 0 ]
             } },
@@ -943,10 +969,14 @@ pub async fn transaction_category_summary(
     let mut income_total: i64 = 0;
     let mut expense_total: i64 = 0;
     while let Some(d) = cursor.try_next().await? {
-        let category_id = match d.get("_id") {
-            Some(Bson::ObjectId(oid)) => Some(oid.to_hex()),
-            _ => None,
-        };
+        let key = d.get_document("_id").ok();
+        let category_id = key
+            .and_then(|key| key.get_object_id("category").ok())
+            .map(|oid| oid.to_hex());
+        let currency = key
+            .and_then(|key| key.get_str("currency").ok())
+            .unwrap_or_default()
+            .to_string();
         let income = d
             .get_i64("income")
             .unwrap_or_else(|_| d.get_i32("income").map(|n| n as i64).unwrap_or(0));
@@ -957,6 +987,7 @@ pub async fn transaction_category_summary(
         expense_total += expense;
         items.push(CategorySummaryItem {
             category_id,
+            currency,
             income_minor: income,
             expense_minor: expense,
         });
@@ -977,6 +1008,7 @@ pub async fn create_transaction(
     require_finance(&state, &user)?;
     let account_id = parse_oid(&req.account_id, "account_id")?;
     let account = find_account(&state, user.id, account_id).await?;
+    require_active(&account)?;
     let date = parse_date(&req.date)?;
     let description = req.description.trim().to_string();
     if description.is_empty() {
@@ -1057,9 +1089,22 @@ pub async fn update_transaction(
         ));
     }
 
+    let new_date = req.date.as_deref().map(parse_date).transpose()?;
+    if existing.source_snapshot_id.is_some()
+        && (new_date.is_some_and(|date| date != existing.date)
+            || req
+                .amount_minor
+                .is_some_and(|amount| amount != existing.amount_minor))
+    {
+        return Err(AppError::BadRequest(
+            "The date and amount of this entry follow from a balance check and cannot be changed"
+                .into(),
+        ));
+    }
+
     let mut set = doc! { "updated_at": bson::DateTime::from_chrono(Utc::now()) };
-    if let Some(d) = req.date {
-        set.insert("date", bson::DateTime::from_chrono(parse_date(&d)?));
+    if let Some(date) = new_date {
+        set.insert("date", bson::DateTime::from_chrono(date));
     }
     if let Some(desc) = req.description {
         let t = desc.trim();
@@ -1130,11 +1175,17 @@ pub async fn delete_transaction(
     require_finance(&state, &user)?;
     let id = parse_oid(&id, "transaction id")?;
     let coll = state.db.collection::<FinanceTransaction>(TRANSACTIONS);
-    let result = coll
-        .delete_one(doc! { "_id": id, "owner_id": user.id })
-        .await?;
-    if result.deleted_count == 0 {
-        return Err(AppError::NotFound("Transaction not found".into()));
+    let deleted = coll
+        .find_one_and_delete(doc! { "_id": id, "owner_id": user.id })
+        .await?
+        .ok_or_else(|| AppError::NotFound("Transaction not found".into()))?;
+    // Without its adjustment a balance check could only report a difference.
+    if let Some(snapshot_id) = deleted.source_snapshot_id {
+        state
+            .db
+            .collection::<BalanceSnapshot>(BALANCE_SNAPSHOTS)
+            .delete_one(doc! { "_id": snapshot_id, "owner_id": user.id })
+            .await?;
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1863,6 +1914,7 @@ pub async fn import_csv(
 
     let (account, auto_created) =
         resolve_import_account(&state, &user, account_id_str.as_deref(), &schema, first_ok).await?;
+    require_active(&account)?;
 
     let rules = load_user_rules(&state, user.id).await?;
     let (rule_engine, _rule_errs) = RuleEngine::build(&rules);
@@ -1895,6 +1947,21 @@ pub async fn import_csv(
                 continue;
             }
         };
+
+        // A balance is a plain sum, so a foreign amount would falsify it.
+        if row.currency != account.currency {
+            errors += 1;
+            if error_details.len() < 50 {
+                error_details.push(ImportRowError {
+                    line: row.line,
+                    message: format!(
+                        "The amount is in {}, but the account \"{}\" is in {}",
+                        row.currency, account.name, account.currency
+                    ),
+                });
+            }
+            continue;
+        }
 
         let rule_match = rule_engine
             .match_first(&row.description)
@@ -2454,15 +2521,22 @@ pub async fn recompute_snapshot(
 
     let txns = state.db.collection::<FinanceTransaction>(TRANSACTIONS);
     // Adjustment's first leg follows the new delta; user-set category stays.
-    txns.update_one(
-        doc! { "_id": snapshot.adjustment_transaction_id, "owner_id": user.id },
-        doc! { "$set": {
-            "amount_minor": new_delta,
-            "legs.0.amount_minor": new_delta,
-            "updated_at": bson::DateTime::from_chrono(now),
-        } },
-    )
-    .await?;
+    let updated = txns
+        .update_one(
+            doc! { "_id": snapshot.adjustment_transaction_id, "owner_id": user.id },
+            doc! { "$set": {
+                "amount_minor": new_delta,
+                "legs.0.amount_minor": new_delta,
+                "updated_at": bson::DateTime::from_chrono(now),
+            } },
+        )
+        .await?;
+    if updated.matched_count == 0 {
+        return Err(AppError::BadRequest(
+            "The entry of this balance check was deleted. Delete the check and make a new one."
+                .into(),
+        ));
+    }
 
     Ok(Json(snapshot_to_response(&snapshot, 0)))
 }
@@ -2713,6 +2787,15 @@ pub async fn reorder_rules(
 }
 
 async fn load_user_rules(state: &AppState, owner_id: ObjectId) -> Result<Vec<FinanceRule>> {
+    let mut categories = state
+        .db
+        .collection::<FinanceCategory>(CATEGORIES)
+        .find(doc! { "owner_id": owner_id })
+        .await?;
+    let mut category_ids = HashSet::new();
+    while let Some(category) = categories.try_next().await? {
+        category_ids.insert(category.id);
+    }
     let coll = state.db.collection::<FinanceRule>(RULES);
     let mut cursor = coll
         .find(doc! { "owner_id": owner_id })
@@ -2720,7 +2803,10 @@ async fn load_user_rules(state: &AppState, owner_id: ObjectId) -> Result<Vec<Fin
         .await?;
     let mut out = Vec::new();
     while let Some(r) = cursor.try_next().await? {
-        out.push(r);
+        // Deleting a category used to leave its rules behind.
+        if category_ids.contains(&r.category_id) {
+            out.push(r);
+        }
     }
     Ok(out)
 }

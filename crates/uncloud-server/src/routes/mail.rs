@@ -1322,7 +1322,7 @@ pub async fn update_account(
         set.insert("sync_enabled", value);
     }
     if let Some(value) = req.sync_interval_secs {
-        match validate_account_sync_interval(value)? {
+        match validate_account_sync_interval(value.filter(|secs| *secs > 0))? {
             Some(interval) => {
                 set.insert("sync_interval_secs", bson::Bson::Int64(interval as i64));
             }
@@ -2158,7 +2158,7 @@ pub async fn update_identity(
     }
     let mut unset = doc! {};
     if let Some(value) = req.reply_to {
-        match value {
+        match value.filter(|email| !email.trim().is_empty()) {
             Some(email) => {
                 set.insert("reply_to", validate_email(&email, "reply-to")?);
             }
@@ -2168,7 +2168,7 @@ pub async fn update_identity(
         }
     }
     if let Some(value) = req.signature {
-        match value {
+        match value.filter(|signature| !signature.trim().is_empty()) {
             Some(signature) => {
                 set.insert("signature", signature);
             }
