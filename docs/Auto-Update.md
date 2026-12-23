@@ -220,6 +220,11 @@ and 0.7.6 lock `openssl-sys 0.9.112`, which refuses to build against
 OpenSSL 4. `Dockerfile.server` pins the same version as the spec; bump
 both when `Cargo.lock` moves to a newer dioxus.
 
+dx downloads a prebuilt wasm-bindgen in the version `Cargo.lock` names.
+Its arm64 binary is linked against a recent glibc (2.38 for 0.2.130), so
+the image stage that runs dx needs a base at least that new. An x86 build
+does not show the problem, because the x86 binary is static.
+
 ### RUSTFLAGS handling
 
 Fedora's RPM build env injects `-Clink-arg=-specs=/usr/lib/rpm/redhat/redhat-package-notes`

@@ -1,5 +1,6 @@
 # Multi-stage build: Dioxus WASM frontend served by nginx
-FROM rust:1.95-bookworm AS builder
+# The prebuilt wasm-bindgen for arm64 needs glibc 2.38, which bookworm lacks.
+FROM rust:1.95-trixie AS builder
 
 # Install Node.js (needed for Tailwind CSS) and wasm target
 RUN curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \

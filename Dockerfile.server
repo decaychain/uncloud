@@ -1,5 +1,7 @@
 # Stage 1: Build the Dioxus web frontend
-FROM node:20-bookworm AS frontend
+# dx downloads a prebuilt wasm-bindgen whose arm64 binary needs glibc 2.38,
+# newer than what Debian bookworm has.
+FROM node:20-trixie AS frontend
 
 RUN apt-get update && apt-get install -y curl && rm -rf /var/lib/apt/lists/*
 
