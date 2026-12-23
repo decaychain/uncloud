@@ -426,6 +426,7 @@ fn message_to_response(message: &MailMessage) -> MailMessageSummaryResponse {
         references: message.references.clone(),
         subject: message.subject.as_deref().map(decode_mail_header_text),
         from: message.from.iter().map(address_to_response).collect(),
+        reply_to: message.reply_to.iter().map(address_to_response).collect(),
         to: message.to.iter().map(address_to_response).collect(),
         cc: message.cc.iter().map(address_to_response).collect(),
         date: message.date.map(|dt| dt.to_rfc3339()),
@@ -2444,8 +2445,25 @@ pub async fn upload_draft_attachment(
     let Some((filename, content_type, data)) = upload else {
         return Err(AppError::BadRequest("attachment file is required".into()));
     };
+    let attachment =
+        add_draft_attachment(&state, &user, &account, &draft, filename, content_type, data).await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(draft_attachment_to_response(&attachment)),
+    ))
+}
+
+async fn add_draft_attachment(
+    state: &AppState,
+    user: &AuthUser,
+    account: &MailAccount,
+    draft: &MailDraft,
+    filename: String,
+    content_type: String,
+    data: Vec<u8>,
+) -> Result<MailDraftAttachment> {
     let size = data.len() as u64;
-    let existing_total: u64 = list_draft_attachments(&state, user.id, draft.id)
+    let existing_total: u64 = list_draft_attachments(state, user.id, draft.id)
         .await?
         .iter()
         .map(|attachment| attachment.size_bytes)
@@ -2462,7 +2480,7 @@ pub async fn upload_draft_attachment(
     let stored = store_draft_attachment(
         &state.storage,
         &user.username,
-        &account,
+        account,
         draft.id,
         attachment_id,
         &filename,
@@ -2502,9 +2520,47 @@ pub async fn upload_draft_attachment(
         )
         .await?;
 
-    Ok((
-        StatusCode::CREATED,
-        Json(draft_attachment_to_response(&attachment)),
+    Ok(attachment)
+}
+
+/// Copies the attachments of the message a draft forwards onto that draft.
+pub async fn copy_source_attachments(
+    State(state): State<Arc<AppState>>,
+    user: AuthUser,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<MailDraftAttachmentResponse>>> {
+    require_mail(&state, &user)?;
+    let draft = find_draft_by_id(&state, user.id, parse_oid(&id, "mail draft id")?).await?;
+    let account = find_account(&state, user.id, draft.account_id).await?;
+    let source_id = draft
+        .source_message_id
+        .ok_or_else(|| AppError::BadRequest("The draft does not forward a message".into()))?;
+    let mut existing = list_draft_attachments(&state, user.id, draft.id).await?;
+    for source in list_message_attachments(&state, user.id, source_id).await? {
+        let (Some(storage_id), Some(path)) = (source.storage_id, source.storage_path.as_deref())
+        else {
+            continue;
+        };
+        let data = state
+            .storage
+            .get_backend(storage_id)
+            .await?
+            .read_all(path)
+            .await?;
+        let attachment = add_draft_attachment(
+            &state,
+            &user,
+            &account,
+            &draft,
+            clean_attachment_filename(source.filename.as_deref())?,
+            clean_attachment_content_type(source.content_type.as_deref()),
+            data,
+        )
+        .await?;
+        existing.push(attachment);
+    }
+    Ok(Json(
+        existing.iter().map(draft_attachment_to_response).collect(),
     ))
 }
 
@@ -2814,6 +2870,11 @@ async fn store_message_summary(
         references: Vec::new(),
         subject: summary.subject.clone(),
         from: summary.from.iter().map(remote_address_to_model).collect(),
+        reply_to: summary
+            .reply_to
+            .iter()
+            .map(remote_address_to_model)
+            .collect(),
         to: summary.to.iter().map(remote_address_to_model).collect(),
         cc: summary.cc.iter().map(remote_address_to_model).collect(),
         bcc: summary.bcc.iter().map(remote_address_to_model).collect(),
@@ -2840,6 +2901,22 @@ async fn store_message_summary(
         .ok_or_else(|| AppError::Internal("failed to serialize mail message".into()))?;
     set.remove("_id");
     set.remove("created_at");
+    // Unknown to a summary. Writing their empty values would drop the already
+    // downloaded body and attachments of every message a sync looks at again.
+    for key in [
+        "thread_id",
+        "references",
+        "snippet",
+        "mail_storage_id",
+        "raw_storage_path",
+        "raw_storage_size_bytes",
+        "text_storage_path",
+        "text_storage_size_bytes",
+        "html_storage_path",
+        "html_storage_size_bytes",
+    ] {
+        set.remove(key);
+    }
     let result = state
         .db
         .collection::<MailMessage>(MESSAGES)

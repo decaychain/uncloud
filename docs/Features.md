@@ -446,7 +446,7 @@ A self-hosted personal expense tracker — multi-account, multi-currency (per-cu
 
 ## Mail Client Foundation
 
-Experimental backend-only foundation for a future IMAP/SMTP mail client.
+Experimental IMAP/SMTP mail client. Details are in [mail.md](mail.md).
 
 - **Model**: `mail_accounts`, `mail_identities`, `mail_folders`, `mail_messages`, and `mail_attachments`.
 - **Accounts and identities**: supports multiple external accounts per user and multiple sender identities per account from the start.
@@ -455,4 +455,4 @@ Experimental backend-only foundation for a future IMAP/SMTP mail client.
 - **Credentials**: IMAP app passwords can be stored encrypted-at-rest with `secrets.master_key`. IMAP/SMTP connection checks, folder refresh, and manual sync accept either a transient password body or the stored account credential. OAuth refresh tokens and SMTP-specific credential splits are still future work.
 - **Message cache and sync**: manual or scheduled sync stores envelope, flags, internal date, RFC822 size, and address metadata in `mail_messages`. Scheduled sync runs only for accounts with stored credentials and automatic sync enabled, using the same bounded latest-first strategy, a configurable per-account interval, and a per-account in-memory lock. The reader can fetch a body on demand and display sanitized HTML with remote image URLs stripped, plus a plain-text fallback.
 - **API surface**: `/api/mail/accounts`, `/api/mail/accounts/{id}/credential`, `/api/mail/accounts/{id}/test-imap`, `/api/mail/accounts/{id}/test-smtp`, `/api/mail/accounts/{id}/sync`, `/api/mail/accounts/{account_id}/folders`, `/api/mail/accounts/{account_id}/folders/refresh`, `/api/mail/accounts/{account_id}/folders/{folder_id}`, `/api/mail/accounts/{account_id}/folders/{folder_id}/sync`, `/api/mail/accounts/{account_id}/folders/{folder_id}/messages`, `/api/mail/messages/{message_id}`, and `/api/mail/identities`.
-- **Frontend**: read-only `/mail` shell with account setup/settings, IMAP/SMTP tests, folder refresh/sync, per-folder settings, cached message list, and sanitized body reader.
+- **Frontend**: `/mail` has account and identity settings, folders, a message list with bulk actions, a sanitized reader (remote images only on request) and rich-text compose. Replies honour Reply-To, forwards take the attachments along, signatures are inserted, and drafts are saved automatically, also when the compose window or the page is left.

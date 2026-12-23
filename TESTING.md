@@ -33,6 +33,16 @@ starts a temporary server and runs all of them; `BASE_URL`, `MONGO_URI` and
 `MONGO_DB` point `npx playwright test` at a server that is already running. Use a
 throwaway database, because the tests register a user and make it an admin.
 
+The mail browser tests are skipped unless they are given a mail server, and the
+Uncloud server they talk to needs `secrets.master_key` in its config:
+
+```bash
+docker run --rm -p 3143:3143 -p 3025:3025 \
+  -e GREENMAIL_OPTS='-Dgreenmail.setup.test.all -Dgreenmail.hostname=0.0.0.0 -Dgreenmail.users.login=email' \
+  greenmail/standalone:2.1.5
+MAIL_IMAP_PORT=3143 MAIL_SMTP_PORT=3025 npx playwright test mail
+```
+
 ## Test Structure
 
 ```
@@ -58,6 +68,7 @@ crates/uncloud-server/
     storage_migration.rs  ← Offline `migrate` subcommand: idempotency, hash verification, version archives, cleanup
     storage_s3.rs         ← S3Storage backend against a MinIO container
     storage_sftp.rs       ← SftpStorage backend (password + private-key auth, TOFU host-key pinning)
+    mail.rs               ← Mail sync, reading and forwarding against a GreenMail container
     backup.rs             ← Backup dump → restore round-trip (marked `#[ignore]` — needs Mongo)
 ```
 

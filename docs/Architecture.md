@@ -140,6 +140,8 @@ Uncloud/
         app.rs                 ← App root, provides AuthState + ThemeState + PlayerState contexts
         router.rs              ← Dioxus Router (Home, Dashboard, Folder, Shares, Gallery,
                                  Music, Trash, Passwords, Tasks, Shopping, Settings)
+        local_time.rs          ← Dates in the user's time zone
+        mail_text.rs           ← Mail logic without UI (addresses, replies, list merging)
         vault.rs               ← KeePass vault logic without UI (open, edit, TOTP, generator)
         state.rs               ← AuthState, ThemeState, Section, FileBrowserState, ViewMode,
                                  PlayerState
@@ -195,7 +197,8 @@ Uncloud/
           duplicates.rs        ← Duplicates view (mirror folders / subsets / stray hash sets, with bulk delete)
           version_history.rs   ← Version history panel for a file
           shopping.rs          ← Shopping page: lists, items, categories, shops, share list
-          mail.rs              ← Experimental read-only IMAP/SMTP mail client shell
+          mail.rs              ← Experimental IMAP/SMTP mail client page
+          mail_compose.rs      ← Compose window and its draft saver
                                  with account/folder navigation and folder settings
           passwords.rs         ← KeePass-format password vaults (picker, browser, entry editor)
           auth/

@@ -1,6 +1,8 @@
 mod app;
 mod components;
 mod hooks;
+mod local_time;
+mod mail_text;
 mod router;
 mod state;
 mod vault;

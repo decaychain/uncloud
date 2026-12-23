@@ -223,6 +223,21 @@ pub async fn upload_draft_attachment(
     }
 }
 
+/// Puts the attachments of the forwarded message onto its draft.
+pub async fn copy_source_attachments(
+    draft_id: &str,
+) -> Result<Vec<MailDraftAttachmentResponse>, String> {
+    let r = api::post(&format!("/mail/drafts/{draft_id}/source-attachments"))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if r.ok() {
+        r.json().await.map_err(|e| e.to_string())
+    } else {
+        Err(api::error_text(r).await)
+    }
+}
+
 pub async fn delete_draft_attachment(draft_id: &str, attachment_id: &str) -> Result<(), String> {
     let r = api::delete(&format!(
         "/mail/drafts/{draft_id}/attachments/{attachment_id}"

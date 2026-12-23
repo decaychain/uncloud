@@ -1458,6 +1458,7 @@ pub struct RemoteMessageSummary {
     pub in_reply_to: Option<String>,
     pub subject: Option<String>,
     pub from: Vec<RemoteMailAddress>,
+    pub reply_to: Vec<RemoteMailAddress>,
     pub to: Vec<RemoteMailAddress>,
     pub cc: Vec<RemoteMailAddress>,
     pub bcc: Vec<RemoteMailAddress>,
@@ -1756,6 +1757,23 @@ fn sync_completed(
     lowest <= 1 && highest >= last_available
 }
 
+fn remote_addresses(
+    addresses: Option<&Vec<async_imap::imap_proto::Address<'_>>>,
+) -> Vec<RemoteMailAddress> {
+    addresses
+        .into_iter()
+        .flatten()
+        .filter_map(|address| {
+            let mailbox = address.mailbox.as_deref().and_then(decode_bytes)?;
+            let host = address.host.as_deref().and_then(decode_bytes)?;
+            Some(RemoteMailAddress {
+                name: address.name.as_deref().and_then(decode_mail_header_bytes),
+                address: format!("{mailbox}@{host}"),
+            })
+        })
+        .collect()
+}
+
 fn remote_message_summary(fetch: &async_imap::types::Fetch) -> Option<RemoteMessageSummary> {
     let uid = fetch.uid?;
     let envelope = fetch.envelope();
@@ -1770,70 +1788,11 @@ fn remote_message_summary(fetch: &async_imap::types::Fetch) -> Option<RemoteMess
         subject: envelope
             .and_then(|e| e.subject.as_deref())
             .and_then(decode_mail_header_bytes),
-        from: envelope
-            .and_then(|e| e.from.as_ref())
-            .map(|addresses| {
-                addresses
-                    .iter()
-                    .filter_map(|address| {
-                        let mailbox = address.mailbox.as_deref().and_then(decode_bytes)?;
-                        let host = address.host.as_deref().and_then(decode_bytes)?;
-                        Some(RemoteMailAddress {
-                            name: address.name.as_deref().and_then(decode_mail_header_bytes),
-                            address: format!("{mailbox}@{host}"),
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default(),
-        to: envelope
-            .and_then(|e| e.to.as_ref())
-            .map(|addresses| {
-                addresses
-                    .iter()
-                    .filter_map(|address| {
-                        let mailbox = address.mailbox.as_deref().and_then(decode_bytes)?;
-                        let host = address.host.as_deref().and_then(decode_bytes)?;
-                        Some(RemoteMailAddress {
-                            name: address.name.as_deref().and_then(decode_mail_header_bytes),
-                            address: format!("{mailbox}@{host}"),
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default(),
-        cc: envelope
-            .and_then(|e| e.cc.as_ref())
-            .map(|addresses| {
-                addresses
-                    .iter()
-                    .filter_map(|address| {
-                        let mailbox = address.mailbox.as_deref().and_then(decode_bytes)?;
-                        let host = address.host.as_deref().and_then(decode_bytes)?;
-                        Some(RemoteMailAddress {
-                            name: address.name.as_deref().and_then(decode_mail_header_bytes),
-                            address: format!("{mailbox}@{host}"),
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default(),
-        bcc: envelope
-            .and_then(|e| e.bcc.as_ref())
-            .map(|addresses| {
-                addresses
-                    .iter()
-                    .filter_map(|address| {
-                        let mailbox = address.mailbox.as_deref().and_then(decode_bytes)?;
-                        let host = address.host.as_deref().and_then(decode_bytes)?;
-                        Some(RemoteMailAddress {
-                            name: address.name.as_deref().and_then(decode_mail_header_bytes),
-                            address: format!("{mailbox}@{host}"),
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default(),
+        from: remote_addresses(envelope.and_then(|e| e.from.as_ref())),
+        reply_to: remote_addresses(envelope.and_then(|e| e.reply_to.as_ref())),
+        to: remote_addresses(envelope.and_then(|e| e.to.as_ref())),
+        cc: remote_addresses(envelope.and_then(|e| e.cc.as_ref())),
+        bcc: remote_addresses(envelope.and_then(|e| e.bcc.as_ref())),
         date: envelope
             .and_then(|e| e.date.as_deref())
             .and_then(parse_envelope_date),

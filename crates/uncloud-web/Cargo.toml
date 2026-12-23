@@ -47,6 +47,11 @@ web-sys = { version = "0.3", features = [
     "IntersectionObserver",
     "IntersectionObserverInit",
     "IntersectionObserverEntry",
+    "DomParser",
+    "SupportedType",
+    "NodeList",
+    "Node",
+    "HtmlElement",
 ] }
 js-sys = "0.3"
 futures = "0.3"

@@ -191,6 +191,9 @@ pub struct MailMessageSummaryResponse {
     pub references: Vec<String>,
     pub subject: Option<String>,
     pub from: Vec<MailAddressDto>,
+    /// Where answers go. Empty for messages cached before this was stored.
+    #[serde(default)]
+    pub reply_to: Vec<MailAddressDto>,
     pub to: Vec<MailAddressDto>,
     pub cc: Vec<MailAddressDto>,
     pub date: Option<String>,

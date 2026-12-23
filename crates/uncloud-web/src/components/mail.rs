@@ -1,28 +1,34 @@
-use std::rc::Rc;
+use std::collections::HashMap;
 
 use dioxus::prelude::*;
 use uncloud_common::{
     CreateMailAccountRequest, CreateMailIdentityRequest, FolderResponse, MailAccountResponse,
     MailAccountSyncResponse, MailAddressDto, MailAttachmentResponse, MailComposeMode,
-    MailDraftAttachmentResponse, MailDraftResponse, MailFolderResponse, MailFolderRole,
-    MailFolderRoleSource, MailIdentityResponse, MailMessageDetailResponse,
-    MailMessageMutationAction, MailMessageSummaryResponse, MailProviderDiagnosticsResponse,
-    MailProviderRoleStatus, MailSecurity, MailSentCopyDiagnosticStatus, MailSentCopyStatus,
-    MailServerSettings, SendMailMessageRequest, UpdateMailAccountRequest, UpdateMailFolderRequest,
-    UpdateMailIdentityRequest, UpsertMailDraftRequest,
+    MailDraftResponse, MailFolderResponse, MailFolderRole, MailFolderRoleSource,
+    MailIdentityResponse, MailMessageDetailResponse, MailMessageMutationAction,
+    MailMessageSummaryResponse, MailProviderDiagnosticsResponse, MailProviderRoleStatus,
+    MailSecurity, MailSentCopyDiagnosticStatus, MailServerSettings, UpdateMailAccountRequest,
+    UpdateMailFolderRequest, UpdateMailIdentityRequest,
 };
-use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
-use web_sys::HtmlInputElement;
 
+use crate::components::confirm_dialog::ConfirmDialog;
 use crate::components::icons::{
     IconArchive, IconCheck, IconChevronRight, IconDownload, IconEye, IconFileText, IconFolder,
     IconFolderOpen, IconForward, IconMail, IconMoreVertical, IconMoveRight, IconPaperclip,
     IconPencil, IconPlus, IconRefreshCw, IconReply, IconReplyAll, IconSend, IconSettings, IconStar,
     IconTrash, IconX,
 };
+use crate::components::mail_compose::{ComposeStart, ComposeWindow};
 use crate::components::scroll_sentinel::ScrollSentinel;
-use crate::hooks::{use_files, use_mail};
+use crate::hooks::{api, use_files, use_mail};
+use crate::local_time;
+use crate::mail_text::{
+    address_line, default_identity_id, forward_quote_html, forward_subject, identity_label,
+    merge_first_page, message_recipients, message_sender, message_subject, non_empty,
+    own_addresses, parse_port, reply_all_recipients, reply_quote_html, reply_recipients,
+    reply_references, reply_subject, ComposeForm,
+};
 use crate::router::Route;
 use crate::state::MailAccountDirtyTick;
 
@@ -32,12 +38,6 @@ const MAIL_STATUS_POLL_MS: u32 = 15_000;
 const MAIL_NOTICE_TOAST_TIMEOUT_MS: u32 = 6_000;
 const MAIL_MIN_SYNC_INTERVAL_MINUTES: u64 = 1;
 const MAIL_MAX_SYNC_INTERVAL_MINUTES: u64 = 7 * 24 * 60;
-const MAIL_COMPOSE_EDITOR_ID: &str = "mail-compose-editor";
-const MAIL_COMPOSE_ATTACHMENT_INPUT_ID: &str = "mail-compose-attachment-input";
-
-struct MailEditorListener {
-    cb: Closure<dyn FnMut(web_sys::Event)>,
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MailMobilePane {
@@ -46,11 +46,260 @@ enum MailMobilePane {
     Detail,
 }
 
-impl Drop for MailEditorListener {
-    fn drop(&mut self) {
-        if let Some(win) = web_sys::window() {
-            let f: &js_sys::Function = self.cb.as_ref().unchecked_ref();
-            let _ = win.remove_event_listener_with_callback("uncloud:mail-editor-change", f);
+/// What the page shows. Server answers can arrive after the user has moved on
+/// to another account, folder or message, so everything here checks what is
+/// selected before it changes what is shown.
+#[derive(Clone, Copy)]
+struct MailView {
+    accounts: Signal<Vec<MailAccountResponse>>,
+    folders: Signal<Vec<MailFolderResponse>>,
+    drafts: Signal<Vec<MailDraftResponse>>,
+    messages: Signal<Vec<MailMessageSummaryResponse>>,
+    next_cursor: Signal<Option<String>>,
+    has_more: Signal<bool>,
+    detail: Signal<Option<MailMessageDetailResponse>>,
+    loading_detail: Signal<bool>,
+    account: Signal<String>,
+    folder: Signal<String>,
+    message: Signal<String>,
+    selecting: Signal<bool>,
+    selected_ids: Signal<Vec<String>>,
+    move_target: Signal<String>,
+    pane: Signal<MailMobilePane>,
+    error: Signal<Option<String>>,
+    notice: Signal<Option<String>>,
+}
+
+impl MailView {
+    fn is_account(&self, account_id: &str) -> bool {
+        self.account.peek().as_str() == account_id
+    }
+
+    fn is_folder(&self, account_id: &str, folder_id: &str) -> bool {
+        self.is_account(account_id) && self.folder.peek().as_str() == folder_id
+    }
+
+    fn is_syncing(&self) -> bool {
+        self.accounts
+            .peek()
+            .iter()
+            .any(|account| self.is_account(&account.id) && account.sync_in_progress)
+            || self.folders.peek().iter().any(|f| f.sync_in_progress)
+    }
+
+    fn select_account(mut self, account_id: &str) {
+        self.account.set(account_id.to_string());
+        self.select_folder("");
+        self.folders.set(Vec::new());
+        self.drafts.set(Vec::new());
+        self.pane.set(MailMobilePane::Folders);
+    }
+
+    fn select_folder(mut self, folder_id: &str) {
+        self.folder.set(folder_id.to_string());
+        self.selecting.set(false);
+        self.selected_ids.set(Vec::new());
+        self.messages.set(Vec::new());
+        self.next_cursor.set(None);
+        self.has_more.set(false);
+        self.close_message();
+    }
+
+    fn close_message(mut self) {
+        self.message.set(String::new());
+        self.move_target.set(String::new());
+        self.detail.set(None);
+        self.loading_detail.set(false);
+        if *self.pane.peek() == MailMobilePane::Detail {
+            self.pane.set(MailMobilePane::Messages);
+        }
+    }
+
+    async fn load_account(mut self, account_id: &str) {
+        self.reload_folders(account_id).await;
+        match use_mail::list_drafts(account_id).await {
+            Ok(rows) if self.is_account(account_id) => self.drafts.set(rows),
+            Ok(_) => {}
+            Err(e) => self.error.set(Some(e)),
+        }
+    }
+
+    async fn reload_folders(mut self, account_id: &str) {
+        match use_mail::list_folders(account_id).await {
+            Ok(rows) if self.is_account(account_id) => self.folders.set(rows),
+            Ok(_) => {}
+            Err(e) => self.error.set(Some(e)),
+        }
+    }
+
+    /// Loads the newest messages again and keeps older pages in place.
+    async fn refresh_messages(mut self, account_id: &str, folder_id: &str) {
+        let page =
+            use_mail::list_messages(account_id, folder_id, MAIL_MESSAGE_PAGE_SIZE, None).await;
+        if !self.is_folder(account_id, folder_id) {
+            return;
+        }
+        let page = match page {
+            Ok(page) => page,
+            Err(e) => return self.error.set(Some(e)),
+        };
+        let current = self.messages.peek().clone();
+        let (rows, keep_cursor) = merge_first_page(current, page.messages, page.has_more);
+        self.messages.set(rows);
+        if !keep_cursor {
+            self.next_cursor.set(page.next_cursor);
+            self.has_more.set(page.has_more);
+        }
+        self.drop_missing();
+    }
+
+    async fn load_older(mut self, account_id: &str, folder_id: &str, cursor: Option<&str>) {
+        let page =
+            use_mail::list_messages(account_id, folder_id, MAIL_MESSAGE_PAGE_SIZE, cursor).await;
+        if !self.is_folder(account_id, folder_id) {
+            return;
+        }
+        match page {
+            Ok(page) => {
+                let mut rows = self.messages.peek().clone();
+                for message in page.messages {
+                    match rows.iter_mut().find(|row| row.id == message.id) {
+                        Some(row) => *row = message,
+                        None => rows.push(message),
+                    }
+                }
+                self.messages.set(rows);
+                self.next_cursor.set(page.next_cursor);
+                self.has_more.set(page.has_more);
+            }
+            Err(e) => self.error.set(Some(e)),
+        }
+    }
+
+    async fn open_message(mut self, message_id: String) {
+        self.message.set(message_id.clone());
+        self.move_target.set(String::new());
+        self.detail.set(None);
+        self.loading_detail.set(true);
+        self.error.set(None);
+        self.pane.set(MailMobilePane::Detail);
+        let result = use_mail::get_message(&message_id).await;
+        if self.message.peek().as_str() != message_id {
+            return;
+        }
+        match result {
+            Ok(row) => {
+                self.update_messages(std::slice::from_ref(&row.message));
+                self.detail.set(Some(row));
+            }
+            Err(e) => self.error.set(Some(e)),
+        }
+        self.loading_detail.set(false);
+    }
+
+    fn update_messages(mut self, updated: &[MailMessageSummaryResponse]) {
+        let updated: HashMap<&str, &MailMessageSummaryResponse> =
+            updated.iter().map(|row| (row.id.as_str(), row)).collect();
+        for row in self.messages.write().iter_mut() {
+            if let Some(new) = updated.get(row.id.as_str()) {
+                *row = (*new).clone();
+            }
+        }
+        if let Some(detail) = self.detail.write().as_mut() {
+            if let Some(new) = updated.get(detail.message.id.as_str()) {
+                detail.message = (*new).clone();
+            }
+        }
+    }
+
+    fn remove_messages(mut self, removed: &[String]) {
+        self.messages
+            .write()
+            .retain(|row| !removed.contains(&row.id));
+        self.drop_missing();
+    }
+
+    /// Lets go of a selection or an open message that left the list.
+    fn drop_missing(mut self) {
+        let is_listed = |id: &String| self.messages.peek().iter().any(|row| &row.id == id);
+        let kept: Vec<String> = self
+            .selected_ids
+            .peek()
+            .iter()
+            .filter(|id| is_listed(id))
+            .cloned()
+            .collect();
+        self.selected_ids.set(kept);
+        let open = self.message.peek().clone();
+        if !open.is_empty() && !is_listed(&open) {
+            self.close_message();
+        }
+    }
+
+    fn mark_all_read(mut self) {
+        let read: Vec<_> = self
+            .messages
+            .peek()
+            .iter()
+            .chain(self.detail.peek().iter().map(|detail| &detail.message))
+            .cloned()
+            .map(mark_message_read)
+            .collect();
+        self.update_messages(&read);
+        self.error.set(None);
+    }
+
+    /// Reads, stars, moves or removes one message.
+    async fn mutate(
+        mut self,
+        message: MailMessageSummaryResponse,
+        action: MailMessageMutationAction,
+        target: Option<String>,
+    ) {
+        self.error.set(None);
+        self.notice.set(None);
+        match use_mail::mutate_message(&message.id, action, target).await {
+            Ok(result) => {
+                if let Some(updated) = result.message {
+                    self.update_messages(&[updated]);
+                }
+                if result.removed_from_folder {
+                    self.remove_messages(std::slice::from_ref(&message.id));
+                    let label = match result.destination_folder_path {
+                        Some(path) if action == MailMessageMutationAction::Move => {
+                            format!("Message moved to {path}")
+                        }
+                        _ => bulk_action_success_label(action, 1),
+                    };
+                    self.notice.set(Some(label));
+                }
+                self.reload_folders(&message.account_id).await;
+            }
+            Err(e) => self.error.set(Some(e)),
+        }
+    }
+
+    async fn mutate_selected(mut self, action: MailMessageMutationAction) {
+        let account_id = self.account.peek().clone();
+        let ids = self.selected_ids.peek().clone();
+        self.error.set(None);
+        self.notice.set(None);
+        match use_mail::bulk_mutate_messages(ids, action, None).await {
+            Ok(result) => {
+                self.update_messages(&result.messages);
+                self.remove_messages(&result.removed_message_ids);
+                if result.failed > 0 {
+                    let count = result.failed;
+                    let noun = if count == 1 { "message" } else { "messages" };
+                    self.error
+                        .set(Some(format!("{count} {noun} could not be changed.")));
+                } else {
+                    self.notice
+                        .set(Some(bulk_action_success_label(action, result.succeeded)));
+                }
+                self.reload_folders(&account_id).await;
+            }
+            Err(e) => self.error.set(Some(e)),
         }
     }
 }
@@ -63,12 +312,12 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
     let mut identities = use_signal(Vec::<MailIdentityResponse>::new);
     let mut folders = use_signal(Vec::<MailFolderResponse>::new);
     let mut drafts = use_signal(Vec::<MailDraftResponse>::new);
-    let mut messages = use_signal(Vec::<MailMessageSummaryResponse>::new);
-    let mut detail = use_signal(|| None::<MailMessageDetailResponse>);
+    let messages = use_signal(Vec::<MailMessageSummaryResponse>::new);
+    let detail = use_signal(|| None::<MailMessageDetailResponse>);
     let remote_images_loaded_messages = use_signal(Vec::<String>::new);
-    let mut selected_account = use_signal(String::new);
-    let mut selected_folder = use_signal(String::new);
-    let mut selected_message = use_signal(String::new);
+    let selected_account = use_signal(String::new);
+    let selected_folder = use_signal(String::new);
+    let selected_message = use_signal(String::new);
     let mut selecting_messages = use_signal(|| false);
     let mut selected_message_ids = use_signal(Vec::<String>::new);
     let mut mobile_mail_pane = use_signal(|| MailMobilePane::Folders);
@@ -77,7 +326,7 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
     let mut refreshing_folders = use_signal(|| false);
     let mut loading_more_messages = use_signal(|| false);
     let mut backfilling_messages = use_signal(|| false);
-    let mut loading_detail = use_signal(|| false);
+    let loading_detail = use_signal(|| false);
     let mut mutating_message = use_signal(|| false);
     let mut bulk_mutating_messages = use_signal(|| false);
     let mut move_target_folder = use_signal(String::new);
@@ -86,25 +335,11 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
     let mut notice_auto_dismiss_token = use_signal(|| 0u64);
     let mut sync_status = use_signal(|| None::<String>);
     let mut show_setup = use_signal(|| false);
-    let mut show_compose = use_signal(|| false);
-    let mut sending_message = use_signal(|| false);
-    let mut saving_draft = use_signal(|| false);
-    let mut uploading_draft_attachment = use_signal(|| false);
-    let mut compose_autosave_token = use_signal(|| 0u64);
-    let mut compose_draft_id = use_signal(String::new);
-    let mut compose_mode = use_signal(|| MailComposeMode::New);
-    let mut compose_source_message_id = use_signal(String::new);
-    let mut compose_identity_id = use_signal(String::new);
-    let mut compose_to = use_signal(String::new);
-    let mut compose_cc = use_signal(String::new);
-    let mut compose_bcc = use_signal(String::new);
-    let mut compose_subject = use_signal(String::new);
-    let mut compose_body = use_signal(String::new);
-    let mut compose_body_html = use_signal(String::new);
-    let mut compose_in_reply_to = use_signal(String::new);
-    let mut compose_references = use_signal(Vec::<String>::new);
-    let mut compose_attachments = use_signal(Vec::<MailDraftAttachmentResponse>::new);
-    let mut compose_editor_key = use_signal(|| 0u64);
+    let mut compose = use_signal(|| None::<ComposeStart>);
+    let mut compose_session = use_signal(|| 0u64);
+    let open_draft_id = use_signal(|| None::<String>);
+    let mut deleting_draft = use_signal(|| None::<MailDraftResponse>);
+    let mut deleting_identity = use_signal(|| None::<MailIdentityResponse>);
     let mut settings_folder = use_signal(|| None::<MailFolderResponse>);
     let mut folder_role_value = use_signal(|| "auto".to_string());
     let mut folder_sync_enabled = use_signal(|| true);
@@ -138,8 +373,6 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
     let mut identity_is_default = use_signal(|| false);
     let mut saving_identity = use_signal(|| false);
     let mut deleting_identity_id = use_signal(String::new);
-    let mut message_next_cursor = use_signal(|| None::<String>);
-    let mut message_has_more = use_signal(|| false);
     let mut saving_attachment = use_signal(|| None::<MailAttachmentResponse>);
     let mut attachment_save_parent = use_signal(|| None::<String>);
     let mut attachment_save_folders = use_signal(Vec::<FolderResponse>::new);
@@ -160,44 +393,80 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
     let mut password = use_signal(String::new);
     let mut creating = use_signal(|| false);
 
-    use_hook(move || {
-        let cb = Closure::<dyn FnMut(web_sys::Event)>::new(move |e: web_sys::Event| {
-            let Some(custom) = e.dyn_ref::<web_sys::CustomEvent>() else {
-                return;
-            };
-            let detail = custom.detail();
-            if mail_editor_detail_string(&detail, "id") != MAIL_COMPOSE_EDITOR_ID {
-                return;
-            }
-            compose_body_html.set(mail_editor_detail_string(&detail, "html"));
-            compose_body.set(mail_editor_detail_string(&detail, "text"));
-        });
-        if let Some(win) = web_sys::window() {
-            let f: &js_sys::Function = cb.as_ref().unchecked_ref();
-            let _ = win.add_event_listener_with_callback("uncloud:mail-editor-change", f);
+    let message_next_cursor = use_signal(|| None::<String>);
+    let message_has_more = use_signal(|| false);
+    let view = MailView {
+        accounts,
+        folders,
+        drafts,
+        messages,
+        next_cursor: message_next_cursor,
+        has_more: message_has_more,
+        detail,
+        loading_detail,
+        account: selected_account,
+        folder: selected_folder,
+        message: selected_message,
+        selecting: selecting_messages,
+        selected_ids: selected_message_ids,
+        move_target: move_target_folder,
+        pane: mobile_mail_pane,
+        error,
+        notice,
+    };
+
+    let mut reset_setup = move || {
+        for mut field in [
+            display_name,
+            email_address,
+            imap_host,
+            imap_username,
+            smtp_host,
+            smtp_username,
+            password,
+        ] {
+            field.set(String::new());
         }
-        Rc::new(MailEditorListener { cb })
-    });
+        imap_port.set("993".to_string());
+        smtp_port.set("465".to_string());
+        imap_security.set("tls".to_string());
+        smtp_security.set("tls".to_string());
+    };
 
-    use_effect(move || {
-        let show = show_compose();
-        let _key = compose_editor_key();
-        let editor_id = serde_json::to_string(MAIL_COMPOSE_EDITOR_ID)
-            .unwrap_or_else(|_| "\"mail-compose-editor\"".to_string());
-
-        if !show {
-            let _ = js_sys::eval(&format!(
-                "window.UncloudMailEditor && window.UncloudMailEditor.destroy({editor_id});"
-            ));
-            return;
+    let mut open_compose = move |form: ComposeForm,
+                                 draft: Option<MailDraftResponse>,
+                                 quote_html: Option<String>,
+                                 copy_attachments: bool| {
+        let account_id = selected_account.peek().clone();
+        let account_label = accounts
+            .peek()
+            .iter()
+            .find(|account| account.id == account_id)
+            .map(|account| format!("{} <{}>", account.display_name, account.email_address))
+            .unwrap_or_default();
+        let session = *compose_session.peek() + 1;
+        compose_session.set(session);
+        compose.set(Some(ComposeStart {
+            session,
+            account_id,
+            account_label,
+            form,
+            draft,
+            quote_html,
+            copy_attachments,
+        }));
+        mobile_mail_pane.set(MailMobilePane::Detail);
+    };
+    let mut close_compose = move || {
+        compose.set(None);
+        if selected_message.peek().is_empty() {
+            mobile_mail_pane.set(if selected_folder.peek().is_empty() {
+                MailMobilePane::Folders
+            } else {
+                MailMobilePane::Messages
+            });
         }
-
-        let content = serde_json::to_string(&compose_body_html.peek().clone())
-            .unwrap_or_else(|_| "\"\"".to_string());
-        let _ = js_sys::eval(&format!(
-            "window.UncloudMailEditor && window.UncloudMailEditor.mount({editor_id}, {content});"
-        ));
-    });
+    };
 
     use_effect(move || {
         let Some(message) = notice() else {
@@ -207,12 +476,7 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
         notice_auto_dismiss_token.set(token);
         spawn(async move {
             gloo_timers::future::TimeoutFuture::new(MAIL_NOTICE_TOAST_TIMEOUT_MS).await;
-            let should_clear = {
-                let current_notice = notice.peek();
-                *notice_auto_dismiss_token.peek() == token
-                    && current_notice.as_ref() == Some(&message)
-            };
-            if should_clear {
+            if *notice_auto_dismiss_token.peek() == token && *notice.peek() == Some(message) {
                 notice.set(None);
             }
         });
@@ -225,37 +489,27 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
             // reloading when this run is merely the echo of our own nav.replace
             // (the account is already selected and its data is loaded).
             if !requested_account_id.is_empty()
-                && selected_account.peek().as_str() == requested_account_id
+                && view.is_account(&requested_account_id)
                 && !accounts.peek().is_empty()
             {
                 return;
             }
-            loading.set(true);
+            let session_before = *compose_session.peek();
+            loading.set(accounts.peek().is_empty());
             match use_mail::list_accounts().await {
                 Ok(list) => {
-                    let first = list.first().map(|a| a.id.clone()).unwrap_or_default();
-                    let selected = if !requested_account_id.is_empty()
-                        && list
-                            .iter()
-                            .any(|account| account.id == requested_account_id)
-                    {
-                        requested_account_id.clone()
-                    } else {
-                        first.clone()
-                    };
-                    let account_changed = selected_account.peek().as_str() != selected;
+                    let selected = list
+                        .iter()
+                        .find(|account| account.id == requested_account_id)
+                        .or(list.first())
+                        .map(|account| account.id.clone())
+                        .unwrap_or_default();
                     accounts.set(list);
-                    selected_account.set(selected.clone());
-                    selecting_messages.set(false);
-                    selected_message_ids.set(Vec::new());
-                    mobile_mail_pane.set(MailMobilePane::Folders);
-                    if account_changed {
-                        selected_folder.set(String::new());
-                        selected_message.set(String::new());
-                        messages.set(Vec::new());
-                        message_next_cursor.set(None);
-                        message_has_more.set(false);
-                        detail.set(None);
+                    if !view.is_account(&selected) {
+                        if *compose_session.peek() == session_before {
+                            compose.set(None);
+                        }
+                        view.select_account(&selected);
                     }
                     if requested_account_id != selected {
                         if selected.is_empty() {
@@ -271,14 +525,7 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
                         Err(e) => error.set(Some(e)),
                     }
                     if !selected.is_empty() {
-                        match use_mail::list_folders(&selected).await {
-                            Ok(rows) => folders.set(rows),
-                            Err(e) => error.set(Some(e)),
-                        }
-                        match use_mail::list_drafts(&selected).await {
-                            Ok(rows) => drafts.set(rows),
-                            Err(e) => error.set(Some(e)),
-                        }
+                        view.load_account(&selected).await;
                     }
                 }
                 Err(e) => error.set(Some(e)),
@@ -287,7 +534,9 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
         });
     }));
 
-    use_effect(use_reactive!(|(account_dirty)| {
+    // Something about the accounts changed: another device, a finished sync,
+    // or a draft that was saved after its window was gone.
+    use_effect(move || {
         let _ = account_dirty().0;
         let account_id = selected_account.peek().clone();
         if account_id.is_empty() {
@@ -297,32 +546,13 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
             if let Ok(rows) = use_mail::list_accounts().await {
                 accounts.set(rows);
             }
-            if let Ok(rows) = use_mail::list_folders(&account_id).await {
-                folders.set(rows);
-            }
-            if *loading_more_messages.peek() || *backfilling_messages.peek() {
-                return;
-            }
+            view.load_account(&account_id).await;
             let folder_id = selected_folder.peek().clone();
-            if folder_id.is_empty() {
-                return;
-            }
-            if let Ok(page) =
-                use_mail::list_messages(&account_id, &folder_id, MAIL_MESSAGE_PAGE_SIZE, None).await
-            {
-                let selected = selected_message.peek().clone();
-                let still_selected = page.messages.iter().any(|message| message.id == selected);
-                messages.set(page.messages);
-                message_next_cursor.set(page.next_cursor);
-                message_has_more.set(page.has_more);
-                if !selected.is_empty() && !still_selected {
-                    selected_message.set(String::new());
-                    detail.set(None);
-                    mobile_mail_pane.set(MailMobilePane::Messages);
-                }
+            if !folder_id.is_empty() && view.is_account(&account_id) {
+                view.refresh_messages(&account_id, &folder_id).await;
             }
         });
-    }));
+    });
 
     use_effect(move || {
         if saving_attachment().is_none() {
@@ -331,166 +561,148 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
         let parent = attachment_save_parent();
         spawn(async move {
             attachment_save_loading.set(true);
-            if let Ok(rows) = use_files::list_folders(parent.as_deref()).await {
-                attachment_save_folders.set(rows);
+            let rows = use_files::list_folders(parent.as_deref()).await;
+            let breadcrumb = match &parent {
+                Some(parent_id) => use_files::get_breadcrumb(parent_id).await,
+                None => Ok(Vec::new()),
+            };
+            if *attachment_save_parent.peek() != parent {
+                return;
             }
-            match &parent {
-                Some(parent_id) => {
-                    if let Ok(rows) = use_files::get_breadcrumb(parent_id).await {
-                        attachment_save_breadcrumb.set(rows);
-                    }
-                }
-                None => attachment_save_breadcrumb.set(Vec::new()),
+            match rows {
+                Ok(rows) => attachment_save_folders.set(rows),
+                Err(e) => error.set(Some(e)),
+            }
+            if let Ok(rows) = breadcrumb {
+                attachment_save_breadcrumb.set(rows);
             }
             attachment_save_loading.set(false);
         });
     });
 
-    use_effect(move || {
-        if !show_compose() || *sending_message.peek() || *saving_draft.peek() {
-            return;
+    use_future(move || async move {
+        loop {
+            gloo_timers::future::TimeoutFuture::new(MAIL_STATUS_POLL_MS).await;
+            let account_id = selected_account.peek().clone();
+            if account_id.is_empty() {
+                continue;
+            }
+            let was_syncing = view.is_syncing();
+            if let Ok(rows) = use_mail::list_accounts().await {
+                accounts.set(rows);
+            }
+            if let Ok(rows) = use_mail::list_folders(&account_id).await {
+                if view.is_account(&account_id) {
+                    folders.set(rows);
+                }
+            }
+            if was_syncing && !view.is_syncing() && !*syncing.peek() {
+                let folder_id = selected_folder.peek().clone();
+                if !folder_id.is_empty() && view.is_account(&account_id) {
+                    view.refresh_messages(&account_id, &folder_id).await;
+                }
+            }
         }
+    });
+
+    let sync_selected_account = move |_| {
         let account_id = selected_account();
         if account_id.is_empty() {
             return;
         }
-        let identity_id = compose_identity_id();
-        let draft_id = compose_draft_id.peek().clone();
-        let mode = compose_mode();
-        let source_message_id = compose_source_message_id();
-        let to = compose_to();
-        let cc = compose_cc();
-        let bcc = compose_bcc();
-        let subject = compose_subject();
-        let body = compose_body();
-        let body_html = compose_body_html();
-        let in_reply_to = compose_in_reply_to();
-        let references = compose_references();
-        let has_content = !draft_id.trim().is_empty()
-            || !to.trim().is_empty()
-            || !cc.trim().is_empty()
-            || !bcc.trim().is_empty()
-            || !subject.trim().is_empty()
-            || !body.trim().is_empty()
-            || !body_html.trim().is_empty()
-            || !compose_attachments.peek().is_empty();
-        if !has_content {
+        spawn(async move {
+            syncing.set(true);
+            sync_status.set(Some("Syncing account".to_string()));
+            error.set(None);
+            match use_mail::sync_account(&account_id, Some(25)).await {
+                Ok(result) => {
+                    if let Some(message) = account_sync_error_notice(&result) {
+                        error.set(Some(message));
+                    }
+                    view.reload_folders(&account_id).await;
+                    let folder_id = selected_folder.peek().clone();
+                    if !folder_id.is_empty() {
+                        view.refresh_messages(&account_id, &folder_id).await;
+                    }
+                }
+                Err(e) => error.set(Some(e)),
+            }
+            syncing.set(false);
+            sync_status.set(None);
+        });
+    };
+    let sync_selected_folder = move |_| {
+        let account_id = selected_account();
+        let folder_id = selected_folder();
+        if account_id.is_empty() || folder_id.is_empty() {
             return;
         }
-
-        let token = *compose_autosave_token.peek() + 1;
-        compose_autosave_token.set(token);
         spawn(async move {
-            gloo_timers::future::TimeoutFuture::new(1_200).await;
-            if *compose_autosave_token.peek() != token
-                || !*show_compose.peek()
-                || *sending_message.peek()
-                || *saving_draft.peek()
+            syncing.set(true);
+            sync_status.set(Some("Syncing folder".to_string()));
+            error.set(None);
+            match use_mail::sync_folder(&account_id, &folder_id, Some(50)).await {
+                Ok(result) => {
+                    if let Some(message) = result.error {
+                        error.set(Some(message));
+                    }
+                    view.reload_folders(&account_id).await;
+                    view.refresh_messages(&account_id, &folder_id).await;
+                }
+                Err(e) => error.set(Some(e)),
+            }
+            syncing.set(false);
+            sync_status.set(None);
+        });
+    };
+    let mut open_folder = move |folder: MailFolderResponse| {
+        view.select_folder(&folder.id);
+        mobile_mail_pane.set(MailMobilePane::Messages);
+        error.set(None);
+        spawn(async move {
+            view.refresh_messages(&folder.account_id, &folder.id).await;
+            let is_empty = view.is_folder(&folder.account_id, &folder.id)
+                && messages.peek().is_empty()
+                && !*message_has_more.peek();
+            if !is_empty || folder.sync_completed || *syncing.peek() || *backfilling_messages.peek()
             {
                 return;
             }
-
-            let req = UpsertMailDraftRequest {
-                identity_id: nonempty_string(identity_id),
-                mode,
-                source_message_id: nonempty_string(source_message_id),
-                to: parse_compose_addresses(&to),
-                cc: parse_compose_addresses(&cc),
-                bcc: parse_compose_addresses(&bcc),
-                subject,
-                body_text: body,
-                body_html: nonempty_string(body_html),
-                in_reply_to: nonempty_string(in_reply_to),
-                references,
-            };
-            saving_draft.set(true);
-            let result = if draft_id.trim().is_empty() {
-                use_mail::create_draft(&account_id, &req).await
-            } else {
-                use_mail::update_draft(&draft_id, &req).await
-            };
-            match result {
-                Ok(saved) => {
-                    compose_draft_id.set(saved.id.clone());
-                    compose_attachments.set(saved.attachments.clone());
-                    drafts.set(upsert_draft(drafts(), saved));
+            backfilling_messages.set(true);
+            sync_status.set(Some("Syncing messages".to_string()));
+            match use_mail::sync_folder(
+                &folder.account_id,
+                &folder.id,
+                Some(MAIL_BACKFILL_PAGE_SIZE),
+            )
+            .await
+            {
+                Ok(_) => {
+                    view.reload_folders(&folder.account_id).await;
+                    view.refresh_messages(&folder.account_id, &folder.id).await;
                 }
-                Err(e) => error.set(Some(format!("Draft autosave failed: {e}"))),
+                Err(e) => error.set(Some(e)),
             }
-            saving_draft.set(false);
+            backfilling_messages.set(false);
+            sync_status.set(None);
         });
-    });
-
-    use_effect(move || {
-        let account_id = selected_account();
-        if account_id.is_empty() {
-            return;
-        }
-
+    };
+    let mutate = move |message: MailMessageSummaryResponse,
+                       action: MailMessageMutationAction,
+                       target: Option<String>| {
         spawn(async move {
-            loop {
-                gloo_timers::future::TimeoutFuture::new(MAIL_STATUS_POLL_MS).await;
-                if selected_account.peek().as_str() != account_id {
-                    break;
-                }
-
-                let was_syncing = accounts
-                    .peek()
-                    .iter()
-                    .any(|account| account.id == account_id && account.sync_in_progress)
-                    || folders
-                        .peek()
-                        .iter()
-                        .any(|folder| folder.account_id == account_id && folder.sync_in_progress);
-                let mut now_syncing = was_syncing;
-
-                if let Ok(rows) = use_mail::list_accounts().await {
-                    now_syncing = rows
-                        .iter()
-                        .any(|account| account.id == account_id && account.sync_in_progress);
-                    accounts.set(rows);
-                }
-                if let Ok(rows) = use_mail::list_folders(&account_id).await {
-                    now_syncing = now_syncing
-                        || rows.iter().any(|folder| {
-                            folder.account_id == account_id && folder.sync_in_progress
-                        });
-                    folders.set(rows);
-                }
-
-                if was_syncing
-                    && !now_syncing
-                    && !*syncing.peek()
-                    && !*backfilling_messages.peek()
-                    && !*loading_more_messages.peek()
-                {
-                    let folder_id = selected_folder.peek().clone();
-                    if !folder_id.is_empty() {
-                        if let Ok(page) = use_mail::list_messages(
-                            &account_id,
-                            &folder_id,
-                            MAIL_MESSAGE_PAGE_SIZE,
-                            None,
-                        )
-                        .await
-                        {
-                            let selected = selected_message.peek().clone();
-                            let still_selected =
-                                page.messages.iter().any(|message| message.id == selected);
-                            messages.set(page.messages);
-                            message_next_cursor.set(page.next_cursor);
-                            message_has_more.set(page.has_more);
-                            if !selected.is_empty() && !still_selected {
-                                selected_message.set(String::new());
-                                detail.set(None);
-                                mobile_mail_pane.set(MailMobilePane::Messages);
-                            }
-                        }
-                    }
-                }
-            }
+            mutating_message.set(true);
+            view.mutate(message, action, target).await;
+            mutating_message.set(false);
         });
-    });
+    };
+    let mutate_selected = move |action: MailMessageMutationAction| {
+        spawn(async move {
+            bulk_mutating_messages.set(true);
+            view.mutate_selected(action).await;
+            bulk_mutating_messages.set(false);
+        });
+    };
 
     let accounts_snapshot = accounts();
     let identities_snapshot = identities();
@@ -518,7 +730,6 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
         .filter(|identity| identity.account_id == selected_account_id)
         .cloned()
         .collect::<Vec<_>>();
-    let active_default_identity_id = default_mail_identity_id(&active_identities);
     let can_backfill_active_folder = active_folder
         .as_ref()
         .map(|folder| folder.selectable && !folder.sync_completed)
@@ -575,16 +786,10 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
                 None
             }
         });
-    let toast_stack_class = if sync_status_message.is_some() {
-        concat!(
-            "pointer-events-none fixed bottom-14 right-4 z-[60] flex ",
-            "w-[min(28rem,calc(100vw-2rem))] flex-col gap-2",
-        )
+    let toast_offset = if sync_status_message.is_some() {
+        "3.5rem"
     } else {
-        concat!(
-            "pointer-events-none fixed bottom-4 right-4 z-[60] flex ",
-            "w-[min(28rem,calc(100vw-2rem))] flex-col gap-2",
-        )
+        "1rem"
     };
 
     let trigger_load_more_messages = move || {
@@ -596,70 +801,33 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
         if account_id.is_empty() || folder_id.is_empty() {
             return;
         }
-
         if let Some(cursor) = message_next_cursor.peek().clone() {
             spawn(async move {
                 loading_more_messages.set(true);
-                error.set(None);
-                match use_mail::list_messages(
-                    &account_id,
-                    &folder_id,
-                    MAIL_MESSAGE_PAGE_SIZE,
-                    Some(&cursor),
-                )
-                .await
-                {
-                    Ok(page) => {
-                        messages.set(append_unique_messages(messages(), page.messages));
-                        message_next_cursor.set(page.next_cursor);
-                        message_has_more.set(page.has_more);
-                    }
-                    Err(e) => error.set(Some(e)),
-                }
+                view.load_older(&account_id, &folder_id, Some(&cursor))
+                    .await;
                 loading_more_messages.set(false);
             });
             return;
         }
-
         let should_backfill = folders
             .peek()
             .iter()
-            .find(|folder| folder.id == folder_id)
-            .map(|folder| folder.selectable && !folder.sync_completed)
-            .unwrap_or(false);
+            .any(|folder| folder.id == folder_id && folder.selectable && !folder.sync_completed);
         if !should_backfill {
             return;
         }
-        let last_cached_cursor = messages
-            .peek()
-            .last()
-            .map(|message| message.uid.to_string());
+        let oldest = messages.peek().last().map(|m| m.uid.to_string());
         spawn(async move {
             backfilling_messages.set(true);
             sync_status.set(Some("Syncing older messages".to_string()));
             error.set(None);
-            match use_mail::sync_folder(&account_id, &folder_id, Some(MAIL_BACKFILL_PAGE_SIZE))
-                .await
-            {
+            let limit = Some(MAIL_BACKFILL_PAGE_SIZE);
+            match use_mail::sync_folder(&account_id, &folder_id, limit).await {
                 Ok(_) => {
-                    if let Ok(rows) = use_mail::list_folders(&account_id).await {
-                        folders.set(rows);
-                    }
-                    match use_mail::list_messages(
-                        &account_id,
-                        &folder_id,
-                        MAIL_MESSAGE_PAGE_SIZE,
-                        last_cached_cursor.as_deref(),
-                    )
-                    .await
-                    {
-                        Ok(page) => {
-                            messages.set(append_unique_messages(messages(), page.messages));
-                            message_next_cursor.set(page.next_cursor);
-                            message_has_more.set(page.has_more);
-                        }
-                        Err(e) => error.set(Some(e)),
-                    }
+                    view.reload_folders(&account_id).await;
+                    view.load_older(&account_id, &folder_id, oldest.as_deref())
+                        .await;
                 }
                 Err(e) => error.set(Some(e)),
             }
@@ -667,12 +835,189 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
             sync_status.set(None);
         });
     };
+    let mark_read = move |whole_account: bool| {
+        let account_id = selected_account.peek().clone();
+        let folder_id = selected_folder.peek().clone();
+        spawn(async move {
+            bulk_mutating_messages.set(true);
+            sync_status.set(Some("Marking messages read".to_string()));
+            error.set(None);
+            notice.set(None);
+            let result = if whole_account {
+                use_mail::mark_account_read(&account_id).await
+            } else {
+                use_mail::mark_folder_read(&account_id, &folder_id).await
+            };
+            match result {
+                Ok(result) => {
+                    if view.is_account(&account_id) {
+                        folders.set(result.folders);
+                    }
+                    if view.is_folder(&account_id, &folder_id) {
+                        view.mark_all_read();
+                    }
+                    if result.failed > 0 {
+                        error.set(Some(format!(
+                            "{} folder(s) could not be marked as read.",
+                            result.failed
+                        )));
+                    } else if whole_account {
+                        notice.set(Some("Account marked as read".to_string()));
+                    } else {
+                        notice.set(Some("Folder marked as read".to_string()));
+                    }
+                }
+                Err(e) => error.set(Some(e)),
+            }
+            sync_status.set(None);
+            bulk_mutating_messages.set(false);
+        });
+    };
+    let mut answer = move |row: MailMessageDetailResponse,
+                           to: Vec<MailAddressDto>,
+                           cc: Vec<MailAddressDto>,
+                           mode: MailComposeMode| {
+        let quote = reply_quote_html(&row, &message_date(&row.message));
+        open_compose(
+            ComposeForm {
+                identity_id: default_identity_id(&identities.peek(), &row.message.account_id),
+                mode,
+                source_message_id: Some(row.message.id.clone()),
+                to: address_line(&to),
+                cc: address_line(&cc),
+                subject: reply_subject(&message_subject(&row.message)),
+                in_reply_to: row.message.message_id.clone(),
+                references: reply_references(&row.message),
+                ..Default::default()
+            },
+            None,
+            Some(quote),
+            false,
+        );
+    };
+    let delete_draft = move |draft_id: String| {
+        spawn(async move {
+            error.set(None);
+            match use_mail::delete_draft(&draft_id).await {
+                Ok(()) => drafts.write().retain(|draft| draft.id != draft_id),
+                Err(e) => error.set(Some(e)),
+            }
+        });
+    };
+    let delete_identity = move |identity_id: String| {
+        spawn(async move {
+            deleting_identity_id.set(identity_id.clone());
+            error.set(None);
+            notice.set(None);
+            match use_mail::delete_identity(&identity_id).await {
+                Ok(()) => {
+                    if *identity_editing_id.peek() == identity_id {
+                        identity_editor_open.set(false);
+                        identity_editing_id.set(String::new());
+                    }
+                    notice.set(Some("Identity deleted".to_string()));
+                    match use_mail::list_identities().await {
+                        Ok(rows) => identities.set(rows),
+                        Err(e) => error.set(Some(e)),
+                    }
+                }
+                Err(e) => error.set(Some(e)),
+            }
+            deleting_identity_id.set(String::new());
+        });
+    };
+    let create_account = move |_| {
+        let ports = parse_port(&imap_port(), "IMAP")
+            .and_then(|imap| Ok((imap, parse_port(&smtp_port(), "SMTP")?)));
+        let (imap_port, smtp_port) = match ports {
+            Ok(ports) => ports,
+            Err(e) => {
+                error.set(Some(e));
+                return;
+            }
+        };
+        let email = email_address().trim().to_string();
+        let or_email = |value: String| non_empty(&value).unwrap_or_else(|| email.clone());
+        let req = CreateMailAccountRequest {
+            display_name: or_email(display_name()),
+            imap: MailServerSettings {
+                host: imap_host().trim().to_string(),
+                port: imap_port,
+                security: security_from_value(&imap_security()),
+                username: or_email(imap_username()),
+            },
+            smtp: MailServerSettings {
+                host: smtp_host().trim().to_string(),
+                port: smtp_port,
+                security: security_from_value(&smtp_security()),
+                username: or_email(smtp_username()),
+            },
+            email_address: email.clone(),
+            sync_enabled: false,
+            sync_interval_secs: None,
+        };
+        let pass = password();
+        spawn(async move {
+            creating.set(true);
+            error.set(None);
+            match use_mail::create_account(&req).await {
+                Ok(account) => {
+                    let stored = if pass.is_empty() {
+                        Err(
+                            "Enter its password in the account settings to receive mail."
+                                .to_string(),
+                        )
+                    } else {
+                        use_mail::set_credential(&account.id, &pass)
+                            .await
+                            .map_err(|e| {
+                                format!(
+                                    "Its password could not be stored, so enter it again in the account settings. {e}"
+                                )
+                            })
+                    };
+                    compose.set(None);
+                    if let Ok(list) = use_mail::list_accounts().await {
+                        accounts.set(list);
+                    }
+                    if let Ok(rows) = use_mail::list_identities().await {
+                        identities.set(rows);
+                    }
+                    let was_first = selected_account.peek().is_empty();
+                    view.select_account(&account.id);
+                    let refreshed = match stored {
+                        Ok(_) => use_mail::refresh_folders(&account.id).await,
+                        Err(e) => Err(format!("The account was added. {e}")),
+                    };
+                    let failed = refreshed.is_err();
+                    match refreshed {
+                        Ok(rows) if view.is_account(&account.id) => folders.set(rows),
+                        Ok(_) => {}
+                        Err(e) => error.set(Some(e)),
+                    }
+                    let next = account_dirty.peek().0 + 1;
+                    account_dirty.set(MailAccountDirtyTick(next));
+                    // Going from `/mail` to an account's address builds the page
+                    // anew, which would take the error away before it is read.
+                    if view.is_account(&account.id) && !(was_first && failed) {
+                        nav.replace(Route::MailAccount {
+                            account_id: account.id.clone(),
+                        });
+                    }
+                    show_setup.set(false);
+                    reset_setup();
+                }
+                Err(e) => error.set(Some(e)),
+            }
+            creating.set(false);
+        });
+    };
 
     rsx! {
         div { class: "space-y-3",
-            div { class: "flex flex-col gap-3 md:flex-row md:items-center md:justify-between",
-                div {
-                    h1 { class: "text-2xl font-semibold tracking-normal", "Mail" }
+            div { class: "flex flex-wrap items-center justify-between gap-2",
+                div { class: "min-w-0",
+                    h1 { class: "hidden text-2xl font-semibold tracking-normal lg:block", "Mail" }
                     div { class: "flex items-center gap-2 text-sm text-base-content/60",
                         if let Some(account) = active_account.as_ref() {
                             span { "{account.email_address}" }
@@ -711,7 +1056,6 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
                                         identity_reply_to.set(String::new());
                                         identity_signature.set(String::new());
                                         identity_is_default.set(false);
-                                        deleting_identity_id.set(String::new());
                                         account_settings.set(Some(account.clone()));
                                     }
                                 },
@@ -727,84 +1071,43 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
                         class: "btn btn-sm btn-primary gap-2",
                         disabled: selected_account_id.is_empty(),
                         onclick: move |_| {
-                            compose_draft_id.set(String::new());
-                            compose_mode.set(MailComposeMode::New);
-                            compose_source_message_id.set(String::new());
                             let account_id = selected_account.peek().clone();
-                            compose_identity_id.set(default_mail_identity_id_for_account(
-                                &identities.peek(),
-                                &account_id,
-                            ));
-                            compose_to.set(String::new());
-                            compose_cc.set(String::new());
-                            compose_bcc.set(String::new());
-                            compose_subject.set(String::new());
-                            compose_body.set(String::new());
-                            compose_body_html.set(String::new());
-                            compose_in_reply_to.set(String::new());
-                            compose_references.set(Vec::new());
-                            compose_attachments.set(Vec::new());
-                            bump_compose_editor_key(&mut compose_editor_key);
-                            show_compose.set(true);
-                            mobile_mail_pane.set(MailMobilePane::Detail);
+                            open_compose(
+                                ComposeForm {
+                                    identity_id: default_identity_id(&identities.peek(), &account_id),
+                                    ..Default::default()
+                                },
+                                None,
+                                None,
+                                false,
+                            );
                         },
                         IconSend { class: "w-4 h-4".to_string() }
                         span { "Compose" }
                     }
                     button {
                         class: "btn btn-sm btn-outline gap-2",
+                        title: "Sync account",
+                        "aria-label": "Sync account",
                         disabled: syncing() || refreshing_folders() || selected_account_id.is_empty(),
-                        onclick: move |_| {
-                            let account_id = selected_account();
-                            if account_id.is_empty() {
-                                return;
-                            }
-                            spawn(async move {
-                                syncing.set(true);
-                                sync_status.set(Some("Syncing account".to_string()));
-                                error.set(None);
-                                match use_mail::sync_account(&account_id, Some(25)).await {
-                                    Ok(result) => {
-                                        if let Some(message) = account_sync_error_notice(&result) {
-                                            error.set(Some(message));
-                                        }
-                                        if let Ok(rows) = use_mail::list_folders(&account_id).await {
-                                            folders.set(rows);
-                                        }
-                                        let folder_id = selected_folder();
-                                        if !folder_id.is_empty() {
-                                            if let Ok(page) = use_mail::list_messages(&account_id, &folder_id, MAIL_MESSAGE_PAGE_SIZE, None).await {
-                                                let selected = selected_message.peek().clone();
-                                                let still_selected = page.messages.iter().any(|message| message.id == selected);
-                                                messages.set(page.messages);
-                                                message_next_cursor.set(page.next_cursor);
-                                                message_has_more.set(page.has_more);
-                                                if !selected.is_empty() && !still_selected {
-                                                    selected_message.set(String::new());
-                                                    detail.set(None);
-                                                    mobile_mail_pane.set(MailMobilePane::Messages);
-                                                }
-                                            }
-                                        }
-                                    }
-                                    Err(e) => error.set(Some(e)),
-                                }
-                                syncing.set(false);
-                                sync_status.set(None);
-                            });
-                        },
+                        onclick: sync_selected_account,
                         if syncing() {
                             span { class: "loading loading-spinner loading-xs" }
                         } else {
                             IconRefreshCw { class: "w-4 h-4".to_string() }
                         }
-                        span { "Sync account" }
+                        span { class: "hidden sm:inline", "Sync account" }
                     }
                     button {
-                        class: "btn btn-sm btn-primary gap-2",
-                        onclick: move |_| show_setup.set(true),
+                        class: "btn btn-sm btn-outline gap-2",
+                        title: "Add account",
+                        "aria-label": "Add account",
+                        onclick: move |_| {
+                            reset_setup();
+                            show_setup.set(true);
+                        },
                         IconPlus { class: "w-4 h-4".to_string() }
-                        span { "Add account" }
+                        span { class: "hidden sm:inline", "Add account" }
                     }
                 }
             }
@@ -820,15 +1123,18 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
                     div { class: "mt-3",
                         button {
                             class: "btn btn-primary btn-sm gap-2",
-                            onclick: move |_| show_setup.set(true),
+                            onclick: move |_| {
+                            reset_setup();
+                            show_setup.set(true);
+                        },
                             IconPlus { class: "w-4 h-4".to_string() }
                             span { "Add account" }
                         }
                     }
                 }
             } else {
-                div { class: "grid min-h-0 grid-cols-1 gap-3 lg:h-[calc(100vh-9rem)] lg:grid-cols-[18rem_minmax(22rem,30rem)_minmax(0,1fr)]",
-                    section { class: "{mail_folders_pane_class(mobile_mail_pane_snapshot)}",
+                div { class: "grid min-h-0 grid-cols-1 gap-3 uc-mail-panes lg:grid-cols-[15rem_minmax(19rem,26rem)_minmax(0,1fr)]",
+                    section { class: "{pane_class(MailMobilePane::Folders, mobile_mail_pane_snapshot)}",
                         if !drafts_snapshot.is_empty() {
                             div { class: "border-b border-base-300",
                                 div { class: "flex items-center justify-between px-3 py-2",
@@ -838,75 +1144,36 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
                                 div { class: "max-h-40 overflow-y-auto p-1",
                                     for draft in drafts_snapshot.clone() {
                                         {
-                                            let draft_id = draft.id.clone();
-                                            let draft_for_open = draft.clone();
-                                            let draft_subject = draft_subject_label(&draft);
-                                            let draft_meta = draft.updated_at.clone();
+                                            let is_open = open_draft_id() == Some(draft.id.clone());
+                                            let subject = draft_subject_label(&draft);
+                                            let updated = local_time::date_time(&draft.updated_at);
+                                            let for_delete = draft.clone();
                                             rsx! {
                                                 div {
-                                                    key: "{draft_id}",
-                                                    class: "group flex items-center gap-1 text-sm hover:bg-base-200",
+                                                    key: "{draft.id}",
+                                                    class: if is_open {
+                                                        "flex items-center gap-1 bg-primary/10 text-sm text-primary"
+                                                    } else {
+                                                        "flex items-center gap-1 text-sm hover:bg-base-200"
+                                                    },
                                                     button {
                                                         class: "min-w-0 flex-1 px-2 py-1.5 text-left",
                                                         onclick: move |_| {
-                                                            compose_draft_id.set(draft_for_open.id.clone());
-                                                            compose_mode.set(draft_for_open.mode);
-                                                            compose_source_message_id.set(
-                                                                draft_for_open.source_message_id.clone().unwrap_or_default(),
-                                                            );
-                                                            compose_identity_id.set(
-                                                                draft_for_open.identity_id.clone().unwrap_or_default(),
-                                                            );
-                                                            compose_to.set(compose_address_line(&draft_for_open.to));
-                                                            compose_cc.set(compose_address_line(&draft_for_open.cc));
-                                                            compose_bcc.set(compose_address_line(&draft_for_open.bcc));
-                                                            compose_subject.set(draft_for_open.subject.clone());
-                                                            compose_body.set(draft_for_open.body_text.clone());
-                                                            compose_body_html.set(
-                                                                draft_for_open
-                                                                    .body_html
-                                                                    .clone()
-                                                                    .unwrap_or_else(|| {
-                                                                        plain_text_to_html(&draft_for_open.body_text)
-                                                                    }),
-                                                            );
-                                                            compose_in_reply_to.set(
-                                                                draft_for_open.in_reply_to.clone().unwrap_or_default(),
-                                                            );
-                                                            compose_references.set(draft_for_open.references.clone());
-                                                            compose_attachments.set(draft_for_open.attachments.clone());
-                                                            bump_compose_editor_key(&mut compose_editor_key);
-                                                            show_compose.set(true);
-                                                            mobile_mail_pane.set(MailMobilePane::Detail);
+                                                            if is_open {
+                                                                mobile_mail_pane.set(MailMobilePane::Detail);
+                                                                return;
+                                                            }
+                                                            open_compose(ComposeForm::from_draft(&draft), Some(draft.clone()), None, false);
                                                         },
-                                                        div { class: "truncate font-medium", "{draft_subject}" }
-                                                        div { class: "truncate text-xs text-base-content/50",
-                                                            "{short_date(Some(draft_meta.as_str()))}"
-                                                        }
+                                                        div { class: "truncate font-medium", "{subject}" }
+                                                        div { class: "truncate text-xs text-base-content/50", "{updated}" }
                                                     }
                                                     button {
-                                                        class: "btn btn-ghost btn-xs h-7 min-h-7 w-7 p-0 opacity-0 group-hover:opacity-100",
+                                                        class: "btn btn-ghost btn-xs h-7 min-h-7 w-7 p-0",
                                                         title: "Delete draft",
-                                                        onclick: {
-                                                            let draft_id = draft_id.clone();
-                                                            move |_| {
-                                                                let draft_id = draft_id.clone();
-                                                                spawn(async move {
-                                                                    error.set(None);
-                                                                    match use_mail::delete_draft(&draft_id).await {
-                                                                        Ok(()) => {
-                                                                            drafts.set(
-                                                                                drafts()
-                                                                                    .into_iter()
-                                                                                    .filter(|draft| draft.id != draft_id)
-                                                                                    .collect(),
-                                                                            );
-                                                                        }
-                                                                        Err(e) => error.set(Some(e)),
-                                                                    }
-                                                                });
-                                                            }
-                                                        },
+                                                        "aria-label": "Delete draft {subject}",
+                                                        disabled: is_open,
+                                                        onclick: move |_| deleting_draft.set(Some(for_delete.clone())),
                                                         IconX { class: "h-3.5 w-3.5".to_string() }
                                                     }
                                                 }
@@ -931,7 +1198,8 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
                                         sync_status.set(Some("Refreshing folders".to_string()));
                                         error.set(None);
                                         match use_mail::refresh_folders(&account_id).await {
-                                            Ok(rows) => folders.set(rows),
+                                            Ok(rows) if view.is_account(&account_id) => folders.set(rows),
+                                            Ok(_) => {}
                                             Err(e) => error.set(Some(e)),
                                         }
                                         refreshing_folders.set(false);
@@ -952,10 +1220,9 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
                             for folder in folders_snapshot.clone() {
                                 {
                                     let id = folder.id.clone();
-                                    let account_id = folder.account_id.clone();
                                     let active = id == selected_folder_id;
                                     let depth = folder_depth(&folder);
-                                    let auto_sync_empty_folder = folder.selectable && !folder.sync_completed;
+                                    let to_open = folder.clone();
                                     rsx! {
                                         div {
                                             key: "{id}",
@@ -971,57 +1238,8 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
                                                 class: "flex min-w-0 flex-1 items-center gap-2 py-1.5 pr-1 text-left disabled:cursor-not-allowed",
                                                 disabled: !folder.selectable,
                                                 onclick: move |_| {
-                                                    let account_id = account_id.clone();
-                                                    let folder_id = id.clone();
-                                                    let auto_sync_empty_folder = auto_sync_empty_folder;
-                                                    mobile_mail_pane.set(MailMobilePane::Messages);
-                                                    spawn(async move {
-                                                        selected_folder.set(folder_id.clone());
-                                                        selected_message.set(String::new());
-                                                        selecting_messages.set(false);
-                                                        selected_message_ids.set(Vec::new());
-                                                        move_target_folder.set(String::new());
-                                                        detail.set(None);
-                                                        error.set(None);
-                                                        message_next_cursor.set(None);
-                                                        message_has_more.set(false);
-                                                        match use_mail::list_messages(&account_id, &folder_id, MAIL_MESSAGE_PAGE_SIZE, None).await {
-                                                            Ok(page) => {
-                                                                let should_auto_sync =
-                                                                    page.messages.is_empty()
-                                                                        && !page.has_more
-                                                                        && auto_sync_empty_folder
-                                                                        && !*syncing.peek()
-                                                                        && !*backfilling_messages.peek();
-                                                                messages.set(page.messages);
-                                                                message_next_cursor.set(page.next_cursor);
-                                                                message_has_more.set(page.has_more);
-                                                                if should_auto_sync {
-                                                                    backfilling_messages.set(true);
-                                                                    sync_status.set(Some("Syncing messages".to_string()));
-                                                                    match use_mail::sync_folder(&account_id, &folder_id, Some(MAIL_BACKFILL_PAGE_SIZE)).await {
-                                                                        Ok(_) => {
-                                                                            if let Ok(rows) = use_mail::list_folders(&account_id).await {
-                                                                                folders.set(rows);
-                                                                            }
-                                                                            match use_mail::list_messages(&account_id, &folder_id, MAIL_MESSAGE_PAGE_SIZE, None).await {
-                                                                                Ok(page) => {
-                                                                                    messages.set(page.messages);
-                                                                                    message_next_cursor.set(page.next_cursor);
-                                                                                    message_has_more.set(page.has_more);
-                                                                                }
-                                                                                Err(e) => error.set(Some(e)),
-                                                                            }
-                                                                        }
-                                                                        Err(e) => error.set(Some(e)),
-                                                                    }
-                                                                    backfilling_messages.set(false);
-                                                                    sync_status.set(None);
-                                                                }
-                                                            }
-                                                            Err(e) => error.set(Some(e)),
-                                                        }
-                                                    });
+                                                    compose.set(None);
+                                                    open_folder(to_open.clone());
                                                 },
                                                 IconFolder { class: "h-4 w-4".to_string() }
                                                 span { class: "min-w-0 flex-1 truncate", "{folder.name}" }
@@ -1048,22 +1266,23 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
                         }
                     }
 
-                    section { class: "{mail_messages_pane_class(mobile_mail_pane_snapshot)}",
+                    section { class: "{pane_class(MailMobilePane::Messages, mobile_mail_pane_snapshot)}",
                         div {
                             class: if selecting_messages_snapshot {
                                 "flex flex-col gap-2 border-b border-base-300 px-3 py-2"
                             } else {
-                                "flex items-center justify-between border-b border-base-300 px-3 py-2"
+                                "flex items-center justify-between gap-1 border-b border-base-300 px-3 py-2"
                             },
                             div { class: "flex min-w-0 items-center gap-2",
                                 button {
                                     class: "btn btn-ghost btn-sm h-8 min-h-8 px-2 lg:hidden",
+                                    title: "Folders",
+                                    "aria-label": "Folders",
                                     onclick: move |_| mobile_mail_pane.set(MailMobilePane::Folders),
                                     IconChevronRight { class: "h-4 w-4 rotate-180".to_string() }
-                                    span { "Folders" }
                                 }
                                 div { class: "min-w-0",
-                                    div { class: "text-xs font-semibold uppercase text-base-content/60", "Messages" }
+                                    div { class: "hidden text-xs font-semibold uppercase text-base-content/60 lg:block", "Messages" }
                                     div { class: "truncate text-sm",
                                         if let Some(folder) = active_folder.as_ref() {
                                             "{folder.display_path}"
@@ -1085,127 +1304,32 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
                                     button {
                                         class: "btn btn-ghost btn-sm h-8 min-h-8 px-2",
                                         disabled: bulk_mutating_messages() || messages_snapshot.is_empty(),
-                                        onclick: move |_| selected_message_ids.set(loaded_message_ids(&messages())),
+                                        onclick: move |_| {
+                                            let ids = messages.peek().iter().map(|message| message.id.clone()).collect();
+                                            selected_message_ids.set(ids);
+                                        },
                                         "All"
                                     }
                                     button {
                                         class: "btn btn-ghost btn-sm h-8 min-h-8 gap-1",
                                         disabled: bulk_mutating_messages() || selected_message_count == 0,
-                                        onclick: move |_| {
-                                            let ids = selected_message_ids();
-                                            spawn(async move {
-                                                bulk_mutating_messages.set(true);
-                                                error.set(None);
-                                                notice.set(None);
-                                                let action = MailMessageMutationAction::MarkRead;
-                                                match use_mail::bulk_mutate_messages(ids, action, None).await {
-                                                    Ok(result) => {
-                                                        if !result.messages.is_empty() {
-                                                            messages.set(replace_messages(messages(), result.messages.clone()));
-                                                            if let Some(mut current_detail) = detail() {
-                                                                if let Some(updated) = result.messages.iter().find(|message| message.id == current_detail.message.id) {
-                                                                    current_detail.message = updated.clone();
-                                                                    detail.set(Some(current_detail));
-                                                                }
-                                                            }
-                                                        }
-                                                        selected_message_ids.set(retain_loaded_selection(selected_message_ids(), &messages()));
-                                                        let account_id_for_refresh = selected_account.peek().clone();
-                                                        if let Ok(rows) = use_mail::list_folders(&account_id_for_refresh).await {
-                                                            folders.set(rows);
-                                                        }
-                                                        if result.failed > 0 {
-                                                            error.set(Some(format!("{} message action(s) failed", result.failed)));
-                                                        } else {
-                                                            notice.set(Some(bulk_action_success_label(action, result.succeeded)));
-                                                        }
-                                                    }
-                                                    Err(e) => error.set(Some(e)),
-                                                }
-                                                bulk_mutating_messages.set(false);
-                                            });
-                                        },
+                                        onclick: move |_| mutate_selected(MailMessageMutationAction::MarkRead),
                                         IconEye { class: "h-4 w-4".to_string() }
                                         span { "Read" }
+                                    }
+                                    button {
+                                        class: "btn btn-ghost btn-sm h-8 min-h-8 gap-1",
+                                        disabled: bulk_mutating_messages() || selected_message_count == 0,
+                                        onclick: move |_| mutate_selected(MailMessageMutationAction::MarkUnread),
+                                        IconMail { class: "h-4 w-4".to_string() }
+                                        span { "Unread" }
                                     }
                                     button {
                                         class: "btn btn-ghost btn-sm h-8 min-h-8 gap-1",
                                         disabled: bulk_mutating_messages()
                                             || selected_message_count == 0
                                             || !has_archive_target_for_active_folder,
-                                        onclick: move |_| {
-                                            let ids = selected_message_ids();
-                                            spawn(async move {
-                                                bulk_mutating_messages.set(true);
-                                                error.set(None);
-                                                notice.set(None);
-                                                let action = MailMessageMutationAction::MarkUnread;
-                                                match use_mail::bulk_mutate_messages(ids, action, None).await {
-                                                    Ok(result) => {
-                                                        if !result.messages.is_empty() {
-                                                            messages.set(replace_messages(messages(), result.messages.clone()));
-                                                            if let Some(mut current_detail) = detail() {
-                                                                if let Some(updated) = result.messages.iter().find(|message| message.id == current_detail.message.id) {
-                                                                    current_detail.message = updated.clone();
-                                                                    detail.set(Some(current_detail));
-                                                                }
-                                                            }
-                                                        }
-                                                        selected_message_ids.set(retain_loaded_selection(selected_message_ids(), &messages()));
-                                                        let account_id_for_refresh = selected_account.peek().clone();
-                                                        if let Ok(rows) = use_mail::list_folders(&account_id_for_refresh).await {
-                                                            folders.set(rows);
-                                                        }
-                                                        if result.failed > 0 {
-                                                            error.set(Some(format!("{} message action(s) failed", result.failed)));
-                                                        } else {
-                                                            notice.set(Some(bulk_action_success_label(action, result.succeeded)));
-                                                        }
-                                                    }
-                                                    Err(e) => error.set(Some(e)),
-                                                }
-                                                bulk_mutating_messages.set(false);
-                                            });
-                                        },
-                                        IconEye { class: "h-4 w-4".to_string() }
-                                        span { "Unread" }
-                                    }
-                                    button {
-                                        class: "btn btn-ghost btn-sm h-8 min-h-8 gap-1",
-                                        disabled: bulk_mutating_messages() || selected_message_count == 0,
-                                        onclick: move |_| {
-                                            let ids = selected_message_ids();
-                                            spawn(async move {
-                                                bulk_mutating_messages.set(true);
-                                                error.set(None);
-                                                notice.set(None);
-                                                let action = MailMessageMutationAction::Archive;
-                                                match use_mail::bulk_mutate_messages(ids, action, None).await {
-                                                    Ok(result) => {
-                                                        if !result.removed_message_ids.is_empty() {
-                                                            messages.set(remove_messages(messages(), &result.removed_message_ids));
-                                                            if result.removed_message_ids.iter().any(|id| id == &selected_message.peek().clone()) {
-                                                                selected_message.set(String::new());
-                                                                detail.set(None);
-                                                                mobile_mail_pane.set(MailMobilePane::Messages);
-                                                            }
-                                                        }
-                                                        selected_message_ids.set(retain_loaded_selection(selected_message_ids(), &messages()));
-                                                        let account_id_for_refresh = selected_account.peek().clone();
-                                                        if let Ok(rows) = use_mail::list_folders(&account_id_for_refresh).await {
-                                                            folders.set(rows);
-                                                        }
-                                                        if result.failed > 0 {
-                                                            error.set(Some(format!("{} message action(s) failed", result.failed)));
-                                                        } else {
-                                                            notice.set(Some(bulk_action_success_label(action, result.succeeded)));
-                                                        }
-                                                    }
-                                                    Err(e) => error.set(Some(e)),
-                                                }
-                                                bulk_mutating_messages.set(false);
-                                            });
-                                        },
+                                        onclick: move |_| mutate_selected(MailMessageMutationAction::Archive),
                                         IconArchive { class: "h-4 w-4".to_string() }
                                         span { "Archive" }
                                     }
@@ -1214,39 +1338,7 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
                                         disabled: bulk_mutating_messages()
                                             || selected_message_count == 0
                                             || !has_trash_target_for_active_folder,
-                                        onclick: move |_| {
-                                            let ids = selected_message_ids();
-                                            spawn(async move {
-                                                bulk_mutating_messages.set(true);
-                                                error.set(None);
-                                                notice.set(None);
-                                                let action = MailMessageMutationAction::Trash;
-                                                match use_mail::bulk_mutate_messages(ids, action, None).await {
-                                                    Ok(result) => {
-                                                        if !result.removed_message_ids.is_empty() {
-                                                            messages.set(remove_messages(messages(), &result.removed_message_ids));
-                                                            if result.removed_message_ids.iter().any(|id| id == &selected_message.peek().clone()) {
-                                                                selected_message.set(String::new());
-                                                                detail.set(None);
-                                                                mobile_mail_pane.set(MailMobilePane::Messages);
-                                                            }
-                                                        }
-                                                        selected_message_ids.set(retain_loaded_selection(selected_message_ids(), &messages()));
-                                                        let account_id_for_refresh = selected_account.peek().clone();
-                                                        if let Ok(rows) = use_mail::list_folders(&account_id_for_refresh).await {
-                                                            folders.set(rows);
-                                                        }
-                                                        if result.failed > 0 {
-                                                            error.set(Some(format!("{} message action(s) failed", result.failed)));
-                                                        } else {
-                                                            notice.set(Some(bulk_action_success_label(action, result.succeeded)));
-                                                        }
-                                                    }
-                                                    Err(e) => error.set(Some(e)),
-                                                }
-                                                bulk_mutating_messages.set(false);
-                                            });
-                                        },
+                                        onclick: move |_| mutate_selected(MailMessageMutationAction::Trash),
                                         IconTrash { class: "h-4 w-4".to_string() }
                                         span { "Trash" }
                                     }
@@ -1261,7 +1353,7 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
                                     }
                                 }
                             } else {
-                                div { class: "flex items-center gap-1",
+                                div { class: "flex shrink-0 items-center gap-1",
                                     button {
                                         class: "btn btn-ghost btn-sm h-8 min-h-8 px-2",
                                         disabled: messages_snapshot.is_empty() || bulk_mutating_messages(),
@@ -1285,73 +1377,14 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
                                             li {
                                                 button {
                                                     disabled: selected_folder_id.is_empty() || bulk_mutating_messages(),
-                                                    onclick: move |_| {
-                                                        let account_id = selected_account();
-                                                        let folder_id = selected_folder();
-                                                        if account_id.is_empty() || folder_id.is_empty() {
-                                                            return;
-                                                        }
-                                                        spawn(async move {
-                                                            bulk_mutating_messages.set(true);
-                                                            sync_status.set(Some("Marking folder read".to_string()));
-                                                            error.set(None);
-                                                            notice.set(None);
-                                                            match use_mail::mark_folder_read(&account_id, &folder_id).await {
-                                                                Ok(result) => {
-                                                                    folders.set(result.folders);
-                                                                    messages.set(mark_messages_read(messages()));
-                                                                    if let Some(mut current_detail) = detail() {
-                                                                        current_detail.message = mark_message_read(current_detail.message);
-                                                                        detail.set(Some(current_detail));
-                                                                    }
-                                                                    if result.failed > 0 {
-                                                                        error.set(Some(format!("{} folder action(s) failed", result.failed)));
-                                                                    } else {
-                                                                        notice.set(Some("Folder marked as read".to_string()));
-                                                                    }
-                                                                }
-                                                                Err(e) => error.set(Some(e)),
-                                                            }
-                                                            sync_status.set(None);
-                                                            bulk_mutating_messages.set(false);
-                                                        });
-                                                    },
+                                                    onclick: move |_| mark_read(false),
                                                     "Mark folder as read"
                                                 }
                                             }
                                             li {
                                                 button {
                                                     disabled: selected_account_id.is_empty() || bulk_mutating_messages(),
-                                                    onclick: move |_| {
-                                                        let account_id = selected_account();
-                                                        if account_id.is_empty() {
-                                                            return;
-                                                        }
-                                                        spawn(async move {
-                                                            bulk_mutating_messages.set(true);
-                                                            sync_status.set(Some("Marking account read".to_string()));
-                                                            error.set(None);
-                                                            notice.set(None);
-                                                            match use_mail::mark_account_read(&account_id).await {
-                                                                Ok(result) => {
-                                                                    folders.set(result.folders);
-                                                                    messages.set(mark_messages_read(messages()));
-                                                                    if let Some(mut current_detail) = detail() {
-                                                                        current_detail.message = mark_message_read(current_detail.message);
-                                                                        detail.set(Some(current_detail));
-                                                                    }
-                                                                    if result.failed > 0 {
-                                                                        error.set(Some(format!("{} folder action(s) failed", result.failed)));
-                                                                    } else {
-                                                                        notice.set(Some("Account marked as read".to_string()));
-                                                                    }
-                                                                }
-                                                                Err(e) => error.set(Some(e)),
-                                                            }
-                                                            sync_status.set(None);
-                                                            bulk_mutating_messages.set(false);
-                                                        });
-                                                    },
+                                                    onclick: move |_| mark_read(true),
                                                     "Mark account as read"
                                                 }
                                             }
@@ -1375,52 +1408,16 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
                                     }
                                     button {
                                         class: "btn btn-sm btn-outline gap-2",
-                                        disabled: selected_account_id.is_empty()
-                                            || selected_folder_id.is_empty()
-                                            || syncing()
-                                            || refreshing_folders(),
-                                        onclick: move |_| {
-                                            let account_id = selected_account();
-                                            let folder_id = selected_folder();
-                                            if account_id.is_empty() || folder_id.is_empty() {
-                                                return;
-                                            }
-                                            spawn(async move {
-                                                syncing.set(true);
-                                                sync_status.set(Some("Syncing folder".to_string()));
-                                                error.set(None);
-                                                match use_mail::sync_folder(&account_id, &folder_id, Some(50)).await {
-                                                    Ok(result) => {
-                                                        if let Some(message) = result.error {
-                                                            error.set(Some(message));
-                                                        }
-                                                        if let Ok(rows) = use_mail::list_folders(&account_id).await {
-                                                            folders.set(rows);
-                                                        }
-                                                        if let Ok(page) = use_mail::list_messages(&account_id, &folder_id, MAIL_MESSAGE_PAGE_SIZE, None).await {
-                                                            let selected = selected_message.peek().clone();
-                                                            let still_selected = page.messages.iter().any(|message| message.id == selected);
-                                                            messages.set(page.messages);
-                                                            message_next_cursor.set(page.next_cursor);
-                                                            message_has_more.set(page.has_more);
-                                                            if !selected.is_empty() && !still_selected {
-                                                                selected_message.set(String::new());
-                                                                detail.set(None);
-                                                            }
-                                                        }
-                                                    }
-                                                    Err(e) => error.set(Some(e)),
-                                                }
-                                                syncing.set(false);
-                                                sync_status.set(None);
-                                            });
-                                        },
+                                        disabled: selected_folder_id.is_empty() || syncing() || refreshing_folders(),
+                                        title: "Sync folder",
+                                        "aria-label": "Sync folder",
+                                        onclick: sync_selected_folder,
                                         if syncing() {
                                             span { class: "loading loading-spinner loading-xs" }
                                         } else {
                                             IconRefreshCw { class: "w-4 h-4".to_string() }
                                         }
-                                        span { "Sync" }
+                                        span { class: "hidden sm:inline", "Sync" }
                                     }
                                 }
                             }
@@ -1449,7 +1446,7 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
                                     let id = message.id.clone();
                                     let active = id == selected_message_id;
                                     let selected_for_bulk =
-                                        message_id_selected(&selected_message_ids_snapshot, &id);
+                                        selected_message_ids_snapshot.contains(&id);
                                     let is_seen = message_has_flag(&message, "\\Seen");
                                     let is_flagged = message_has_flag(&message, "\\Flagged");
                                     let subject_class = if is_seen {
@@ -1470,37 +1467,18 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
                                                 "block w-full border-l-4 border-transparent px-3 py-3 text-left hover:bg-base-200"
                                             },
                                             onclick: move |_| {
-                                                let message_id = id.clone();
                                                 if *selecting_messages.peek() {
-                                                    selected_message_ids.set(toggle_message_id(
-                                                        selected_message_ids(),
-                                                        &message_id,
-                                                    ));
+                                                    let mut ids = selected_message_ids.write();
+                                                    match ids.iter().position(|selected| *selected == id) {
+                                                        Some(index) => {
+                                                            ids.remove(index);
+                                                        }
+                                                        None => ids.push(id.clone()),
+                                                    }
                                                     return;
                                                 }
-                                                mobile_mail_pane.set(MailMobilePane::Detail);
-                                                spawn(async move {
-                                                    selected_message.set(message_id.clone());
-                                                    move_target_folder.set(String::new());
-                                                    loading_detail.set(true);
-                                                    error.set(None);
-                                                    match use_mail::get_message(&message_id).await {
-                                                        Ok(row) => {
-                                                            let updated_message = row.message.clone();
-                                                            let mut current = messages();
-                                                            for item in &mut current {
-                                                                if item.id == updated_message.id {
-                                                                    *item = updated_message.clone();
-                                                                    break;
-                                                                }
-                                                            }
-                                                            messages.set(current);
-                                                            detail.set(Some(row));
-                                                        }
-                                                        Err(e) => error.set(Some(e)),
-                                                    }
-                                                    loading_detail.set(false);
-                                                });
+                                                compose.set(None);
+                                                spawn(view.open_message(id.clone()));
                                             },
                                             div { class: "flex items-start justify-between gap-2",
                                                 if selecting_messages_snapshot {
@@ -1531,7 +1509,7 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
                                                     if message.has_attachments {
                                                         IconPaperclip { class: "h-3.5 w-3.5".to_string() }
                                                     }
-                                                    span { "{short_date(message.internal_date.as_deref().or(message.date.as_deref()))}" }
+                                                    span { "{message_date(&message)}" }
                                                 }
                                             }
                                             div { class: "mt-1 line-clamp-2 text-xs text-base-content/60",
@@ -1575,561 +1553,20 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
                         }
                     }
 
-                    section { class: "{mail_detail_pane_class(mobile_mail_pane_snapshot)}",
-                        if show_compose() {
-                            if let Some(account) = active_account.clone() {
-                                {
-                                    let account_id = account.id.clone();
-                                    let account_from_label =
-                                        format!("{} <{}>", account.display_name, account.email_address);
-                                    let active_identities = active_identities.clone();
-                                    let sender_select_value = if compose_identity_id().trim().is_empty()
-                                        && !active_default_identity_id.is_empty()
-                                    {
-                                        active_default_identity_id.clone()
-                                    } else {
-                                        compose_identity_id()
-                                    };
-                                    let compose_title = compose_title(compose_mode());
-                                    let draft_status = if saving_draft() {
-                                        "Saving draft"
-                                    } else if uploading_draft_attachment() {
-                                        "Updating attachments"
-                                    } else if compose_draft_id().is_empty() {
-                                        ""
-                                    } else {
-                                        "Draft saved"
-                                    };
-                                    let can_discard = !compose_draft_id().is_empty()
-                                        || !compose_to().trim().is_empty()
-                                        || !compose_subject().trim().is_empty()
-                                        || !compose_body().trim().is_empty()
-                                        || !compose_body_html().trim().is_empty()
-                                        || !compose_attachments().is_empty();
-                                    let on_attachment_pick = {
-                                        let account_id = account_id.clone();
-                                        move |_: Event<FormData>| {
-                                            let account_id = account_id.clone();
-                                            let file_list = web_sys::window()
-                                                .and_then(|w| w.document())
-                                                .and_then(|d| d.get_element_by_id(MAIL_COMPOSE_ATTACHMENT_INPUT_ID))
-                                                .and_then(|e| e.dyn_into::<HtmlInputElement>().ok())
-                                                .and_then(|i| i.files());
-                                            let Some(file_list) = file_list else { return };
-                                            if file_list.length() == 0 {
-                                                return;
-                                            }
-                                            let files: Vec<web_sys::File> = (0..file_list.length())
-                                                .filter_map(|i| file_list.item(i))
-                                                .collect();
-                                            let draft_id = compose_draft_id();
-                                            let identity_id = compose_identity_id();
-                                            let mode = compose_mode();
-                                            let source_message_id = compose_source_message_id();
-                                            let to = compose_to();
-                                            let cc = compose_cc();
-                                            let bcc = compose_bcc();
-                                            let subject = compose_subject();
-                                            let body = compose_body();
-                                            let body_html = compose_body_html();
-                                            let in_reply_to = compose_in_reply_to();
-                                            let references = compose_references();
-                                            spawn(async move {
-                                                uploading_draft_attachment.set(true);
-                                                error.set(None);
-                                                notice.set(None);
-                                                let mut active_draft_id = draft_id;
-                                                saving_draft.set(true);
-                                                let req = UpsertMailDraftRequest {
-                                                    identity_id: nonempty_string(identity_id),
-                                                    mode,
-                                                    source_message_id: nonempty_string(source_message_id),
-                                                    to: parse_compose_addresses(&to),
-                                                    cc: parse_compose_addresses(&cc),
-                                                    bcc: parse_compose_addresses(&bcc),
-                                                    subject,
-                                                    body_text: body,
-                                                    body_html: nonempty_string(body_html),
-                                                    in_reply_to: nonempty_string(in_reply_to),
-                                                    references,
-                                                };
-                                                let saved_result = if active_draft_id.trim().is_empty() {
-                                                    use_mail::create_draft(&account_id, &req).await
-                                                } else {
-                                                    use_mail::update_draft(&active_draft_id, &req).await
-                                                };
-                                                match saved_result {
-                                                    Ok(saved) => {
-                                                        active_draft_id = saved.id.clone();
-                                                        compose_draft_id.set(saved.id.clone());
-                                                        compose_attachments.set(saved.attachments.clone());
-                                                        drafts.set(upsert_draft(drafts(), saved));
-                                                    }
-                                                    Err(e) => {
-                                                        error.set(Some(e));
-                                                        saving_draft.set(false);
-                                                        uploading_draft_attachment.set(false);
-                                                        reset_compose_attachment_input();
-                                                        return;
-                                                    }
-                                                }
-                                                saving_draft.set(false);
-
-                                                for file in files {
-                                                    match use_mail::upload_draft_attachment(&active_draft_id, &file).await {
-                                                        Ok(attachment) => {
-                                                            let mut current = compose_attachments();
-                                                            current.push(attachment);
-                                                            compose_attachments.set(current);
-                                                        }
-                                                        Err(e) => {
-                                                            error.set(Some(e));
-                                                            break;
-                                                        }
-                                                    }
-                                                }
-                                                if let Ok(rows) = use_mail::list_drafts(&account_id).await {
-                                                    drafts.set(rows);
-                                                }
-                                                uploading_draft_attachment.set(false);
-                                                reset_compose_attachment_input();
-                                            });
-                                        }
-                                    };
-                                    rsx! {
-                                        div { class: "flex min-h-0 flex-1 flex-col",
-                                            div { class: "border-b border-base-300 px-4 py-3",
-                                                div { class: "flex flex-col gap-3 xl:flex-row xl:items-start xl:justify-between",
-                                                    div { class: "flex min-w-0 items-start gap-2",
-                                                        button {
-                                                            class: "btn btn-ghost btn-sm h-8 min-h-8 px-2 lg:hidden",
-                                                            onclick: move |_| {
-                                                                show_compose.set(false);
-                                                                if selected_folder.peek().is_empty() {
-                                                                    mobile_mail_pane.set(MailMobilePane::Folders);
-                                                                } else {
-                                                                    mobile_mail_pane.set(MailMobilePane::Messages);
-                                                                }
-                                                            },
-                                                            IconChevronRight { class: "h-4 w-4 rotate-180".to_string() }
-                                                            span { "Messages" }
-                                                        }
-                                                        div { class: "min-w-0",
-                                                            div { class: "text-lg font-semibold", "{compose_title}" }
-                                                            div { class: "mt-1 truncate text-sm text-base-content/60", "{account.email_address}" }
-                                                        }
-                                                    }
-                                                    div { class: "flex flex-wrap items-center gap-2",
-                                                        if !draft_status.is_empty() {
-                                                            span { class: "text-xs text-base-content/50", "{draft_status}" }
-                                                        }
-                                                        button {
-                                                            class: "btn btn-ghost btn-sm h-8 min-h-8",
-                                                            disabled: sending_message(),
-                                                            onclick: move |_| {
-                                                                show_compose.set(false);
-                                                                if selected_message.peek().is_empty() {
-                                                                    if selected_folder.peek().is_empty() {
-                                                                        mobile_mail_pane.set(MailMobilePane::Folders);
-                                                                    } else {
-                                                                        mobile_mail_pane.set(MailMobilePane::Messages);
-                                                                    }
-                                                                }
-                                                            },
-                                                            "Close"
-                                                        }
-                                                    }
-                                                }
-                                            }
-
-                                            div { class: "min-h-0 flex-1 overflow-y-auto p-4",
-                                                div { class: "grid gap-3",
-                                                    label { class: "form-control",
-                                                        span { class: "label-text", "From" }
-                                                        select {
-                                                            class: "select select-bordered",
-                                                            value: "{sender_select_value}",
-                                                            onchange: move |e| compose_identity_id.set(e.value()),
-                                                            if active_identities.is_empty() {
-                                                                option { value: "", "{account_from_label}" }
-                                                            }
-                                                            for identity in active_identities.clone() {
-                                                                {
-                                                                    let identity_label = mail_identity_label(&identity);
-                                                                    rsx! {
-                                                                        option {
-                                                                            value: "{identity.id}",
-                                                                            "{identity_label}"
-                                                                        }
-                                                                    }
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                    label { class: "form-control",
-                                                        span { class: "label-text", "To" }
-                                                        input {
-                                                            class: "input input-bordered",
-                                                            value: "{compose_to()}",
-                                                            placeholder: "one@example.com, two@example.com",
-                                                            oninput: move |e| compose_to.set(e.value()),
-                                                        }
-                                                    }
-                                                    div { class: "grid gap-3 md:grid-cols-2",
-                                                        label { class: "form-control",
-                                                            span { class: "label-text", "Cc" }
-                                                            input {
-                                                                class: "input input-bordered",
-                                                                value: "{compose_cc()}",
-                                                                oninput: move |e| compose_cc.set(e.value()),
-                                                            }
-                                                        }
-                                                        label { class: "form-control",
-                                                            span { class: "label-text", "Bcc" }
-                                                            input {
-                                                                class: "input input-bordered",
-                                                                value: "{compose_bcc()}",
-                                                                oninput: move |e| compose_bcc.set(e.value()),
-                                                            }
-                                                        }
-                                                    }
-                                                    label { class: "form-control",
-                                                        span { class: "label-text", "Subject" }
-                                                        input {
-                                                            class: "input input-bordered",
-                                                            value: "{compose_subject()}",
-                                                            oninput: move |e| compose_subject.set(e.value()),
-                                                        }
-                                                    }
-                                                    div {
-                                                        span { class: "label-text", "Message" }
-                                                        div { class: "mt-1 overflow-hidden rounded border border-base-300 bg-base-100",
-                                                            input {
-                                                                id: MAIL_COMPOSE_ATTACHMENT_INPUT_ID,
-                                                                class: "hidden",
-                                                                r#type: "file",
-                                                                multiple: true,
-                                                                onchange: on_attachment_pick,
-                                                            }
-                                                            div { class: "flex flex-wrap items-center gap-1 border-b border-base-300 bg-base-200/50 px-2 py-1.5",
-                                                                button {
-                                                                    class: "btn btn-ghost btn-xs h-8 min-h-8 w-8 p-0",
-                                                                    title: "Bold",
-                                                                    onclick: move |_| run_mail_editor_command("bold"),
-                                                                    span { class: "font-bold", "B" }
-                                                                }
-                                                                button {
-                                                                    class: "btn btn-ghost btn-xs h-8 min-h-8 w-8 p-0",
-                                                                    title: "Italic",
-                                                                    onclick: move |_| run_mail_editor_command("italic"),
-                                                                    span { class: "italic", "I" }
-                                                                }
-                                                                button {
-                                                                    class: "btn btn-ghost btn-xs h-8 min-h-8 w-8 p-0",
-                                                                    title: "Underline",
-                                                                    onclick: move |_| run_mail_editor_command("underline"),
-                                                                    span { class: "underline", "U" }
-                                                                }
-                                                                div { class: "mx-1 h-5 w-px bg-base-300" }
-                                                                button {
-                                                                    class: "btn btn-ghost btn-xs h-8 min-h-8 px-2",
-                                                                    title: "Bulleted list",
-                                                                    onclick: move |_| run_mail_editor_command("bulletList"),
-                                                                    "UL"
-                                                                }
-                                                                button {
-                                                                    class: "btn btn-ghost btn-xs h-8 min-h-8 px-2",
-                                                                    title: "Numbered list",
-                                                                    onclick: move |_| run_mail_editor_command("orderedList"),
-                                                                    "OL"
-                                                                }
-                                                                button {
-                                                                    class: "btn btn-ghost btn-xs h-8 min-h-8 px-2",
-                                                                    title: "Quote",
-                                                                    onclick: move |_| run_mail_editor_command("blockquote"),
-                                                                    "Quote"
-                                                                }
-                                                                button {
-                                                                    class: "btn btn-ghost btn-xs h-8 min-h-8 px-2",
-                                                                    title: "Link",
-                                                                    onclick: move |_| run_mail_editor_command("link"),
-                                                                    "Link"
-                                                                }
-                                                                div { class: "mx-1 h-5 w-px bg-base-300" }
-                                                                button {
-                                                                    class: "btn btn-ghost btn-xs h-8 min-h-8 px-2",
-                                                                    title: "Undo",
-                                                                    onclick: move |_| run_mail_editor_command("undo"),
-                                                                    "Undo"
-                                                                }
-                                                                button {
-                                                                    class: "btn btn-ghost btn-xs h-8 min-h-8 px-2",
-                                                                    title: "Redo",
-                                                                    onclick: move |_| run_mail_editor_command("redo"),
-                                                                    "Redo"
-                                                                }
-                                                                div { class: "mx-1 h-5 w-px bg-base-300" }
-                                                                button {
-                                                                    class: "btn btn-ghost btn-xs h-8 min-h-8 w-8 p-0",
-                                                                    title: "Attach files",
-                                                                    disabled: sending_message() || saving_draft() || uploading_draft_attachment(),
-                                                                    onclick: move |_| click_compose_attachment_input(),
-                                                                    if uploading_draft_attachment() {
-                                                                        span { class: "loading loading-spinner loading-xs" }
-                                                                    } else {
-                                                                        IconPaperclip { class: "h-4 w-4".to_string() }
-                                                                    }
-                                                                }
-                                                            }
-                                                            div {
-                                                                id: MAIL_COMPOSE_EDITOR_ID,
-                                                                class: "uc-mail-editor-shell bg-base-100",
-                                                            }
-                                                        }
-                                                    }
-                                                    if !compose_attachments().is_empty() {
-                                                        div { class: "rounded border border-base-300 bg-base-200/30 p-2",
-                                                            div { class: "mb-1 text-xs font-semibold uppercase text-base-content/50", "Attachments" }
-                                                            div { class: "grid gap-1",
-                                                                for attachment in compose_attachments() {
-                                                                    {
-                                                                        let attachment_id = attachment.id.clone();
-                                                                        let draft_id = attachment.draft_id.clone();
-                                                                        let filename = attachment.filename.clone();
-                                                                        let meta = mail_draft_attachment_meta(&attachment);
-                                                                        rsx! {
-                                                                            div {
-                                                                                key: "{attachment_id}",
-                                                                                class: "flex items-center gap-2 rounded bg-base-100 px-2 py-1.5 text-sm",
-                                                                                IconPaperclip { class: "h-4 w-4 shrink-0 text-base-content/50".to_string() }
-                                                                                div { class: "min-w-0 flex-1",
-                                                                                    div { class: "truncate font-medium", "{filename}" }
-                                                                                    div { class: "truncate text-xs text-base-content/50", "{meta}" }
-                                                                                }
-                                                                                button {
-                                                                                    class: "btn btn-ghost btn-xs h-7 min-h-7 w-7 p-0",
-                                                                                    title: "Remove attachment",
-                                                                                    disabled: sending_message() || uploading_draft_attachment(),
-                                                                                    onclick: move |_| {
-                                                                                        let draft_id = draft_id.clone();
-                                                                                        let attachment_id = attachment_id.clone();
-                                                                                        spawn(async move {
-                                                                                            uploading_draft_attachment.set(true);
-                                                                                            error.set(None);
-                                                                                            match use_mail::delete_draft_attachment(&draft_id, &attachment_id).await {
-                                                                                                Ok(()) => {
-                                                                                                    compose_attachments.set(
-                                                                                                        compose_attachments()
-                                                                                                            .into_iter()
-                                                                                                            .filter(|attachment| attachment.id != attachment_id)
-                                                                                                            .collect(),
-                                                                                                    );
-                                                                                                }
-                                                                                                Err(e) => error.set(Some(e)),
-                                                                                            }
-                                                                                            uploading_draft_attachment.set(false);
-                                                                                        });
-                                                                                    },
-                                                                                    IconX { class: "h-4 w-4".to_string() }
-                                                                                }
-                                                                            }
-                                                                        }
-                                                                    }
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-
-                                            div { class: "flex flex-wrap items-center justify-end gap-2 border-t border-base-300 px-4 py-3",
-                                                if can_discard {
-                                                    button {
-                                                        class: "btn btn-ghost text-error",
-                                                        disabled: sending_message() || saving_draft() || uploading_draft_attachment(),
-                                                        onclick: move |_| {
-                                                            let draft_id = compose_draft_id();
-                                                            spawn(async move {
-                                                                error.set(None);
-                                                                if !draft_id.trim().is_empty() {
-                                                                    match use_mail::delete_draft(&draft_id).await {
-                                                                        Ok(()) => {
-                                                                            drafts.set(
-                                                                                drafts()
-                                                                                    .into_iter()
-                                                                                    .filter(|draft| draft.id != draft_id)
-                                                                                    .collect(),
-                                                                            );
-                                                                        }
-                                                                        Err(e) => {
-                                                                            error.set(Some(e));
-                                                                            return;
-                                                                        }
-                                                                    }
-                                                                }
-                                                                compose_draft_id.set(String::new());
-                                                                compose_body_html.set(String::new());
-                                                                compose_attachments.set(Vec::new());
-                                                                show_compose.set(false);
-                                                                if selected_folder.peek().is_empty() {
-                                                                    mobile_mail_pane.set(MailMobilePane::Folders);
-                                                                } else {
-                                                                    mobile_mail_pane.set(MailMobilePane::Messages);
-                                                                }
-                                                            });
-                                                        },
-                                                        "Discard"
-                                                    }
-                                                }
-                                                button {
-                                                    class: "btn",
-                                                    disabled: sending_message() || saving_draft() || uploading_draft_attachment(),
-                                                    onclick: {
-                                                        let account_id = account_id.clone();
-                                                        move |_| {
-                                                            let account_id = account_id.clone();
-                                                            let draft_id = compose_draft_id();
-                                                            let identity_id = compose_identity_id();
-                                                            let mode = compose_mode();
-                                                            let source_message_id = compose_source_message_id();
-                                                            let to = compose_to();
-                                                            let cc = compose_cc();
-                                                            let bcc = compose_bcc();
-                                                            let subject = compose_subject();
-                                                            let body = compose_body();
-                                                            let body_html = compose_body_html();
-                                                            let in_reply_to = compose_in_reply_to();
-                                                            let references = compose_references();
-                                                            spawn(async move {
-                                                                saving_draft.set(true);
-                                                                error.set(None);
-                                                                notice.set(None);
-                                                                let req = UpsertMailDraftRequest {
-                                                                    identity_id: nonempty_string(identity_id),
-                                                                    mode,
-                                                                    source_message_id: nonempty_string(source_message_id),
-                                                                    to: parse_compose_addresses(&to),
-                                                                    cc: parse_compose_addresses(&cc),
-                                                                    bcc: parse_compose_addresses(&bcc),
-                                                                    subject,
-                                                                    body_text: body,
-                                                                    body_html: nonempty_string(body_html),
-                                                                    in_reply_to: nonempty_string(in_reply_to),
-                                                                    references,
-                                                                };
-                                                                match if draft_id.trim().is_empty() {
-                                                                    use_mail::create_draft(&account_id, &req).await
-                                                                } else {
-                                                                    use_mail::update_draft(&draft_id, &req).await
-                                                                } {
-                                                                    Ok(saved) => {
-                                                                        compose_draft_id.set(saved.id.clone());
-                                                                        compose_attachments.set(saved.attachments.clone());
-                                                                        drafts.set(upsert_draft(drafts(), saved));
-                                                                        notice.set(Some("Draft saved".to_string()));
-                                                                    }
-                                                                    Err(e) => error.set(Some(e)),
-                                                                }
-                                                                saving_draft.set(false);
-                                                            });
-                                                        }
-                                                    },
-                                                    if saving_draft() {
-                                                        span { class: "loading loading-spinner loading-xs" }
-                                                    }
-                                                    "Save draft"
-                                                }
-                                                button {
-                                                    class: "btn btn-primary gap-2",
-                                                    disabled: sending_message() || saving_draft() || uploading_draft_attachment(),
-                                                    onclick: {
-                                                        let account_id = account_id.clone();
-                                                        move |_| {
-                                                            let account_id = account_id.clone();
-                                                            let identity_id = compose_identity_id();
-                                                            let draft_id = compose_draft_id();
-                                                            let to = compose_to();
-                                                            let cc = compose_cc();
-                                                            let bcc = compose_bcc();
-                                                            let subject = compose_subject();
-                                                            let body = compose_body();
-                                                            let body_html = compose_body_html();
-                                                            let in_reply_to = compose_in_reply_to();
-                                                            let references = compose_references();
-                                                            let attachment_ids = compose_attachments()
-                                                                .into_iter()
-                                                                .map(|attachment| attachment.id)
-                                                                .collect();
-                                                            spawn(async move {
-                                                                sending_message.set(true);
-                                                                error.set(None);
-                                                                notice.set(None);
-                                                                let req = SendMailMessageRequest {
-                                                                    identity_id: if identity_id.trim().is_empty() {
-                                                                        None
-                                                                    } else {
-                                                                        Some(identity_id)
-                                                                    },
-                                                                    draft_id: nonempty_string(draft_id.clone()),
-                                                                    to: parse_compose_addresses(&to),
-                                                                    cc: parse_compose_addresses(&cc),
-                                                                    bcc: parse_compose_addresses(&bcc),
-                                                                    subject,
-                                                                    body_text: body,
-                                                                    body_html: nonempty_string(body_html),
-                                                                    in_reply_to: nonempty_string(in_reply_to),
-                                                                    references,
-                                                                    attachment_ids,
-                                                                };
-                                                                match use_mail::send_message(&account_id, &req).await {
-                                                                    Ok(sent) => {
-                                                                        notice.set(Some(format!(
-                                                                            "Message sent ({})",
-                                                                            sent_copy_status_label(sent.sent_copy_status),
-                                                                        )));
-                                                                        if !draft_id.trim().is_empty() {
-                                                                            drafts.set(
-                                                                                drafts()
-                                                                                    .into_iter()
-                                                                                    .filter(|draft| draft.id != draft_id)
-                                                                                    .collect(),
-                                                                            );
-                                                                        }
-                                                                        compose_draft_id.set(String::new());
-                                                                        compose_body_html.set(String::new());
-                                                                        compose_attachments.set(Vec::new());
-                                                                        show_compose.set(false);
-                                                                        if selected_message.peek().is_empty() {
-                                                                            if selected_folder.peek().is_empty() {
-                                                                                mobile_mail_pane.set(MailMobilePane::Folders);
-                                                                            } else {
-                                                                                mobile_mail_pane.set(MailMobilePane::Messages);
-                                                                            }
-                                                                        }
-                                                                    }
-                                                                    Err(e) => error.set(Some(e)),
-                                                                }
-                                                                sending_message.set(false);
-                                                            });
-                                                        }
-                                                    },
-                                                    if sending_message() {
-                                                        span { class: "loading loading-spinner loading-xs" }
-                                                    } else {
-                                                        IconSend { class: "h-4 w-4".to_string() }
-                                                    }
-                                                    span { "Send" }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            } else {
-                                div { class: "flex flex-1 flex-col items-center justify-center gap-2 text-base-content/60",
-                                    IconMail { class: "h-8 w-8".to_string() }
-                                    div { class: "text-sm", "Select an account to compose" }
-                                }
+                    section { class: "{pane_class(MailMobilePane::Detail, mobile_mail_pane_snapshot)}",
+                        for start in compose() {
+                            ComposeWindow {
+                                key: "{start.session}",
+                                start: start.clone(),
+                                identities: active_identities.clone(),
+                                drafts,
+                                open_draft_id,
+                                error,
+                                notice,
+                                on_close: move |_| close_compose(),
                             }
+                        }
+                        if compose.read().is_some() {
                         } else if loading_detail() {
                             div { class: "flex items-center gap-2 border-b border-base-300 px-4 py-3 lg:hidden",
                                 button {
@@ -2156,59 +1593,37 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
                                         && folder.id != row.message.folder_id
                                         && folder.role == Some(MailFolderRole::Trash)
                                 });
-                                let message_id = row.message.id.clone();
-                                let account_id = row.message.account_id.clone();
                                 let seen_label = if is_seen { "Unread" } else { "Read" };
                                 let star_label = if is_flagged { "Unstar" } else { "Star" };
                                 let own_addresses =
-                                    mail_own_addresses(active_account.as_ref(), &active_identities);
+                                    own_addresses(active_account.as_ref(), &active_identities);
                                 rsx! {
                                     div { class: "border-b border-base-300 px-4 py-3",
                                         div { class: "flex flex-col gap-3",
                                             div { class: "flex min-w-0 items-start gap-2",
-                                                button {
-                                                    class: "btn btn-ghost btn-sm h-8 min-h-8 px-2 lg:hidden",
-                                                    onclick: move |_| mobile_mail_pane.set(MailMobilePane::Messages),
-                                                    IconChevronRight { class: "h-4 w-4 rotate-180".to_string() }
-                                                    span { "Messages" }
-                                                }
                                                 div { class: "min-w-0",
                                                     div { class: "text-lg font-semibold", "{message_subject(&row.message)}" }
                                                     div { class: "mt-2 grid gap-1 text-sm text-base-content/70",
                                                         div { "From: {message_sender(&row.message)}" }
                                                         div { "To: {message_recipients(&row.message)}" }
-                                                        div { "Date: {short_date(row.message.internal_date.as_deref().or(row.message.date.as_deref()))}" }
+                                                        div { "Date: {message_date(&row.message)}" }
                                                     }
                                                 }
                                             }
                                             div { class: "order-first flex flex-wrap items-center gap-1",
                                                 button {
+                                                    class: "btn btn-ghost btn-sm h-8 min-h-8 px-2 lg:hidden",
+                                                    title: "Messages",
+                                                    "aria-label": "Messages",
+                                                    onclick: move |_| mobile_mail_pane.set(MailMobilePane::Messages),
+                                                    IconChevronRight { class: "h-4 w-4 rotate-180".to_string() }
+                                                }
+                                                button {
                                                     class: "btn btn-ghost btn-sm h-8 min-h-8 gap-1",
                                                     title: "Reply",
                                                     onclick: {
-                                                        let row = row.clone();
-                                                        move |_| {
-                                                            compose_draft_id.set(String::new());
-                                                            compose_mode.set(MailComposeMode::Reply);
-                                                            compose_source_message_id.set(row.message.id.clone());
-                                                            compose_identity_id.set(default_mail_identity_id_for_account(
-                                                                &identities.peek(),
-                                                                &row.message.account_id,
-                                                            ));
-                                                            compose_to.set(compose_address_line(&row.message.from));
-                                                            compose_cc.set(String::new());
-                                                            compose_bcc.set(String::new());
-                                                            compose_subject.set(reply_subject(&message_subject(&row.message)));
-                                                            compose_body.set(reply_body(&row));
-                                                            compose_body_html.set(reply_body_html(&row));
-                                                            compose_in_reply_to.set(
-                                                                row.message.message_id.clone().unwrap_or_default(),
-                                                            );
-                                                            compose_references.set(reply_references(&row.message));
-                                                            compose_attachments.set(Vec::new());
-                                                            bump_compose_editor_key(&mut compose_editor_key);
-                                                            show_compose.set(true);
-                                                        }
+                                                        let (row, own) = (row.clone(), own_addresses.clone());
+                                                        move |_| answer(row.clone(), reply_recipients(&row.message, &own), Vec::new(), MailComposeMode::Reply)
                                                     },
                                                     IconReply { class: "h-4 w-4".to_string() }
                                                     span { "Reply" }
@@ -2217,30 +1632,10 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
                                                     class: "btn btn-ghost btn-sm h-8 min-h-8 gap-1",
                                                     title: "Reply all",
                                                     onclick: {
-                                                        let row = row.clone();
-                                                        let own_addresses = own_addresses.clone();
+                                                        let (row, own) = (row.clone(), own_addresses.clone());
                                                         move |_| {
-                                                            let (to, cc) = reply_all_recipients(&row.message, &own_addresses);
-                                                            compose_draft_id.set(String::new());
-                                                            compose_mode.set(MailComposeMode::ReplyAll);
-                                                            compose_source_message_id.set(row.message.id.clone());
-                                                            compose_identity_id.set(default_mail_identity_id_for_account(
-                                                                &identities.peek(),
-                                                                &row.message.account_id,
-                                                            ));
-                                                            compose_to.set(compose_address_line(&to));
-                                                            compose_cc.set(compose_address_line(&cc));
-                                                            compose_bcc.set(String::new());
-                                                            compose_subject.set(reply_subject(&message_subject(&row.message)));
-                                                            compose_body.set(reply_body(&row));
-                                                            compose_body_html.set(reply_body_html(&row));
-                                                            compose_in_reply_to.set(
-                                                                row.message.message_id.clone().unwrap_or_default(),
-                                                            );
-                                                            compose_references.set(reply_references(&row.message));
-                                                            compose_attachments.set(Vec::new());
-                                                            bump_compose_editor_key(&mut compose_editor_key);
-                                                            show_compose.set(true);
+                                                            let (to, cc) = reply_all_recipients(&row.message, &own);
+                                                            answer(row.clone(), to, cc, MailComposeMode::ReplyAll);
                                                         }
                                                     },
                                                     IconReplyAll { class: "h-4 w-4".to_string() }
@@ -2252,24 +1647,19 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
                                                     onclick: {
                                                         let row = row.clone();
                                                         move |_| {
-                                                            compose_draft_id.set(String::new());
-                                                            compose_mode.set(MailComposeMode::Forward);
-                                                            compose_source_message_id.set(row.message.id.clone());
-                                                            compose_identity_id.set(default_mail_identity_id_for_account(
-                                                                &identities.peek(),
-                                                                &row.message.account_id,
-                                                            ));
-                                                            compose_to.set(String::new());
-                                                            compose_cc.set(String::new());
-                                                            compose_bcc.set(String::new());
-                                                            compose_subject.set(forward_subject(&message_subject(&row.message)));
-                                                            compose_body.set(forward_body(&row));
-                                                            compose_body_html.set(forward_body_html(&row));
-                                                            compose_in_reply_to.set(String::new());
-                                                            compose_references.set(Vec::new());
-                                                            compose_attachments.set(Vec::new());
-                                                            bump_compose_editor_key(&mut compose_editor_key);
-                                                            show_compose.set(true);
+                                                            let quote = forward_quote_html(&row, &message_date(&row.message));
+                                                            open_compose(
+                                                                ComposeForm {
+                                                                    identity_id: default_identity_id(&identities.peek(), &row.message.account_id),
+                                                                    mode: MailComposeMode::Forward,
+                                                                    source_message_id: Some(row.message.id.clone()),
+                                                                    subject: forward_subject(&message_subject(&row.message)),
+                                                                    ..Default::default()
+                                                                },
+                                                                None,
+                                                                Some(quote),
+                                                                !row.attachments.is_empty(),
+                                                            );
                                                         }
                                                     },
                                                     IconForward { class: "h-4 w-4".to_string() }
@@ -2280,42 +1670,13 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
                                                     title: if is_seen { "Mark unread" } else { "Mark read" },
                                                     disabled: mutating_message(),
                                                     onclick: {
-                                                        let message_id = message_id.clone();
-                                                        move |_| {
-                                                            let message_id = message_id.clone();
-                                                            let action = if is_seen {
-                                                                MailMessageMutationAction::MarkUnread
-                                                            } else {
-                                                                MailMessageMutationAction::MarkRead
-                                                            };
-                                                            spawn(async move {
-                                                                mutating_message.set(true);
-                                                                error.set(None);
-                                                                notice.set(None);
-                                                                match use_mail::mutate_message(&message_id, action, None).await {
-                                                                    Ok(result) => {
-                                                                        if let Some(updated) = result.message {
-                                                                            let mut current = messages();
-                                                                            for item in &mut current {
-                                                                                if item.id == updated.id {
-                                                                                    *item = updated.clone();
-                                                                                    break;
-                                                                                }
-                                                                            }
-                                                                            messages.set(current);
-                                                                            if let Some(mut current_detail) = detail() {
-                                                                                if current_detail.message.id == updated.id {
-                                                                                    current_detail.message = updated;
-                                                                                    detail.set(Some(current_detail));
-                                                                                }
-                                                                            }
-                                                                        }
-                                                                    }
-                                                                    Err(e) => error.set(Some(e)),
-                                                                }
-                                                                mutating_message.set(false);
-                                                            });
-                                                        }
+                                                        let message = row.message.clone();
+                                                        let action = if is_seen {
+                                                            MailMessageMutationAction::MarkUnread
+                                                        } else {
+                                                            MailMessageMutationAction::MarkRead
+                                                        };
+                                                        move |_| mutate(message.clone(), action, None)
                                                     },
                                                     if mutating_message() {
                                                         span { class: "loading loading-spinner loading-xs" }
@@ -2333,42 +1694,13 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
                                                     title: if is_flagged { "Remove star" } else { "Star" },
                                                     disabled: mutating_message(),
                                                     onclick: {
-                                                        let message_id = message_id.clone();
-                                                        move |_| {
-                                                            let message_id = message_id.clone();
-                                                            let action = if is_flagged {
-                                                                MailMessageMutationAction::Unstar
-                                                            } else {
-                                                                MailMessageMutationAction::Star
-                                                            };
-                                                            spawn(async move {
-                                                                mutating_message.set(true);
-                                                                error.set(None);
-                                                                notice.set(None);
-                                                                match use_mail::mutate_message(&message_id, action, None).await {
-                                                                    Ok(result) => {
-                                                                        if let Some(updated) = result.message {
-                                                                            let mut current = messages();
-                                                                            for item in &mut current {
-                                                                                if item.id == updated.id {
-                                                                                    *item = updated.clone();
-                                                                                    break;
-                                                                                }
-                                                                            }
-                                                                            messages.set(current);
-                                                                            if let Some(mut current_detail) = detail() {
-                                                                                if current_detail.message.id == updated.id {
-                                                                                    current_detail.message = updated;
-                                                                                    detail.set(Some(current_detail));
-                                                                                }
-                                                                            }
-                                                                        }
-                                                                    }
-                                                                    Err(e) => error.set(Some(e)),
-                                                                }
-                                                                mutating_message.set(false);
-                                                            });
-                                                        }
+                                                        let message = row.message.clone();
+                                                        let action = if is_flagged {
+                                                            MailMessageMutationAction::Unstar
+                                                        } else {
+                                                            MailMessageMutationAction::Star
+                                                        };
+                                                        move |_| mutate(message.clone(), action, None)
                                                     },
                                                     IconStar { class: "h-4 w-4".to_string() }
                                                     span { "{star_label}" }
@@ -2378,34 +1710,8 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
                                                     title: "Archive",
                                                     disabled: mutating_message() || !has_archive_target,
                                                     onclick: {
-                                                        let message_id = message_id.clone();
-                                                        let account_id = account_id.clone();
-                                                        move |_| {
-                                                            let message_id = message_id.clone();
-                                                            let account_id = account_id.clone();
-                                                            spawn(async move {
-                                                                mutating_message.set(true);
-                                                                error.set(None);
-                                                                notice.set(None);
-                                                                match use_mail::mutate_message(&message_id, MailMessageMutationAction::Archive, None).await {
-                                                                    Ok(result) => {
-                                                                        if result.removed_from_folder {
-                                                                            messages.set(messages().into_iter().filter(|message| message.id != message_id).collect());
-                                                                            selected_message.set(String::new());
-                                                                            move_target_folder.set(String::new());
-                                                                            detail.set(None);
-                                                                            mobile_mail_pane.set(MailMobilePane::Messages);
-                                                                            if let Ok(rows) = use_mail::list_folders(&account_id).await {
-                                                                                folders.set(rows);
-                                                                            }
-                                                                            notice.set(Some("Message archived".to_string()));
-                                                                        }
-                                                                    }
-                                                                    Err(e) => error.set(Some(e)),
-                                                                }
-                                                                mutating_message.set(false);
-                                                            });
-                                                        }
+                                                        let message = row.message.clone();
+                                                        move |_| mutate(message.clone(), MailMessageMutationAction::Archive, None)
                                                     },
                                                     IconArchive { class: "h-4 w-4".to_string() }
                                                     span { "Archive" }
@@ -2415,34 +1721,8 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
                                                     title: "Move to trash",
                                                     disabled: mutating_message() || !has_trash_target,
                                                     onclick: {
-                                                        let message_id = message_id.clone();
-                                                        let account_id = account_id.clone();
-                                                        move |_| {
-                                                            let message_id = message_id.clone();
-                                                            let account_id = account_id.clone();
-                                                            spawn(async move {
-                                                                mutating_message.set(true);
-                                                                error.set(None);
-                                                                notice.set(None);
-                                                                match use_mail::mutate_message(&message_id, MailMessageMutationAction::Trash, None).await {
-                                                                    Ok(result) => {
-                                                                        if result.removed_from_folder {
-                                                                            messages.set(messages().into_iter().filter(|message| message.id != message_id).collect());
-                                                                            selected_message.set(String::new());
-                                                                            move_target_folder.set(String::new());
-                                                                            detail.set(None);
-                                                                            mobile_mail_pane.set(MailMobilePane::Messages);
-                                                                            if let Ok(rows) = use_mail::list_folders(&account_id).await {
-                                                                                folders.set(rows);
-                                                                            }
-                                                                            notice.set(Some("Message moved to trash".to_string()));
-                                                                        }
-                                                                    }
-                                                                    Err(e) => error.set(Some(e)),
-                                                                }
-                                                                mutating_message.set(false);
-                                                            });
-                                                        }
+                                                        let message = row.message.clone();
+                                                        move |_| mutate(message.clone(), MailMessageMutationAction::Trash, None)
                                                     },
                                                     IconTrash { class: "h-4 w-4".to_string() }
                                                     span { "Trash" }
@@ -2450,12 +1730,17 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
                                                 div { class: "join",
                                                     select {
                                                         class: "select select-bordered select-sm join-item h-8 min-h-8 max-w-40",
-                                                        value: "{move_target_folder()}",
+                                                        "aria-label": "Move to folder",
                                                         disabled: mutating_message(),
                                                         onchange: move |e| move_target_folder.set(e.value()),
-                                                        option { value: "", "Move to..." }
-                                                        for folder in folders_snapshot.clone().into_iter().filter(|folder| folder.selectable && folder.id != row.message.folder_id) {
-                                                            option { value: "{folder.id}", "{folder.display_path}" }
+                                                        option { value: "", selected: move_target_folder().is_empty(), "Move to..." }
+                                                        for folder in folders_snapshot.iter().filter(|folder| folder.selectable && folder.id != row.message.folder_id) {
+                                                            option {
+                                                                key: "{folder.id}",
+                                                                value: "{folder.id}",
+                                                                selected: move_target_folder() == folder.id,
+                                                                "{folder.display_path}"
+                                                            }
                                                         }
                                                     }
                                                     button {
@@ -2463,46 +1748,8 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
                                                         title: "Move",
                                                         disabled: mutating_message() || move_target_folder().is_empty(),
                                                         onclick: {
-                                                            let message_id = message_id.clone();
-                                                            let account_id = account_id.clone();
-                                                            move |_| {
-                                                                let message_id = message_id.clone();
-                                                                let account_id = account_id.clone();
-                                                                let target_folder = move_target_folder();
-                                                                if target_folder.is_empty() {
-                                                                    return;
-                                                                }
-                                                                spawn(async move {
-                                                                    mutating_message.set(true);
-                                                                    error.set(None);
-                                                                    notice.set(None);
-                                                                    match use_mail::mutate_message(
-                                                                        &message_id,
-                                                                        MailMessageMutationAction::Move,
-                                                                        Some(target_folder),
-                                                                    ).await {
-                                                                        Ok(result) => {
-                                                                            if result.removed_from_folder {
-                                                                                messages.set(messages().into_iter().filter(|message| message.id != message_id).collect());
-                                                                                selected_message.set(String::new());
-                                                                                move_target_folder.set(String::new());
-                                                                                detail.set(None);
-                                                                                mobile_mail_pane.set(MailMobilePane::Messages);
-                                                                                if let Ok(rows) = use_mail::list_folders(&account_id).await {
-                                                                                    folders.set(rows);
-                                                                                }
-                                                                                if let Some(path) = result.destination_folder_path {
-                                                                                    notice.set(Some(format!("Message moved to {path}")));
-                                                                                } else {
-                                                                                    notice.set(Some("Message moved".to_string()));
-                                                                                }
-                                                                            }
-                                                                        }
-                                                                        Err(e) => error.set(Some(e)),
-                                                                    }
-                                                                    mutating_message.set(false);
-                                                                });
-                                                            }
+                                                            let message = row.message.clone();
+                                                            move |_| mutate(message.clone(), MailMessageMutationAction::Move, Some(move_target_folder()))
                                                         },
                                                         IconMoveRight { class: "h-4 w-4".to_string() }
                                                     }
@@ -2521,8 +1768,9 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
                                                         {
                                                             let name = mail_attachment_name(&attachment);
                                                             let meta = mail_attachment_meta(&attachment);
-                                                            let href = format!("/api/mail/attachments/{}/download", attachment.id);
-                                                            let open_href = format!("/api/mail/attachments/{}/open", attachment.id);
+                                                    let mime = attachment.content_type.clone().unwrap_or_else(|| "application/octet-stream".to_string());
+                                                    let (open_path, open_name, open_mime) = (format!("/mail/attachments/{}/open", attachment.id), name.clone(), mime.clone());
+                                                    let (download_path, download_name) = (format!("/mail/attachments/{}/download", attachment.id), name.clone());
                                                             let attachment_for_save = attachment.clone();
                                                             rsx! {
                                                                 div {
@@ -2533,20 +1781,18 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
                                                                         div { class: "truncate text-xs text-base-content/50", "{meta}" }
                                                                     }
                                                                     div { class: "flex shrink-0 items-center gap-1",
-                                                                        a {
+                                                                        button {
                                                                             class: "btn btn-ghost btn-xs h-8 min-h-8 px-2",
-                                                                            href: "{open_href}",
-                                                                            target: "_blank",
-                                                                            rel: "noreferrer",
                                                                             title: "Open attachment",
+                                                                            "aria-label": "Open {name}",
+                                                                            onclick: move |_| api::open_external_file(&open_path, &open_name, &open_mime),
                                                                             IconEye { class: "h-4 w-4".to_string() }
                                                                         }
-                                                                        a {
+                                                                        button {
                                                                             class: "btn btn-ghost btn-xs h-8 min-h-8 px-2",
-                                                                            href: "{href}",
-                                                                            target: "_blank",
-                                                                            rel: "noreferrer",
                                                                             title: "Download attachment",
+                                                                            "aria-label": "Download {name}",
+                                                                            onclick: move |_| api::download_external_file(&download_path, &download_name, &mime),
                                                                             IconDownload { class: "h-4 w-4".to_string() }
                                                                         }
                                                                         button {
@@ -2747,10 +1993,10 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
                             div { class: "grid grid-cols-[1fr_9rem] gap-3",
                                 label { class: "form-control",
                                     span { class: "label-text", "IMAP security" }
-                                    select { class: "select select-bordered", value: "{imap_security}", onchange: move |e| imap_security.set(e.value()),
-                                        option { value: "tls", "TLS" }
-                                        option { value: "start_tls", "STARTTLS" }
-                                        option { value: "plain", "Plain" }
+                                    select { class: "select select-bordered", onchange: move |e| imap_security.set(e.value()),
+                                        option { value: "tls", selected: imap_security() == "tls", "TLS" }
+                                        option { value: "start_tls", selected: imap_security() == "start_tls", "STARTTLS" }
+                                        option { value: "plain", selected: imap_security() == "plain", "Plain" }
                                     }
                                 }
                                 label { class: "form-control",
@@ -2769,10 +2015,10 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
                             div { class: "grid grid-cols-[1fr_9rem] gap-3",
                                 label { class: "form-control",
                                     span { class: "label-text", "SMTP security" }
-                                    select { class: "select select-bordered", value: "{smtp_security}", onchange: move |e| smtp_security.set(e.value()),
-                                        option { value: "tls", "TLS" }
-                                        option { value: "start_tls", "STARTTLS" }
-                                        option { value: "plain", "Plain" }
+                                    select { class: "select select-bordered", onchange: move |e| smtp_security.set(e.value()),
+                                        option { value: "tls", selected: smtp_security() == "tls", "TLS" }
+                                        option { value: "start_tls", selected: smtp_security() == "start_tls", "STARTTLS" }
+                                        option { value: "plain", selected: smtp_security() == "plain", "Plain" }
                                     }
                                 }
                                 label { class: "form-control",
@@ -2790,77 +2036,7 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
                             button {
                                 class: "btn btn-primary",
                                 disabled: creating(),
-                                onclick: move |_| {
-                                    let display = display_name();
-                                    let email = email_address();
-                                    let imap_host_val = imap_host();
-                                    let imap_user = if imap_username().trim().is_empty() { email.clone() } else { imap_username() };
-                                    let smtp_host_val = smtp_host();
-                                    let smtp_user = if smtp_username().trim().is_empty() { email.clone() } else { smtp_username() };
-                                    let imap_port_val = imap_port().parse::<u16>().unwrap_or(993);
-                                    let smtp_port_val = smtp_port().parse::<u16>().unwrap_or(465);
-                                    let imap_sec = security_from_value(&imap_security());
-                                    let smtp_sec = security_from_value(&smtp_security());
-                                    let pass = password();
-                                    spawn(async move {
-                                        creating.set(true);
-                                        error.set(None);
-                                        let req = CreateMailAccountRequest {
-                                            display_name: if display.trim().is_empty() { email.clone() } else { display },
-                                            email_address: email,
-                                            imap: MailServerSettings {
-                                                host: imap_host_val,
-                                                port: imap_port_val,
-                                                security: imap_sec,
-                                                username: imap_user,
-                                            },
-                                            smtp: MailServerSettings {
-                                                host: smtp_host_val,
-                                                port: smtp_port_val,
-                                                security: smtp_sec,
-                                                username: smtp_user,
-                                            },
-                                            sync_enabled: false,
-                                            sync_interval_secs: None,
-                                        };
-                                        match use_mail::create_account(&req).await {
-                                            Ok(account) => {
-                                                if !pass.trim().is_empty() {
-                                                    let _ = use_mail::set_credential(&account.id, &pass).await;
-                                                }
-                                                selected_account.set(account.id.clone());
-                                                selected_folder.set(String::new());
-                                                selected_message.set(String::new());
-                                                selecting_messages.set(false);
-                                                selected_message_ids.set(Vec::new());
-                                                move_target_folder.set(String::new());
-                                                messages.set(Vec::new());
-                                                message_next_cursor.set(None);
-                                                message_has_more.set(false);
-                                                detail.set(None);
-                                                mobile_mail_pane.set(MailMobilePane::Folders);
-                                                if let Ok(list) = use_mail::list_accounts().await {
-                                                    accounts.set(list);
-                                                }
-                                                let next = account_dirty.peek().0 + 1;
-                                                account_dirty.set(MailAccountDirtyTick(next));
-                                                if let Ok(rows) = use_mail::list_identities().await {
-                                                    identities.set(rows);
-                                                }
-                                                match use_mail::refresh_folders(&account.id).await {
-                                                    Ok(rows) => folders.set(rows),
-                                                    Err(e) => error.set(Some(e)),
-                                                }
-                                                show_setup.set(false);
-                                                nav.replace(Route::MailAccount {
-                                                    account_id: account.id.clone(),
-                                                });
-                                            }
-                                            Err(e) => error.set(Some(e)),
-                                        }
-                                        creating.set(false);
-                                    });
-                                },
+                                onclick: create_account,
                                 if creating() {
                                     span { class: "loading loading-spinner loading-xs" }
                                 }
@@ -2868,7 +2044,7 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
                             }
                         }
                     }
-                    div { class: "modal-backdrop", onclick: move |_| show_setup.set(false) }
+                    div { class: "modal-backdrop" }
                 }
             }
 
@@ -2929,11 +2105,10 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
                                             span { class: "label-text", "IMAP security" }
                                             select {
                                                 class: "select select-bordered",
-                                                value: "{account_imap_security()}",
                                                 onchange: move |e| account_imap_security.set(e.value()),
-                                                option { value: "tls", "TLS" }
-                                                option { value: "start_tls", "STARTTLS" }
-                                                option { value: "plain", "Plain" }
+                                                option { value: "tls", selected: account_imap_security() == "tls", "TLS" }
+                                                option { value: "start_tls", selected: account_imap_security() == "start_tls", "STARTTLS" }
+                                                option { value: "plain", selected: account_imap_security() == "plain", "Plain" }
                                             }
                                         }
                                         label { class: "form-control",
@@ -2966,11 +2141,10 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
                                             span { class: "label-text", "SMTP security" }
                                             select {
                                                 class: "select select-bordered",
-                                                value: "{account_smtp_security()}",
                                                 onchange: move |e| account_smtp_security.set(e.value()),
-                                                option { value: "tls", "TLS" }
-                                                option { value: "start_tls", "STARTTLS" }
-                                                option { value: "plain", "Plain" }
+                                                option { value: "tls", selected: account_smtp_security() == "tls", "TLS" }
+                                                option { value: "start_tls", selected: account_smtp_security() == "start_tls", "STARTTLS" }
+                                                option { value: "plain", selected: account_smtp_security() == "plain", "Plain" }
                                             }
                                         }
                                         label { class: "form-control",
@@ -3210,7 +2384,7 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
                                                                         span { class: "font-medium text-base-content/80", "{item.scope}" }
                                                                         span { "{item.operation}" }
                                                                         if let Some(at) = item.at.as_ref() {
-                                                                            span { "{short_date(Some(at))}" }
+                                                                            span { "{local_time::date_time(at)}" }
                                                                         }
                                                                         if let Some(path) = item.folder_path.as_ref() {
                                                                             span { class: "truncate", "{path}" }
@@ -3224,7 +2398,7 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
                                                 }
 
                                                 div { class: "mt-2 text-xs text-base-content/50",
-                                                    "Generated {short_date(Some(&diagnostics.generated_at))}"
+                                                    "Generated {local_time::date_time(&diagnostics.generated_at)}"
                                                     if diagnostics.sync_in_progress {
                                                         span { " while sync is in progress" }
                                                     }
@@ -3280,7 +2454,7 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
                                                         class: "flex flex-col gap-3 rounded border border-base-300 bg-base-100 px-3 py-2 sm:flex-row sm:items-center sm:justify-between",
                                                         div { class: "min-w-0",
                                                             div { class: "flex min-w-0 flex-wrap items-center gap-2",
-                                                                span { class: "truncate text-sm font-medium", "{mail_identity_label(&identity)}" }
+                                                                span { class: "truncate text-sm font-medium", "{identity_label(&identity)}" }
                                                                 if identity.is_default {
                                                                     span { class: "badge badge-primary badge-sm", "Default" }
                                                                 }
@@ -3348,42 +2522,9 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
                                                                 title: "Delete identity",
                                                                 disabled: saving_identity() || deleting_this_identity,
                                                                 onclick: {
-                                                                    let identity_id = identity_id.clone();
-                                                                    let account_id = account_id.clone();
-                                                                    move |_| {
-                                                                        let identity_id = identity_id.clone();
-                                                                        let account_id = account_id.clone();
-                                                                        spawn(async move {
-                                                                            deleting_identity_id.set(identity_id.clone());
-                                                                            error.set(None);
-                                                                            notice.set(None);
-                                                                            match use_mail::delete_identity(&identity_id).await {
-                                                                                Ok(()) => {
-                                                                                    match use_mail::list_identities().await {
-                                                                                        Ok(rows) => {
-                                                                                            let next_identity = default_mail_identity_id_for_account(
-                                                                                                &rows,
-                                                                                                &account_id,
-                                                                                            );
-                                                                                            identities.set(rows);
-                                                                                            if compose_identity_id.peek().as_str() == identity_id.as_str() {
-                                                                                                compose_identity_id.set(next_identity);
-                                                                                            }
-                                                                                            if identity_editing_id.peek().as_str() == identity_id.as_str() {
-                                                                                                identity_editor_open.set(false);
-                                                                                                identity_editing_id.set(String::new());
-                                                                                            }
-                                                                                            notice.set(Some("Identity deleted".to_string()));
-                                                                                        }
-                                                                                        Err(e) => error.set(Some(e)),
-                                                                                    }
-                                                                                }
-                                                                                Err(e) => error.set(Some(e)),
-                                                                            }
-                                                                            deleting_identity_id.set(String::new());
-                                                                        });
-                                                                    }
-                                                                },
+                                                            let identity = identity.clone();
+                                                            move |_| deleting_identity.set(Some(identity.clone()))
+                                                        },
                                                                 if deleting_this_identity {
                                                                     span { class: "loading loading-spinner loading-xs" }
                                                                 } else {
@@ -3477,8 +2618,8 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
                                                             let editing_id = identity_editing_id();
                                                             let display = identity_display_name();
                                                             let email = identity_email_address();
-                                                            let reply_to = nonempty_string(identity_reply_to());
-                                                            let signature = nonempty_string(identity_signature());
+                                                            let reply_to = non_empty(&identity_reply_to());
+                                                            let signature = non_empty(&identity_signature());
                                                             let is_default = identity_is_default();
                                                             spawn(async move {
                                                                 saving_identity.set(true);
@@ -3505,13 +2646,10 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
                                                                     use_mail::update_identity(&editing_id, &req).await
                                                                 };
                                                                 match result {
-                                                                    Ok(saved) => {
+                                                                    Ok(_) => {
                                                                         match use_mail::list_identities().await {
                                                                             Ok(rows) => {
                                                                                 identities.set(rows);
-                                                                                if saved.is_default || compose_identity_id.peek().trim().is_empty() {
-                                                                                    compose_identity_id.set(saved.id.clone());
-                                                                                }
                                                                             }
                                                                             Err(e) => error.set(Some(e)),
                                                                         }
@@ -3558,47 +2696,26 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
                                                     match use_mail::delete_account(&account_id).await {
                                                         Ok(_) => {
                                                             match use_mail::list_accounts().await {
-                                                                Ok(list) => {
-                                                                    let next = list.first().map(|a| a.id.clone()).unwrap_or_default();
-                                                                    accounts.set(list);
-                                                                    let next_dirty = account_dirty.peek().0 + 1;
-                                                                    account_dirty.set(MailAccountDirtyTick(next_dirty));
-                                                                    if let Ok(rows) = use_mail::list_identities().await {
-                                                                        identities.set(rows);
-                                                                    }
-                                                                    selected_account.set(next.clone());
-                                                                    selected_folder.set(String::new());
-                                                                    selected_message.set(String::new());
-                                                                    selecting_messages.set(false);
-                                                                    selected_message_ids.set(Vec::new());
-                                                                    move_target_folder.set(String::new());
-                                                                    messages.set(Vec::new());
-                                                                    message_next_cursor.set(None);
-                                                                    message_has_more.set(false);
-                                                                    detail.set(None);
-                                                                    mobile_mail_pane.set(MailMobilePane::Folders);
-                                                                    if next.is_empty() {
-                                                                        folders.set(Vec::new());
-                                                                    } else {
-                                                                        match use_mail::list_folders(&next).await {
-                                                                            Ok(rows) => folders.set(rows),
-                                                                            Err(e) => error.set(Some(e)),
-                                                                        }
-                                                                    }
-                                                                    account_settings.set(None);
-                                                                    identity_editor_open.set(false);
-                                                                    identity_editing_id.set(String::new());
-                                                                    notice.set(Some("Mail account deleted".to_string()));
-                                                                    if next.is_empty() {
-                                                                        nav.replace(Route::Mail {});
-                                                                    } else {
-                                                                        nav.replace(Route::MailAccount {
-                                                                            account_id: next.clone(),
-                                                                        });
-                                                                    }
-                                                                }
-                                                                Err(e) => error.set(Some(e)),
+                                                        Ok(list) => {
+                                                            let next = list.first().map(|a| a.id.clone()).unwrap_or_default();
+                                                            compose.set(None);
+                                                            accounts.set(list);
+                                                            view.select_account(&next);
+                                                            account_settings.set(None);
+                                                            notice.set(Some("Mail account deleted".to_string()));
+                                                            nav.replace(if next.is_empty() {
+                                                                Route::Mail {}
+                                                            } else {
+                                                                Route::MailAccount { account_id: next }
+                                                            });
+                                                            if let Ok(rows) = use_mail::list_identities().await {
+                                                                identities.set(rows);
                                                             }
+                                                            let tick = account_dirty.peek().0 + 1;
+                                                            account_dirty.set(MailAccountDirtyTick(tick));
+                                                        }
+                                                        Err(e) => error.set(Some(e)),
+                                                    }
                                                         }
                                                         Err(e) => error.set(Some(e)),
                                                     }
@@ -3638,13 +2755,23 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
                                                     let imap_user = account_imap_username();
                                                     let smtp_host_val = account_smtp_host();
                                                     let smtp_user = account_smtp_username();
-                                                    let imap_port_val = account_imap_port().parse::<u16>().unwrap_or(993);
-                                                    let smtp_port_val = account_smtp_port().parse::<u16>().unwrap_or(465);
+                                                    let ports = parse_port(&account_imap_port(), "IMAP")
+                                                        .and_then(|imap| Ok((imap, parse_port(&account_smtp_port(), "SMTP")?)));
+                                                    let (imap_port_val, smtp_port_val) = match ports {
+                                                        Ok(ports) => ports,
+                                                        Err(e) => {
+                                                            error.set(Some(e));
+                                                            return;
+                                                        }
+                                                    };
                                                     let imap_sec = security_from_value(&account_imap_security());
                                                     let smtp_sec = security_from_value(&account_smtp_security());
                                                     let pass = account_password();
                                                     let sync_enabled = account_sync_enabled();
-                                                    let sort_order = account_sort_order().trim().parse::<i32>().unwrap_or(0);
+                                                    let Ok(sort_order) = account_sort_order().trim().parse::<i32>() else {
+                                                        error.set(Some("The sort order must be a whole number.".to_string()));
+                                                        return;
+                                                    };
                                                     let sync_interval_secs = match sync_interval_secs_from_minutes(
                                                         &account_sync_interval_minutes(),
                                                     ) {
@@ -3701,9 +2828,6 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
                                                                 accounts.set(current);
                                                                 let next = account_dirty.peek().0 + 1;
                                                                 account_dirty.set(MailAccountDirtyTick(next));
-                                                                selected_account.set(updated.id.clone());
-                                                                selecting_messages.set(false);
-                                                                selected_message_ids.set(Vec::new());
                                                                 account_settings.set(None);
                                                                 notice.set(Some("Account settings saved".to_string()));
                                                             }
@@ -3721,7 +2845,7 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
                                     }
                                 }
                             }
-                            div { class: "modal-backdrop", onclick: move |_| account_settings.set(None) }
+                            div { class: "modal-backdrop" }
                         }
                     }
                 }
@@ -3744,17 +2868,16 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
                                         span { class: "label-text", "Folder role" }
                                         select {
                                             class: "select select-bordered",
-                                            value: "{folder_role_value()}",
                                             onchange: move |e| folder_role_value.set(e.value()),
-                                            option { value: "auto", "{auto_label}" }
-                                            option { value: "none", "None" }
-                                            option { value: "inbox", "Inbox" }
-                                            option { value: "sent", "Sent" }
-                                            option { value: "drafts", "Drafts" }
-                                            option { value: "archive", "Archive" }
-                                            option { value: "trash", "Trash" }
-                                            option { value: "spam", "Spam" }
-                                            option { value: "all_mail", "All mail" }
+                                            option { value: "auto", selected: folder_role_value() == "auto", "{auto_label}" }
+                                            option { value: "none", selected: folder_role_value() == "none", "None" }
+                                            option { value: "inbox", selected: folder_role_value() == "inbox", "Inbox" }
+                                            option { value: "sent", selected: folder_role_value() == "sent", "Sent" }
+                                            option { value: "drafts", selected: folder_role_value() == "drafts", "Drafts" }
+                                            option { value: "archive", selected: folder_role_value() == "archive", "Archive" }
+                                            option { value: "trash", selected: folder_role_value() == "trash", "Trash" }
+                                            option { value: "spam", selected: folder_role_value() == "spam", "Spam" }
+                                            option { value: "all_mail", selected: folder_role_value() == "all_mail", "All mail" }
                                         }
                                     }
                                     label { class: "label cursor-pointer justify-start gap-3 rounded border border-base-300 px-3",
@@ -3824,14 +2947,35 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
                                     }
                                 }
                             }
-                            div { class: "modal-backdrop", onclick: move |_| settings_folder.set(None) }
+                            div { class: "modal-backdrop" }
                         }
                     }
                 }
             }
 
+            if let Some(draft) = deleting_draft() {
+                ConfirmDialog {
+                    title: "Delete this draft?",
+                    text: format!("“{}” and its attachments are deleted for good.", draft_subject_label(&draft)),
+                    confirm: "Delete",
+                    on_confirm: move |_| delete_draft(draft.id.clone()),
+                    on_close: move |_| deleting_draft.set(None),
+                }
+            }
+            if let Some(identity) = deleting_identity() {
+                ConfirmDialog {
+                    title: "Delete this identity?",
+                    text: format!("{} and its signature are deleted.", identity_label(&identity)),
+                    confirm: "Delete",
+                    on_confirm: move |_| delete_identity(identity.id.clone()),
+                    on_close: move |_| deleting_identity.set(None),
+                }
+            }
+
             if error().is_some() || notice().is_some() {
-                div { class: "{toast_stack_class}",
+                div {
+                    class: "pointer-events-none fixed right-4 z-[1100] flex w-[min(28rem,calc(100vw-2rem))] flex-col gap-2",
+                    style: "bottom: calc({toast_offset} + env(safe-area-inset-bottom))",
                     if let Some(e) = error() {
                         div { class: "pointer-events-auto rounded-xl bg-error p-3 text-sm text-error-content shadow-xl",
                             div { class: "flex items-start gap-3",
@@ -3869,7 +3013,9 @@ pub fn MailPage(#[props(default)] route_account_id: Option<String>) -> Element {
 
             if let Some(message) = sync_status_message {
                 div { class: "pointer-events-none fixed inset-x-0 bottom-0 z-50",
-                    div { class: "pointer-events-auto flex w-full min-w-0 items-center gap-2 border-y border-info/30 bg-base-100/95 px-4 py-2 text-sm text-info shadow-lg backdrop-blur",
+                    div {
+                        class: "pointer-events-auto flex w-full min-w-0 items-center gap-2 border-y border-info/30 bg-base-100/95 px-4 py-2 text-sm text-info shadow-lg backdrop-blur",
+                        style: "padding-bottom: calc(0.5rem + env(safe-area-inset-bottom))",
                         span { class: "loading loading-spinner loading-xs" }
                         span { class: "truncate", "{message}" }
                     }
@@ -3885,10 +3031,9 @@ fn MailMessageHtmlBody(
     message_id: String,
     mut remote_images_loaded_messages: Signal<Vec<String>>,
 ) -> Element {
-    let has_remote_images = mail_html_has_blocked_remote_images(&body);
-    let remote_images_loaded =
-        mail_remote_images_loaded(&remote_images_loaded_messages(), &message_id);
-    let display_body = mail_body_html_for_display(&body, remote_images_loaded);
+    let has_remote_images = body.contains("data-uc-remote-src=");
+    let remote_images_loaded = remote_images_loaded_messages.read().contains(&message_id);
+    let display_body = message_html(&body, remote_images_loaded).unwrap_or_else(|| body.clone());
 
     rsx! {
         if has_remote_images && !remote_images_loaded {
@@ -4111,23 +3256,6 @@ fn folder_depth(folder: &MailFolderResponse) -> usize {
         .unwrap_or(0)
 }
 
-fn append_unique_messages(
-    mut current: Vec<MailMessageSummaryResponse>,
-    incoming: Vec<MailMessageSummaryResponse>,
-) -> Vec<MailMessageSummaryResponse> {
-    for message in incoming {
-        if let Some(existing) = current
-            .iter_mut()
-            .find(|existing| existing.id == message.id)
-        {
-            *existing = message;
-        } else {
-            current.push(message);
-        }
-    }
-    current
-}
-
 fn sync_interval_minutes_value(seconds: u64) -> String {
     seconds.div_ceil(60).to_string()
 }
@@ -4177,78 +3305,6 @@ fn account_sync_error_notice(result: &MailAccountSyncResponse) -> Option<String>
     ))
 }
 
-fn nonempty_string(value: String) -> Option<String> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
-}
-
-fn mail_editor_detail_string(detail: &wasm_bindgen::JsValue, key: &str) -> String {
-    js_sys::Reflect::get(detail, &wasm_bindgen::JsValue::from_str(key))
-        .ok()
-        .and_then(|value| value.as_string())
-        .unwrap_or_default()
-}
-
-fn run_mail_editor_command(action: &str) {
-    let editor_id = serde_json::to_string(MAIL_COMPOSE_EDITOR_ID)
-        .unwrap_or_else(|_| "\"mail-compose-editor\"".to_string());
-    let action = serde_json::to_string(action).unwrap_or_else(|_| "\"\"".to_string());
-    let _ = js_sys::eval(&format!(
-        "window.UncloudMailEditor && window.UncloudMailEditor.command({editor_id}, {action});"
-    ));
-}
-
-fn click_compose_attachment_input() {
-    if let Some(input) = web_sys::window()
-        .and_then(|w| w.document())
-        .and_then(|d| d.get_element_by_id(MAIL_COMPOSE_ATTACHMENT_INPUT_ID))
-        .and_then(|e| e.dyn_into::<HtmlInputElement>().ok())
-    {
-        input.click();
-    }
-}
-
-fn reset_compose_attachment_input() {
-    if let Some(input) = web_sys::window()
-        .and_then(|w| w.document())
-        .and_then(|d| d.get_element_by_id(MAIL_COMPOSE_ATTACHMENT_INPUT_ID))
-        .and_then(|e| e.dyn_into::<HtmlInputElement>().ok())
-    {
-        input.set_value("");
-    }
-}
-
-fn bump_compose_editor_key(compose_editor_key: &mut Signal<u64>) {
-    let next = compose_editor_key.peek().saturating_add(1);
-    compose_editor_key.set(next);
-}
-
-fn upsert_draft(
-    mut current: Vec<MailDraftResponse>,
-    incoming: MailDraftResponse,
-) -> Vec<MailDraftResponse> {
-    if let Some(existing) = current.iter_mut().find(|draft| draft.id == incoming.id) {
-        *existing = incoming;
-    } else {
-        current.push(incoming);
-    }
-    current.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-    current
-}
-
-fn compose_title(mode: MailComposeMode) -> &'static str {
-    match mode {
-        MailComposeMode::New => "Compose",
-        MailComposeMode::Reply => "Reply",
-        MailComposeMode::ReplyAll => "Reply all",
-        MailComposeMode::Forward => "Forward",
-    }
-}
-
 fn draft_subject_label(draft: &MailDraftResponse) -> String {
     draft
         .subject
@@ -4256,321 +3312,6 @@ fn draft_subject_label(draft: &MailDraftResponse) -> String {
         .is_empty()
         .then(|| "(no subject)".to_string())
         .unwrap_or_else(|| draft.subject.clone())
-}
-
-fn compose_address_line(addresses: &[MailAddressDto]) -> String {
-    addresses
-        .iter()
-        .map(format_mail_address)
-        .filter(|value| !value.trim().is_empty())
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-fn mail_own_addresses(
-    account: Option<&MailAccountResponse>,
-    identities: &[MailIdentityResponse],
-) -> Vec<String> {
-    let mut out = Vec::new();
-    if let Some(account) = account {
-        push_unique_address_key(&mut out, &account.email_address);
-    }
-    for identity in identities {
-        push_unique_address_key(&mut out, &identity.email_address);
-    }
-    out
-}
-
-fn default_mail_identity_id(identities: &[MailIdentityResponse]) -> String {
-    identities
-        .iter()
-        .find(|identity| identity.is_default)
-        .or_else(|| identities.first())
-        .map(|identity| identity.id.clone())
-        .unwrap_or_default()
-}
-
-fn default_mail_identity_id_for_account(
-    identities: &[MailIdentityResponse],
-    account_id: &str,
-) -> String {
-    identities
-        .iter()
-        .find(|identity| identity.account_id == account_id && identity.is_default)
-        .or_else(|| {
-            identities
-                .iter()
-                .find(|identity| identity.account_id == account_id)
-        })
-        .map(|identity| identity.id.clone())
-        .unwrap_or_default()
-}
-
-fn push_unique_address_key(out: &mut Vec<String>, address: &str) {
-    let key = address_key(address);
-    if !key.is_empty() && !out.iter().any(|existing| existing == &key) {
-        out.push(key);
-    }
-}
-
-fn address_key(address: &str) -> String {
-    address.trim().to_ascii_lowercase()
-}
-
-fn reply_all_recipients(
-    message: &MailMessageSummaryResponse,
-    own_addresses: &[String],
-) -> (Vec<MailAddressDto>, Vec<MailAddressDto>) {
-    let mut to = Vec::new();
-    let mut cc = Vec::new();
-    for address in &message.from {
-        push_reply_recipient(&mut to, &cc, own_addresses, address);
-    }
-    if to.is_empty() {
-        for address in &message.to {
-            push_reply_recipient(&mut to, &cc, own_addresses, address);
-        }
-    } else {
-        for address in &message.to {
-            push_reply_recipient(&mut cc, &to, own_addresses, address);
-        }
-    }
-    for address in &message.cc {
-        push_reply_recipient(&mut cc, &to, own_addresses, address);
-    }
-    (to, cc)
-}
-
-fn push_reply_recipient(
-    target: &mut Vec<MailAddressDto>,
-    other: &[MailAddressDto],
-    own_addresses: &[String],
-    address: &MailAddressDto,
-) {
-    let key = address_key(&address.address);
-    if key.is_empty()
-        || own_addresses.iter().any(|own| own == &key)
-        || target
-            .iter()
-            .any(|existing| address_key(&existing.address) == key)
-        || other
-            .iter()
-            .any(|existing| address_key(&existing.address) == key)
-    {
-        return;
-    }
-    target.push(address.clone());
-}
-
-fn reply_subject(subject: &str) -> String {
-    let trimmed = subject.trim();
-    if trimmed
-        .get(..3)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("re:"))
-    {
-        trimmed.to_string()
-    } else {
-        format!("Re: {trimmed}")
-    }
-}
-
-fn forward_subject(subject: &str) -> String {
-    let trimmed = subject.trim();
-    if trimmed
-        .get(..4)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("fwd:"))
-        || trimmed
-            .get(..3)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("fw:"))
-    {
-        trimmed.to_string()
-    } else {
-        format!("Fwd: {trimmed}")
-    }
-}
-
-fn reply_references(message: &MailMessageSummaryResponse) -> Vec<String> {
-    let mut references = message.references.clone();
-    if references.is_empty() {
-        if let Some(in_reply_to) = message
-            .in_reply_to
-            .as_ref()
-            .map(|value| value.trim())
-            .filter(|value| !value.is_empty())
-        {
-            references.push(in_reply_to.to_string());
-        }
-    }
-    if let Some(message_id) = message
-        .message_id
-        .as_ref()
-        .map(|value| value.trim())
-        .filter(|value| !value.is_empty())
-    {
-        if !references.iter().any(|value| value == message_id) {
-            references.push(message_id.to_string());
-        }
-    }
-    references
-}
-
-fn reply_body(row: &MailMessageDetailResponse) -> String {
-    let source = plain_reply_source(row);
-    let quoted = quote_plain_text(&source);
-    let date = short_date(
-        row.message
-            .internal_date
-            .as_deref()
-            .or(row.message.date.as_deref()),
-    );
-    let sender = message_sender(&row.message);
-    format!("\n\nOn {date}, {sender} wrote:\n{quoted}")
-}
-
-fn reply_body_html(row: &MailMessageDetailResponse) -> String {
-    let date = escape_html(&short_date(
-        row.message
-            .internal_date
-            .as_deref()
-            .or(row.message.date.as_deref()),
-    ));
-    let sender = escape_html(&message_sender(&row.message));
-    format!(
-        "<p></p><p>On {date}, {sender} wrote:</p><blockquote>{}</blockquote>",
-        html_reply_source(row)
-    )
-}
-
-fn forward_body(row: &MailMessageDetailResponse) -> String {
-    let source = plain_reply_source(row);
-    let mut out = String::from("\n\n---------- Forwarded message ---------\n");
-    out.push_str(&format!("From: {}\n", message_sender(&row.message)));
-    out.push_str(&format!(
-        "Date: {}\n",
-        short_date(
-            row.message
-                .internal_date
-                .as_deref()
-                .or(row.message.date.as_deref())
-        )
-    ));
-    out.push_str(&format!("Subject: {}\n", message_subject(&row.message)));
-    out.push_str(&format!("To: {}\n\n", message_recipients(&row.message)));
-    out.push_str(&source);
-    out
-}
-
-fn forward_body_html(row: &MailMessageDetailResponse) -> String {
-    let source = html_reply_source(row);
-    let date = escape_html(&short_date(
-        row.message
-            .internal_date
-            .as_deref()
-            .or(row.message.date.as_deref()),
-    ));
-    let sender = escape_html(&message_sender(&row.message));
-    let subject = escape_html(&message_subject(&row.message));
-    let recipients = escape_html(&message_recipients(&row.message));
-    format!(
-        concat!(
-            "<p></p>",
-            "<p>---------- Forwarded message ---------</p>",
-            "<p><strong>From:</strong> {sender}<br>",
-            "<strong>Date:</strong> {date}<br>",
-            "<strong>Subject:</strong> {subject}<br>",
-            "<strong>To:</strong> {recipients}</p>",
-            "{source}",
-        ),
-        sender = sender,
-        date = date,
-        subject = subject,
-        recipients = recipients,
-        source = source,
-    )
-}
-
-fn plain_reply_source(row: &MailMessageDetailResponse) -> String {
-    row.body_text
-        .as_ref()
-        .filter(|value| !value.trim().is_empty())
-        .cloned()
-        .or_else(|| row.message.snippet.clone())
-        .unwrap_or_default()
-}
-
-fn html_reply_source(row: &MailMessageDetailResponse) -> String {
-    row.body_html
-        .as_ref()
-        .filter(|value| !value.trim().is_empty())
-        .cloned()
-        .unwrap_or_else(|| plain_text_to_html(&plain_reply_source(row)))
-}
-
-fn plain_text_to_html(input: &str) -> String {
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    trimmed
-        .split("\n\n")
-        .map(|part| {
-            let lines = part
-                .lines()
-                .map(escape_html)
-                .collect::<Vec<_>>()
-                .join("<br>");
-            format!("<p>{lines}</p>")
-        })
-        .collect::<Vec<_>>()
-        .join("")
-}
-
-fn escape_html(input: &str) -> String {
-    input
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
-}
-
-fn quote_plain_text(input: &str) -> String {
-    if input.trim().is_empty() {
-        return ">".to_string();
-    }
-    input
-        .lines()
-        .map(|line| {
-            if line.is_empty() {
-                ">".to_string()
-            } else {
-                format!("> {line}")
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn message_subject(message: &MailMessageSummaryResponse) -> String {
-    message
-        .subject
-        .as_ref()
-        .filter(|s| !s.trim().is_empty())
-        .cloned()
-        .unwrap_or_else(|| "(no subject)".to_string())
-}
-
-fn mail_identity_label(identity: &MailIdentityResponse) -> String {
-    format!("{} <{}>", identity.display_name, identity.email_address)
-}
-
-fn sent_copy_status_label(status: MailSentCopyStatus) -> &'static str {
-    match status {
-        MailSentCopyStatus::ProviderSaved => "provider saved Sent copy",
-        MailSentCopyStatus::Appended => "Sent copy appended",
-        MailSentCopyStatus::SkippedNoSentFolder => "no Sent folder configured",
-        MailSentCopyStatus::Failed => "Sent copy failed",
-    }
 }
 
 fn mail_attachment_name(attachment: &MailAttachmentResponse) -> String {
@@ -4601,85 +3342,6 @@ fn mail_attachment_meta(attachment: &MailAttachmentResponse) -> String {
     }
 }
 
-fn mail_draft_attachment_meta(attachment: &MailDraftAttachmentResponse) -> String {
-    let mut parts = vec![uncloud_common::validation::format_bytes(
-        attachment.size_bytes as i64,
-    )];
-    if !attachment.content_type.trim().is_empty() {
-        parts.push(attachment.content_type.clone());
-    }
-    parts.join(" | ")
-}
-
-fn mail_html_has_blocked_remote_images(body: &str) -> bool {
-    body.contains("data-uc-remote-src=")
-}
-
-fn mail_remote_images_loaded(message_ids: &[String], message_id: &str) -> bool {
-    message_ids.iter().any(|id| id == message_id)
-}
-
-fn mail_body_html_for_display(body: &str, load_remote_images: bool) -> String {
-    if load_remote_images {
-        body.replace("data-uc-remote-src=", "src=")
-    } else {
-        body.to_string()
-    }
-}
-
-fn mail_folders_pane_class(active: MailMobilePane) -> &'static str {
-    match active {
-        MailMobilePane::Folders => {
-            "flex h-[calc(100vh-12rem)] min-h-[24rem] flex-col border border-base-300 bg-base-100 lg:h-auto lg:min-h-0"
-        }
-        _ => {
-            "hidden h-[calc(100vh-12rem)] min-h-[24rem] flex-col border border-base-300 bg-base-100 lg:flex lg:h-auto lg:min-h-0"
-        }
-    }
-}
-
-fn mail_messages_pane_class(active: MailMobilePane) -> &'static str {
-    match active {
-        MailMobilePane::Messages => {
-            "flex h-[calc(100vh-12rem)] min-h-[24rem] flex-col border border-base-300 bg-base-100 lg:h-auto lg:min-h-0"
-        }
-        _ => {
-            "hidden h-[calc(100vh-12rem)] min-h-[24rem] flex-col border border-base-300 bg-base-100 lg:flex lg:h-auto lg:min-h-0"
-        }
-    }
-}
-
-fn mail_detail_pane_class(active: MailMobilePane) -> &'static str {
-    match active {
-        MailMobilePane::Detail => {
-            "flex h-[calc(100vh-12rem)] min-h-[24rem] flex-col border border-base-300 bg-base-100 lg:h-auto lg:min-h-0"
-        }
-        _ => {
-            "hidden h-[calc(100vh-12rem)] min-h-[24rem] flex-col border border-base-300 bg-base-100 lg:flex lg:h-auto lg:min-h-0"
-        }
-    }
-}
-
-fn message_sender(message: &MailMessageSummaryResponse) -> String {
-    message
-        .from
-        .first()
-        .map(format_mail_address)
-        .unwrap_or_else(|| "Unknown sender".to_string())
-}
-
-fn message_recipients(message: &MailMessageSummaryResponse) -> String {
-    if message.to.is_empty() {
-        return "Undisclosed recipients".to_string();
-    }
-    message
-        .to
-        .iter()
-        .map(format_mail_address)
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
 fn message_has_flag(message: &MailMessageSummaryResponse, flag: &str) -> bool {
     message.flags.iter().any(|value| {
         value
@@ -4687,65 +3349,6 @@ fn message_has_flag(message: &MailMessageSummaryResponse, flag: &str) -> bool {
             .trim_start_matches('\\')
             .eq_ignore_ascii_case(flag.trim_start_matches('\\'))
     })
-}
-
-fn message_id_selected(selected: &[String], id: &str) -> bool {
-    selected.iter().any(|value| value == id)
-}
-
-fn toggle_message_id(mut selected: Vec<String>, id: &str) -> Vec<String> {
-    if let Some(index) = selected.iter().position(|value| value == id) {
-        selected.remove(index);
-    } else {
-        selected.push(id.to_string());
-    }
-    selected
-}
-
-fn loaded_message_ids(messages: &[MailMessageSummaryResponse]) -> Vec<String> {
-    messages.iter().map(|message| message.id.clone()).collect()
-}
-
-/// Keep a multi-select intact across a bulk action, dropping only the ids whose
-/// messages left the folder (archive/trash). Read/unread leave every message in
-/// place, so the whole selection survives; archive/trash that partially fails
-/// keeps the still-present rows selected for a follow-up action.
-fn retain_loaded_selection(
-    selected: Vec<String>,
-    messages: &[MailMessageSummaryResponse],
-) -> Vec<String> {
-    selected
-        .into_iter()
-        .filter(|id| messages.iter().any(|message| &message.id == id))
-        .collect()
-}
-
-fn replace_messages(
-    mut current: Vec<MailMessageSummaryResponse>,
-    updated: Vec<MailMessageSummaryResponse>,
-) -> Vec<MailMessageSummaryResponse> {
-    for row in updated {
-        if let Some(existing) = current.iter_mut().find(|message| message.id == row.id) {
-            *existing = row;
-        }
-    }
-    current
-}
-
-fn remove_messages(
-    current: Vec<MailMessageSummaryResponse>,
-    removed: &[String],
-) -> Vec<MailMessageSummaryResponse> {
-    current
-        .into_iter()
-        .filter(|message| !message_id_selected(removed, &message.id))
-        .collect()
-}
-
-fn mark_messages_read(
-    messages: Vec<MailMessageSummaryResponse>,
-) -> Vec<MailMessageSummaryResponse> {
-    messages.into_iter().map(mark_message_read).collect()
 }
 
 fn mark_message_read(mut message: MailMessageSummaryResponse) -> MailMessageSummaryResponse {
@@ -4768,39 +3371,57 @@ fn bulk_action_success_label(action: MailMessageMutationAction, count: usize) ->
     }
 }
 
-fn parse_compose_addresses(input: &str) -> Vec<MailAddressDto> {
-    input
-        .split([',', ';', '\n'])
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(|address| MailAddressDto {
-            name: None,
-            address: address.to_string(),
-        })
-        .collect()
-}
-
-fn format_mail_address(address: &MailAddressDto) -> String {
-    let email = address.address.trim();
-    match address.name.as_deref().map(str::trim) {
-        Some(name) if !name.is_empty() && !name.eq_ignore_ascii_case(email) => {
-            format!("{name} <{email}>")
+/// The server has already removed scripts. This works on parsed HTML, because
+/// a search and replace would also change the text of the message.
+fn message_html(body: &str, load_remote_images: bool) -> Option<String> {
+    let document = web_sys::DomParser::new()
+        .ok()?
+        .parse_from_string(body, web_sys::SupportedType::TextHtml)
+        .ok()?;
+    let each = |selector: &str, change: &dyn Fn(web_sys::Element) -> Option<()>| {
+        let found = document.query_selector_all(selector).ok()?;
+        for i in 0..found.length() {
+            if let Some(element) = found.get(i).and_then(|node| node.dyn_into().ok()) {
+                let _ = change(element);
+            }
         }
-        _ => email.to_string(),
+        Some(())
+    };
+    each("a[href]", &|link| {
+        link.set_attribute("target", "_blank").ok()?;
+        link.set_attribute("rel", "noopener noreferrer").ok()
+    })?;
+    if load_remote_images {
+        each("img[data-uc-remote-src]", &|image| {
+            let source = image.get_attribute("data-uc-remote-src")?;
+            image.set_attribute("src", &source).ok()
+        })?;
     }
+    // Pictures inside the message come from the server, which the desktop and
+    // Android apps reach at another address and with a token.
+    each("img[src^='/api/']", &|image| {
+        let source = image.get_attribute("src")?;
+        let path = source.strip_prefix("/api")?;
+        image
+            .set_attribute("src", &api::authenticated_media_url(path))
+            .ok()
+    })?;
+    Some(document.body()?.inner_html())
 }
 
-fn short_date(value: Option<&str>) -> String {
-    let Some(value) = value else {
-        return String::new();
-    };
-    value
-        .replace('T', " ")
-        .split('.')
-        .next()
-        .unwrap_or(value)
-        .trim_end_matches('Z')
-        .chars()
-        .take(16)
-        .collect()
+fn message_date(message: &MailMessageSummaryResponse) -> String {
+    message
+        .internal_date
+        .as_deref()
+        .or(message.date.as_deref())
+        .map(local_time::date_time)
+        .unwrap_or_default()
+}
+
+fn pane_class(pane: MailMobilePane, active: MailMobilePane) -> &'static str {
+    if pane == active {
+        "flex uc-mail-pane min-w-0 flex-col border border-base-300 bg-base-100"
+    } else {
+        "hidden uc-mail-pane min-w-0 flex-col border border-base-300 bg-base-100 lg:flex"
+    }
 }

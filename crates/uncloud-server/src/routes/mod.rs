@@ -590,6 +590,10 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             post(mail::upload_draft_attachment),
         )
         .route(
+            "/mail/drafts/{id}/source-attachments",
+            post(mail::copy_source_attachments),
+        )
+        .route(
             "/mail/drafts/{draft_id}/attachments/{attachment_id}",
             delete(mail::delete_draft_attachment),
         )
