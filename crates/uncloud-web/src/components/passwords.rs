@@ -142,7 +142,7 @@ fn UnsavedVault() -> Element {
             },
         )
     };
-    if session.read().saving {
+    if session.read().active_save.is_some() {
         return rsx! {
             div { class: "alert alert-info", "Vault locked. Saving changes…" }
         };
@@ -1101,7 +1101,7 @@ fn VaultBrowser() -> Element {
     let file_name = open_vault.file_name.clone();
     let dirty = open_vault.is_dirty();
     let converted_from = open_vault.converted_from.clone();
-    let saving = current.saving;
+    let saving = current.active_save.is_some();
     let save_error = current.save_error.clone();
     // The entry may be gone after a deletion.
     let shown_entry = selected_entry().filter(|id| open_vault.db.entry(*id).is_some());

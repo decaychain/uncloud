@@ -106,7 +106,8 @@ pub struct VaultSession {
     /// The vault is hidden until the master password is entered again. Only a
     /// vault whose changes could not be saved stays in memory like this.
     pub locked: bool,
-    pub saving: bool,
+    /// Sign-out can cancel an active save even when another task started it.
+    pub active_save: Option<futures::future::AbortHandle>,
     pub save_error: Option<VaultSaveError>,
     /// The signed-in user the vault belongs to.
     pub owner: Option<String>,

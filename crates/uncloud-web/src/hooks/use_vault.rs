@@ -4,6 +4,7 @@
 use std::rc::Rc;
 
 use dioxus::prelude::*;
+use futures::future::{select, AbortHandle, Abortable, Either};
 use gloo_timers::future::TimeoutFuture;
 use uncloud_common::{AddRecentVaultRequest, FileResponse, RecentVaultEntry};
 use wasm_bindgen::closure::Closure;
@@ -15,6 +16,8 @@ use crate::vault;
 
 /// How long an unlocked vault may sit unused before it is locked.
 const IDLE_LOCK_MINUTES: i64 = 5;
+/// Total grace period before continuing account sign-out, regardless of size.
+const SIGN_OUT_SAVE_MS: u32 = 5_000;
 /// How long the server may take to answer, on top of the time for sending.
 const RESPONSE_TIMEOUT_MS: u32 = 15_000;
 /// Slowest connection (about 0.5 Mbit/s) a save still has to work on. Browsers
@@ -151,8 +154,8 @@ pub async fn save(
 ) -> Result<(), VaultSaveError> {
     // A lock can arrive during an explicit save. Join it without retrying
     // a timed-out request or a conflict. Only newer edits need another save.
-    if session.peek().saving {
-        while session.peek().saving {
+    if session.peek().active_save.is_some() {
+        while session.peek().active_save.is_some() {
             TimeoutFuture::new(100).await;
         }
         if let Some(error) = session.peek().save_error.clone() {
@@ -162,16 +165,23 @@ pub async fn save(
     if !session.peek().is_dirty() {
         return Ok(());
     }
+    let (handle, registration) = AbortHandle::new_pair();
     {
         let mut session = session.write();
-        session.saving = true;
+        session.active_save = Some(handle);
         session.save_error = None;
     }
-    let_page_paint().await;
-
-    let result = upload_current(session, mode).await;
+    let upload = async {
+        let_page_paint().await;
+        upload_current(session, mode).await
+    };
+    // Sign-out already recorded the failure on cancellation. A late task
+    // must not write into a session that may now belong to another user.
+    let result = Abortable::new(upload, registration)
+        .await
+        .map_err(|_| sign_out_timeout())?;
     let mut session = session.write();
-    session.saving = false;
+    session.active_save = None;
     session.save_error = result.clone().err();
     if session.locked && !session.is_dirty() {
         session.clear();
@@ -179,20 +189,25 @@ pub async fn save(
     result
 }
 
-/// Runs a request and aborts it when it takes longer than `timeout_ms`.
+// Dropping the Rust future alone does not stop a browser fetch.
+struct AbortOnDrop(web_sys::AbortController);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Abort a request both on its own timeout and on cancellation by sign-out.
 async fn with_timeout<T, F: std::future::Future<Output = T>>(
     timeout_ms: u32,
     request: impl FnOnce(web_sys::AbortSignal) -> F,
 ) -> Option<T> {
-    use futures::future::{select, Either};
-    let controller = web_sys::AbortController::new().ok()?;
-    let request = request(controller.signal());
+    let controller = AbortOnDrop(web_sys::AbortController::new().ok()?);
+    let request = request(controller.0.signal());
     match select(Box::pin(request), TimeoutFuture::new(timeout_ms)).await {
         Either::Left((result, _)) => Some(result),
-        Either::Right(_) => {
-            controller.abort();
-            None
-        }
+        Either::Right(_) => None,
     }
 }
 
@@ -341,9 +356,29 @@ pub async fn save_copy(mut session: Signal<VaultSession>) -> Result<(), String> 
     Ok(())
 }
 
-/// Hide the vault before any network wait. Sign-out needs the current
-/// credentials until the bounded save finishes. Idle locking runs at the root.
-pub async fn lock_and_save(mut session: Signal<VaultSession>) {
+fn sign_out_timeout() -> VaultSaveError {
+    VaultSaveError::Failed(
+        "Saving timed out during sign-out. Your changes are still in this tab.".into(),
+    )
+}
+
+/// Bound the entire operation, including joining another save, checking an
+/// unconfirmed upload and any retry. Keep the locked vault for recovery.
+pub async fn lock_for_sign_out(mut session: Signal<VaultSession>) {
+    let save = Box::pin(lock_and_save(session));
+    if let Either::Right((_, pending)) = select(save, TimeoutFuture::new(SIGN_OUT_SAVE_MS)).await {
+        drop(pending);
+        let mut session = session.write();
+        if let Some(handle) = session.active_save.take() {
+            handle.abort();
+        }
+        if session.is_dirty() {
+            session.save_error = Some(sign_out_timeout());
+        }
+    }
+}
+
+async fn lock_and_save(mut session: Signal<VaultSession>) {
     session.write().lock();
     let _ = save(session, SaveMode::Checked).await;
 }

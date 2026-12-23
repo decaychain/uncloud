@@ -1,5 +1,5 @@
 import { test, expect, Page, APIRequestContext } from "@playwright/test";
-import { randomUUID } from "crypto";
+import { randomBytes, randomUUID } from "crypto";
 import { readFileSync } from "fs";
 import path from "path";
 
@@ -263,24 +263,44 @@ test.describe("Passwords", () => {
     await expect(page.getByRole("button", { name: /Added later/ })).toBeVisible();
   });
 
-  test("sign-out locks immediately and joins an in-flight save", async ({ page }) => {
-    await page.clock.install();
-    await page.context().clearCookies();
-    await page.goto("/login");
-    await signIn(page);
-    await createVault(page);
-    await addEntry(page, { Title: "In progress" });
-    let requests = 0;
-    await page.route("**/content?expected_checksum=*", () => { requests++; });
-    await page.getByRole("button", { name: "Save", exact: true }).click();
-    await expect.poll(() => requests).toBe(1);
-    await page.locator(".navbar .dropdown-end [tabindex]").first().click();
-    await page.getByText("Sign out", { exact: true }).last().click();
-    await expect(page.getByText("Vault locked. Saving changes…")).toBeVisible();
-    await page.clock.fastForward(16000);
-    await page.waitForURL(/\/login/, { timeout: 5000 });
-    expect(requests).toBe(1);
-  });
+  for (const inFlight of [true, false]) {
+    const scenario = inFlight ? "already in progress" : "started at sign-out";
+    test(`sign-out bounds a stalled large save ${scenario}`, async ({ page }) => {
+      await page.clock.install();
+      await page.context().clearCookies();
+      await page.goto("/login");
+      await signIn(page);
+      await createVault(page);
+      await addEntry(page, {
+        Title: "In progress",
+        Notes: randomBytes(1_500_000).toString("base64"),
+      });
+      let requests = 0;
+      await page.route("**/content?expected_checksum=*", () => { requests++; });
+      if (inFlight) {
+        await page.getByRole("button", { name: "Save", exact: true }).click();
+        await expect.poll(() => requests).toBe(1);
+      }
+      await page.locator(".navbar .dropdown-end [tabindex]").first().click();
+      await page.getByText("Sign out", { exact: true }).last().click();
+      await expect(page.getByText("Vault locked. Saving changes…")).toBeVisible();
+      await expect.poll(() => requests).toBe(1);
+      await page.clock.fastForward(5100);
+      await page.waitForURL(/\/login/, { timeout: 5000 });
+      expect(requests).toBe(1);
+      expect((await page.request.get("/api/files")).status()).toBe(401);
+
+      // Stay in the same tab so the locked, unsaved vault can be recovered.
+      await page.unroute("**/content?expected_checksum=*");
+      await signIn(page);
+      await page.locator('a[href="/passwords"]:visible').first().click();
+      await expect(page.getByText(/Saving timed out during sign-out/)).toBeVisible();
+      await page.getByPlaceholder("Master password", { exact: true }).fill(MASTER);
+      await page.getByRole("button", { name: "Unlock", exact: true }).click();
+      await expect(page.getByRole("button", { name: /In progress/ })).toBeVisible();
+      await save(page);
+    });
+  }
 
   test("signing out saves the open vault", async ({ page }) => {
     // Its own session: signing out ends it, and the other tests share theirs.
