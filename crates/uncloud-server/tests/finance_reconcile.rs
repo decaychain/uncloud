@@ -277,3 +277,26 @@ async fn deleting_the_adjustment_removes_the_balance_check() {
 
     app.cleanup().await;
 }
+
+#[tokio::test]
+async fn archived_accounts_refuse_reconciliation() {
+    let app = TestApp::new().await;
+    app.register_and_login("bob").await;
+    let id = create_account(&app, 0).await;
+    let path = format!("/api/finance/accounts/{id}");
+    app.server
+        .put(&path)
+        .json(&serde_json::json!({"archived":true}))
+        .await
+        .assert_status_ok();
+    for action in ["preview", "apply"] {
+        app.server
+            .post(&format!("{path}/reconcile/{action}"))
+            .json(&serde_json::json!({"on_date":"2026-05-01","actual_balance_minor":10500}))
+            .await
+            .assert_status(axum::http::StatusCode::BAD_REQUEST);
+    }
+    let snapshots: Vec<Value> = app.server.get(&format!("{path}/snapshots")).await.json();
+    assert!(snapshots.is_empty());
+    app.cleanup().await;
+}

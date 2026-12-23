@@ -2339,6 +2339,7 @@ pub async fn reconcile_preview(
     require_finance(&state, &user)?;
     let account_oid = parse_oid(&id, "account id")?;
     let account = find_account(&state, user.id, account_oid).await?;
+    require_active(&account)?;
     let on_date = parse_iso_date(&req.on_date)?;
 
     let txn_sum = sum_transactions_through(&state, user.id, account.id, on_date, None).await?;
@@ -2361,6 +2362,7 @@ pub async fn reconcile_apply(
     require_finance(&state, &user)?;
     let account_oid = parse_oid(&id, "account id")?;
     let account = find_account(&state, user.id, account_oid).await?;
+    require_active(&account)?;
     let on_date = parse_iso_date(&req.on_date)?;
 
     let txn_sum = sum_transactions_through(&state, user.id, account.id, on_date, None).await?;
