@@ -140,8 +140,10 @@ Uncloud/
         app.rs                 ← App root, provides AuthState + ThemeState + PlayerState contexts
         router.rs              ← Dioxus Router (Home, Dashboard, Folder, Shares, Gallery,
                                  Music, Trash, Passwords, Tasks, Shopping, Settings)
+        finance_summary.rs     ← Category names and sums per currency
         local_time.rs          ← Dates in the user's time zone
         mail_text.rs           ← Mail logic without UI (addresses, replies, list merging)
+        money.rs               ← Reading and writing amounts
         vault.rs               ← KeePass vault logic without UI (open, edit, TOTP, generator)
         state.rs               ← AuthState, ThemeState, Section, FileBrowserState, ViewMode,
                                  PlayerState

@@ -4,7 +4,7 @@
 //! Deliberately primitive: DaisyUI tables + modal forms. Per-currency
 //! totals shown on Accounts. CSV import wired through the Transactions tab.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use dioxus::prelude::*;
 use uncloud_common::{
@@ -13,14 +13,23 @@ use uncloud_common::{
     CreateTransactionRequest, FinanceCategoryResponse, FinanceRuleRequest, FinanceRuleResponse,
     FinanceSettlementDetailResponse, FinanceSettlementResponse, ImportCsvResponse,
     ImportRunResponse, ImportSchemaResponse, ReconcilePreviewResponse, ReconcileRequest,
-    SettlementEntryResponse, TestRuleMatch, TestRuleRequest, TestRuleResponse, TransactionResponse,
-    UpdateAccountRequest, UpdateFinanceCategoryRequest, UpdateFinanceSettlementRequest,
-    UpdateTransactionRequest,
+    SettlementEntryResponse, TestRuleMatch, TestRuleRequest, TestRuleResponse,
+    TransactionListResponse, TransactionResponse, UpdateAccountRequest,
+    UpdateFinanceCategoryRequest, UpdateFinanceSettlementRequest, UpdateTransactionRequest,
 };
+use wasm_bindgen::JsCast;
 
+use crate::components::confirm_dialog::ConfirmDialog;
 use crate::components::icons::{IconChevronLeft, IconGripVertical, IconMoreVertical, IconPlus};
 use crate::components::scroll_sentinel::ScrollSentinel;
+use crate::finance_summary::{
+    category_children, category_effective_roots, category_has_children, category_label,
+    category_options, summarize, BreakdownRow, CurrencySummary,
+};
+use crate::hooks::use_drag_cleanup::{release_pointer, use_drag_cleanup};
 use crate::hooks::use_finance;
+use crate::local_time;
+use crate::money::{format_money, format_money_input, parse_money};
 use crate::router::Route;
 
 fn finance_shell(body: Element) -> Element {
@@ -79,122 +88,93 @@ pub fn FinanceRulesPage() -> Element {
     finance_shell(rsx! { RulesTab {} })
 }
 
-// ─────────────────────────────────────────────────────────────────────────
-// Money formatting
-// ─────────────────────────────────────────────────────────────────────────
+const DATE_PRESETS: [(&str, &str); 6] = [
+    ("this_month", "This month"),
+    ("last_month", "Last month"),
+    ("last_30_days", "Last 30 days"),
+    ("this_year", "This year"),
+    ("last_year", "Last year"),
+    ("all_time", "All time"),
+];
 
-/// Format minor units (cents) as "1234.56". Negative shows a leading minus.
-fn format_money(minor: i64, currency: &str) -> String {
-    let neg = minor < 0;
-    let abs = minor.unsigned_abs();
-    let major = abs / 100;
-    let cents = abs % 100;
-    if neg {
-        format!("-{}.{:02} {}", major, cents, currency)
-    } else {
-        format!("{}.{:02} {}", major, cents, currency)
-    }
-}
-
-fn format_money_input(minor: i64) -> String {
-    let neg = minor < 0;
-    let abs = minor.unsigned_abs();
-    let major = abs / 100;
-    let cents = abs % 100;
-    if neg {
-        format!("-{}.{:02}", major, cents)
-    } else {
-        format!("{}.{:02}", major, cents)
-    }
-}
-
-/// Parse "1234.56" / "1234,56" / "-1234" / "1234" into minor units.
-fn parse_money(input: &str) -> Result<i64, String> {
-    let s = input.trim().replace(',', ".");
-    if s.is_empty() {
-        return Err("Amount is required".into());
-    }
-    let (sign, body) = if let Some(rest) = s.strip_prefix('-') {
-        (-1i64, rest)
-    } else if let Some(rest) = s.strip_prefix('+') {
-        (1i64, rest)
-    } else {
-        (1i64, s.as_str())
-    };
-    let (major_str, cents_str) = match body.split_once('.') {
-        Some((m, c)) => (m, c),
-        None => (body, "00"),
-    };
-    let major: i64 = major_str
-        .parse()
-        .map_err(|_| "Invalid amount".to_string())?;
-    let cents_padded = if cents_str.len() == 1 {
-        format!("{}0", cents_str)
-    } else if cents_str.len() >= 2 {
-        cents_str[..2].to_string()
-    } else {
-        "00".to_string()
-    };
-    let cents: i64 = cents_padded
-        .parse()
-        .map_err(|_| "Invalid amount".to_string())?;
-    Ok(sign * (major * 100 + cents))
-}
-
-fn today_iso() -> String {
-    js_sys::Date::new_0()
-        .to_iso_string()
-        .as_string()
-        .unwrap_or_default()
-        .split('T')
-        .next()
-        .unwrap_or("")
-        .to_string()
-}
-
-fn ymd(y: i32, m_zero_based: u32, d: u32) -> String {
-    format!("{:04}-{:02}-{:02}", y, m_zero_based + 1, d)
-}
-
-fn last_day_of_month(year: i32, m_zero_based: u32) -> u32 {
-    match m_zero_based {
-        0 | 2 | 4 | 6 | 7 | 9 | 11 => 31,
-        3 | 5 | 8 | 10 => 30,
-        1 => {
-            let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
-            if leap { 29 } else { 28 }
-        }
-        _ => 30,
-    }
-}
-
-/// Returns (from, to) ISO YYYY-MM-DD strings for the named preset.
-/// `""` means "no bound on that side" (used for "all time").
+/// `(from, to)` for a preset, empty for "no limit on that side".
 fn date_range_for_preset(preset: &str) -> (String, String) {
-    let d = js_sys::Date::new_0();
-    let y = d.get_full_year() as i32;
-    let m = d.get_month();
-    let day = d.get_date();
     match preset {
-        "this_month" => (ymd(y, m, 1), ymd(y, m, last_day_of_month(y, m))),
-        "last_month" => {
-            let (ly, lm) = if m == 0 { (y - 1, 11) } else { (y, m - 1) };
-            (ymd(ly, lm, 1), ymd(ly, lm, last_day_of_month(ly, lm)))
-        }
-        "this_year" => (ymd(y, 0, 1), ymd(y, 11, 31)),
-        "last_year" => (ymd(y - 1, 0, 1), ymd(y - 1, 11, 31)),
-        "last_30_days" => {
-            let now_ms = js_sys::Date::now();
-            let past = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(
-                now_ms - 30.0 * 86_400_000.0,
-            ));
-            let pf = past.to_iso_string().as_string().unwrap_or_default();
-            let from = pf.split('T').next().unwrap_or("").to_string();
-            (from, ymd(y, m, day))
-        }
+        "this_month" => local_time::month(0),
+        "last_month" => local_time::month(-1),
+        "this_year" => local_time::year(0),
+        "last_year" => local_time::year(-1),
+        "last_30_days" => (local_time::days_ago(29), local_time::today()),
         _ => (String::new(), String::new()),
     }
 }
+
+/// DaisyUI menus stay open as long as something inside has the focus.
+fn close_menu() {
+    let active = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.active_element());
+    if let Some(element) = active.and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok()) {
+        let _ = element.blur();
+    }
+}
+
+/// Numbers the requests of one kind, so an answer that a newer request has
+/// overtaken can be dropped.
+#[derive(Clone, Copy)]
+struct Latest(CopyValue<u32>);
+
+fn use_latest() -> Latest {
+    Latest(use_hook(|| CopyValue::new(0)))
+}
+
+impl Latest {
+    fn start(mut self) -> u32 {
+        *self.0.write() += 1;
+        *self.0.peek()
+    }
+
+    fn is(self, ticket: u32) -> bool {
+        *self.0.peek() == ticket
+    }
+}
+
+/// Balances by account id. An account whose balance failed to load is missing.
+async fn load_balances(accounts: &[AccountResponse]) -> HashMap<String, i64> {
+    let requests = accounts
+        .iter()
+        .map(|a| async move { (a.id.clone(), use_finance::account_balance(&a.id).await) });
+    futures::future::join_all(requests)
+        .await
+        .into_iter()
+        .filter_map(|(id, balance)| Some((id, balance.ok()?.balance_minor)))
+        .collect()
+}
+
+/// The loaded categories and those just created in a form. The loaded ones can
+/// arrive while the form is already open.
+fn with_created(
+    categories: &[FinanceCategoryResponse],
+    created: &[FinanceCategoryResponse],
+) -> Vec<FinanceCategoryResponse> {
+    let mut all = categories.to_vec();
+    for category in created {
+        if !all.iter().any(|c| c.id == category.id) {
+            all.push(category.clone());
+        }
+    }
+    all
+}
+
+fn balance_text(balances: &HashMap<String, i64>, account: &AccountResponse) -> String {
+    match balances.get(&account.id) {
+        Some(balance) => format_money(*balance, &account.currency),
+        None => "\u{2014}".into(),
+    }
+}
+
+/// What to delete: its id and how to name it in the question.
+type DeleteTarget = Signal<Option<(String, String)>>;
 
 // ─────────────────────────────────────────────────────────────────────────
 // Accounts tab
@@ -209,23 +189,32 @@ fn AccountsTab() -> Element {
     let mut refresh = use_signal(|| 0u32);
     let mut show_create = use_signal(|| false);
     let mut edit_target: Signal<Option<AccountResponse>> = use_signal(|| None);
+    let mut delete_target: DeleteTarget = use_signal(|| None);
+    let latest = use_latest();
     let mut reconcile_target: Signal<Option<AccountResponse>> = use_signal(|| None);
 
     use_effect(move || {
         let _ = refresh();
+        let ticket = latest.start();
         spawn(async move {
             loading.set(true);
-            match use_finance::list_accounts().await {
+            let result = match use_finance::list_accounts().await {
                 Ok(list) => {
-                    let mut b = HashMap::new();
-                    for a in &list {
-                        if let Ok(bal) = use_finance::account_balance(&a.id).await {
-                            b.insert(a.id.clone(), bal.balance_minor);
-                        }
-                    }
-                    balances.set(b);
+                    let balances = load_balances(&list).await;
+                    Ok((list, balances))
+                }
+                Err(e) => Err(e),
+            };
+            if !latest.is(ticket) {
+                return;
+            }
+            match result {
+                Ok((list, loaded)) => {
+                    error.set((loaded.len() < list.len()).then(|| {
+                        "Some balances could not be loaded, so the totals are incomplete".into()
+                    }));
+                    balances.set(loaded);
                     accounts.set(list);
-                    error.set(None);
                 }
                 Err(e) => error.set(Some(e)),
             }
@@ -233,21 +222,13 @@ fn AccountsTab() -> Element {
         });
     });
 
-    // Per-currency totals across non-archived accounts
-    let totals: HashMap<String, i64> = {
-        let mut t: HashMap<String, i64> = HashMap::new();
-        for a in accounts().iter() {
-            if a.archived_at.is_some() {
-                continue;
-            }
-            let bal = balances()
-                .get(&a.id)
-                .copied()
-                .unwrap_or(a.opening_balance_minor);
-            *t.entry(a.currency.clone()).or_insert(0) += bal;
+    // Alphabetical, so the totals keep their places when the page reloads.
+    let mut totals: BTreeMap<String, i64> = BTreeMap::new();
+    for a in accounts().iter().filter(|a| a.archived_at.is_none()) {
+        if let Some(balance) = balances().get(&a.id) {
+            *totals.entry(a.currency.clone()).or_default() += balance;
         }
-        t
-    };
+    }
 
     rsx! {
         div { class: "flex justify-between items-center mb-4",
@@ -290,9 +271,9 @@ fn AccountsTab() -> Element {
                     thead {
                         tr {
                             th { "Name" }
-                            th { "Type" }
-                            th { "Currency" }
-                            th { class: "text-right", "Balance" }
+                            th { class: "hidden sm:table-cell", "Type" }
+                            th { class: "hidden sm:table-cell", "Currency" }
+                            th { class: "hidden sm:table-cell text-right", "Balance" }
                             th { "" }
                         }
                     }
@@ -301,17 +282,19 @@ fn AccountsTab() -> Element {
                             let a_edit = a.clone();
                             let a_recon = a.clone();
                             let a_id = a.id.clone();
-                            let bal = balances().get(&a.id).copied().unwrap_or(a.opening_balance_minor);
+                            let balance = balance_text(&balances(), a);
+                            let a_name = a.name.clone();
                             let archived = a.archived_at.is_some();
                             rsx! {
                                 tr { key: "{a.id}", class: if archived { "opacity-50" } else { "" },
                                     td {
                                         "{a.name}"
                                         if archived { span { class: "badge badge-ghost ml-2 text-xs", "archived" } }
+                                            div { class: "sm:hidden font-mono", "{balance}" }
                                     }
-                                    td { "{a.account_type}" }
-                                    td { "{a.currency}" }
-                                    td { class: "text-right font-mono", "{format_money(bal, &a.currency)}" }
+                                    td { class: "hidden sm:table-cell", {account_type_label(&a.account_type)} }
+                                    td { class: "hidden sm:table-cell", "{a.currency}" }
+                                    td { class: "hidden sm:table-cell text-right font-mono whitespace-nowrap", "{balance}" }
                                     td { class: "text-right whitespace-nowrap",
                                         if !archived {
                                             button {
@@ -327,15 +310,7 @@ fn AccountsTab() -> Element {
                                         }
                                         button {
                                             class: "btn btn-ghost btn-xs text-error",
-                                            onclick: move |_| {
-                                                let id = a_id.clone();
-                                                spawn(async move {
-                                                    match use_finance::delete_account(&id).await {
-                                                        Ok(_) => refresh += 1,
-                                                        Err(e) => error.set(Some(e)),
-                                                    }
-                                                });
-                                            },
+                                            onclick: move |_| delete_target.set(Some((a_id.clone(), a_name.clone()))),
                                             "Delete"
                                         }
                                     }
@@ -347,6 +322,23 @@ fn AccountsTab() -> Element {
             }
         }
 
+        if let Some((id, name)) = delete_target() {
+            ConfirmDialog {
+                title: "Delete account?",
+                text: format!("\"{name}\" will be deleted."),
+                confirm: "Delete",
+                on_confirm: move |_| {
+                    let id = id.clone();
+                    spawn(async move {
+                        match use_finance::delete_account(&id).await {
+                            Ok(_) => refresh += 1,
+                            Err(e) => error.set(Some(e)),
+                        }
+                    });
+                },
+                on_close: move |_| delete_target.set(None),
+            }
+        }
         if show_create() {
             AccountFormModal {
                 initial: None,
@@ -366,11 +358,28 @@ fn AccountsTab() -> Element {
             ReconcileModal {
                 key: "{a.id}",
                 account: a.clone(),
+                on_changed: move |_| refresh += 1,
                 on_close: move |_| reconcile_target.set(None),
                 on_done: move |_| { reconcile_target.set(None); refresh += 1; },
             }
         }
     }
+}
+
+const ACCOUNT_TYPES: [(&str, &str); 5] = [
+    ("checking", "Checking"),
+    ("savings", "Savings"),
+    ("credit_card", "Credit card"),
+    ("cash", "Cash"),
+    ("other", "Other"),
+];
+
+fn account_type_label(value: &str) -> String {
+    ACCOUNT_TYPES
+        .iter()
+        .find(|(id, _)| *id == value)
+        .map_or(value, |(_, label)| label)
+        .to_string()
 }
 
 #[component]
@@ -396,7 +405,7 @@ fn AccountFormModal(
     let mut opening = use_signal(|| {
         initial
             .as_ref()
-            .map(|a| format_amount_input(a.opening_balance_minor))
+            .map(|a| format_money_input(a.opening_balance_minor))
             .unwrap_or_else(|| "0.00".to_string())
     });
     let mut archived = use_signal(|| {
@@ -437,13 +446,11 @@ fn AccountFormModal(
                     label { class: "label", span { class: "label-text", "Type" } }
                     select {
                         class: "select select-bordered",
-                        value: "{account_type}",
+
                         onchange: move |e| account_type.set(e.value()),
-                        option { value: "checking", "Checking" }
-                        option { value: "savings", "Savings" }
-                        option { value: "credit_card", "Credit card" }
-                        option { value: "cash", "Cash" }
-                        option { value: "other", "Other" }
+                        for (id, label) in ACCOUNT_TYPES {
+                            option { key: "{id}", value: id, selected: account_type() == id, {label} }
+                        }
                     }
                 }
                 div { class: "form-control mt-2",
@@ -464,7 +471,7 @@ fn AccountFormModal(
                 div { class: "form-control mt-2",
                     label { class: "label",
                         span { class: "label-text", "Opening balance" }
-                        span { class: "label-text-alt opacity-60", "decimal" }
+                        span { class: "label-text-alt opacity-60", "{currency}" }
                     }
                     input {
                         class: "input input-bordered",
@@ -519,7 +526,7 @@ fn AccountFormModal(
                                         account_type: Some(account_type()),
                                         opening_balance_minor: Some(opening_minor),
                                         archived: Some(archived()),
-                                        iban: Some(iban_opt),
+                                        iban: Some(Some(iban_opt.unwrap_or_default())),
                                     };
                                     use_finance::update_account(&id, &req).await.map(|_| ())
                                 } else {
@@ -546,18 +553,6 @@ fn AccountFormModal(
     }
 }
 
-fn format_amount_input(minor: i64) -> String {
-    let neg = minor < 0;
-    let abs = minor.unsigned_abs();
-    let major = abs / 100;
-    let cents = abs % 100;
-    if neg {
-        format!("-{}.{:02}", major, cents)
-    } else {
-        format!("{}.{:02}", major, cents)
-    }
-}
-
 // ─────────────────────────────────────────────────────────────────────────
 // Categories tab
 // ─────────────────────────────────────────────────────────────────────────
@@ -566,48 +561,6 @@ fn format_amount_input(minor: i64) -> String {
 enum CategoryDropTarget {
     Root,
     Parent(String),
-}
-
-fn category_has_children(categories: &[FinanceCategoryResponse], category_id: &str) -> bool {
-    categories
-        .iter()
-        .any(|c| c.parent_id.as_deref() == Some(category_id))
-}
-
-fn category_effective_roots(
-    categories: &[FinanceCategoryResponse],
-) -> Vec<FinanceCategoryResponse> {
-    categories
-        .iter()
-        .filter(|c| {
-            c.parent_id
-                .as_ref()
-                .map(|pid| !categories.iter().any(|parent| &parent.id == pid))
-                .unwrap_or(true)
-        })
-        .cloned()
-        .collect()
-}
-
-fn category_children(
-    categories: &[FinanceCategoryResponse],
-    parent_id: &str,
-) -> Vec<FinanceCategoryResponse> {
-    categories
-        .iter()
-        .filter(|c| c.parent_id.as_deref() == Some(parent_id))
-        .cloned()
-        .collect()
-}
-
-fn category_label(categories: &[FinanceCategoryResponse], category_id: &str) -> Option<String> {
-    let category = categories.iter().find(|c| c.id == category_id)?;
-    if let Some(parent_id) = category.parent_id.as_ref() {
-        if let Some(parent) = categories.iter().find(|c| &c.id == parent_id) {
-            return Some(format!("{} / {}", parent.name, category.name));
-        }
-    }
-    Some(category.name.clone())
 }
 
 fn can_drop_category_on_root(categories: &[FinanceCategoryResponse], dragged_id: &str) -> bool {
@@ -647,8 +600,7 @@ fn render_category_row(
     mut drag_category_id: Signal<Option<String>>,
     mut drop_target: Signal<Option<CategoryDropTarget>>,
     mut edit_target: Signal<Option<FinanceCategoryResponse>>,
-    mut refresh: Signal<u32>,
-    mut error: Signal<Option<String>>,
+    mut delete_target: DeleteTarget,
 ) -> Element {
     let candidate_parent_id = category
         .parent_id
@@ -677,7 +629,7 @@ fn render_category_row(
         "truncate text-sm"
     };
     let c_edit = category.clone();
-    let c_delete = category.id.clone();
+    let c_delete = (category.id.clone(), category.name.clone());
     let target_categories = all_categories.clone();
     let target_id = candidate_parent_id.clone();
     let drag_id_for_handle = category.id.clone();
@@ -703,6 +655,7 @@ fn render_category_row(
                 onpointerdown: move |e: Event<PointerData>| {
                     e.stop_propagation();
                     e.prevent_default();
+                    release_pointer(&e);
                     drag_category_id.set(Some(drag_id_for_handle.clone()));
                     drop_target.set(None);
                 },
@@ -728,15 +681,7 @@ fn render_category_row(
                 }
                 button {
                     class: "btn btn-ghost btn-xs text-error",
-                    onclick: move |_| {
-                        let id = c_delete.clone();
-                        spawn(async move {
-                            match use_finance::delete_category(&id).await {
-                                Ok(_) => refresh += 1,
-                                Err(e) => error.set(Some(e)),
-                            }
-                        });
-                    },
+                    onclick: move |_| delete_target.set(Some(c_delete.clone())),
                     "Delete"
                 }
             }
@@ -755,6 +700,13 @@ fn CategoriesTab() -> Element {
     let mut drag_category_id: Signal<Option<String>> = use_signal(|| None);
     let mut drop_target: Signal<Option<CategoryDropTarget>> = use_signal(|| None);
     let mut moving_category: Signal<Option<String>> = use_signal(|| None);
+    let mut delete_target: DeleteTarget = use_signal(|| None);
+    use_drag_cleanup(move || {
+        if drag_category_id.peek().is_some() {
+            drag_category_id.set(None);
+            drop_target.set(None);
+        }
+    });
 
     use_effect(move || {
         let _ = refresh();
@@ -892,9 +844,8 @@ fn CategoriesTab() -> Element {
                         drag_category_id,
                         drop_target,
                         edit_target,
-                        refresh,
-                        error,
-                    );
+                            delete_target,
+                        );
                     rsx! {
                         div { key: "{parent.id}", class: "space-y-1",
                             {parent_row}
@@ -909,9 +860,8 @@ fn CategoriesTab() -> Element {
                                             drag_category_id,
                                             drop_target,
                                             edit_target,
-                                            refresh,
-                                            error,
-                                        );
+                                                delete_target,
+                                            );
                                         rsx! { {child_row} }
                                     })}
                                 }
@@ -921,9 +871,27 @@ fn CategoriesTab() -> Element {
                 })}
             }
         }
+        if let Some((id, name)) = delete_target() {
+            ConfirmDialog {
+                title: "Delete category?",
+                text: format!("Transactions and settlements in \"{name}\" become uncategorized, its subcategories move to the top level, and its rules are deleted."),
+                confirm: "Delete",
+                on_confirm: move |_| {
+                    let id = id.clone();
+                    spawn(async move {
+                        match use_finance::delete_category(&id).await {
+                            Ok(_) => refresh += 1,
+                            Err(e) => error.set(Some(e)),
+                        }
+                    });
+                },
+                on_close: move |_| delete_target.set(None),
+            }
+        }
         if show_create() {
             CategoryFormModal {
                 initial: None,
+                categories: categories(),
                 on_close: move |_| show_create.set(false),
                 on_saved: move |_| { show_create.set(false); refresh += 1; },
             }
@@ -932,6 +900,7 @@ fn CategoriesTab() -> Element {
             CategoryFormModal {
                 key: "{c.id}",
                 initial: Some(c.clone()),
+                categories: categories(),
                 on_close: move |_| edit_target.set(None),
                 on_saved: move |_| { edit_target.set(None); refresh += 1; },
             }
@@ -942,6 +911,7 @@ fn CategoriesTab() -> Element {
 #[component]
 fn CategoryFormModal(
     initial: Option<FinanceCategoryResponse>,
+    categories: Vec<FinanceCategoryResponse>,
     on_close: EventHandler<()>,
     on_saved: EventHandler<()>,
 ) -> Element {
@@ -950,6 +920,18 @@ fn CategoryFormModal(
     let mut error: Signal<Option<String>> = use_signal(|| None);
     let mut saving = use_signal(|| false);
     let initial_id = initial.as_ref().map(|c| c.id.clone());
+    let mut parent_id = use_signal(|| {
+        initial
+            .as_ref()
+            .and_then(|c| c.parent_id.clone())
+            .unwrap_or_default()
+    });
+    let has_children = initial_id
+        .as_deref()
+        .is_some_and(|id| category_has_children(&categories, id));
+    let mut parents = category_effective_roots(&categories);
+    parents.retain(|c| Some(&c.id) != initial_id.as_ref());
+    parents.sort_by_key(|c| c.name.to_lowercase());
 
     rsx! {
         div { class: "modal modal-open",
@@ -966,8 +948,25 @@ fn CategoryFormModal(
                         class: "input input-bordered",
                         value: "{name}",
                         oninput: move |e| name.set(e.value()),
-                    }
-                }
+                            }
+                        }
+                        div { class: "form-control mt-2",
+                            label { class: "label", span { class: "label-text", "Part of" } }
+                            select {
+                                class: "select select-bordered",
+                                disabled: has_children,
+                                onchange: move |e| parent_id.set(e.value()),
+                                option { value: "", selected: parent_id().is_empty(), "Top level" }
+                                for c in parents {
+                                    option { key: "{c.id}", value: "{c.id}", selected: parent_id() == c.id, "{c.name}" }
+                                }
+                            }
+                            if has_children {
+                                p { class: "mt-1 text-xs opacity-60",
+                                    "A category with subcategories stays at the top level."
+                                }
+                            }
+                        }
                 div { class: "modal-action",
                     button { class: "btn btn-ghost", onclick: move |_| on_close.call(()), "Cancel" }
                     button {
@@ -981,14 +980,14 @@ fn CategoryFormModal(
                                 let result = if let Some(id) = id_opt {
                                     let req = UpdateFinanceCategoryRequest {
                                         name: Some(name()),
-                                        parent_id: None,
+                                        parent_id: Some(parent_id()),
                                         colour: None,
                                     };
                                     use_finance::update_category(&id, &req).await.map(|_| ())
                                 } else {
                                     let req = CreateFinanceCategoryRequest {
                                         name: name(),
-                                        parent_id: None,
+                                        parent_id: Some(parent_id()).filter(|id| !id.is_empty()),
                                         colour: None,
                                     };
                                     use_finance::create_category(&req).await.map(|_| ())
@@ -1077,7 +1076,7 @@ fn entry_amount_class(kind: &str) -> &'static str {
 }
 
 fn is_overdue(date: &str) -> bool {
-    short_date(date) < today_iso()
+    short_date(date) < local_time::today()
 }
 
 /// Two-pane view: settlement list on the left, detail (entries, totals,
@@ -1095,11 +1094,13 @@ fn SettlementsView(selected_id: Option<String>) -> Element {
     let mut category_filter: Signal<String> = use_signal(String::new);
     let mut show_create = use_signal(|| false);
     let page_size = 200u32;
+    let latest = use_latest();
 
     use_effect(move || {
         let _ = refresh();
         let _ = status_filter();
         let _ = category_filter();
+        let ticket = latest.start();
         spawn(async move {
             loading.set(true);
             if let Ok(c) = use_finance::list_categories().await {
@@ -1113,15 +1114,18 @@ fn SettlementsView(selected_id: Option<String>) -> Element {
                 Some(cat.as_str())
             };
             let uncategorized = cat == UNCATEGORIZED_FILTER;
-            match use_finance::list_settlements(
+            let result = use_finance::list_settlements(
                 Some(status.as_str()),
                 cat_opt,
                 uncategorized,
                 page_size,
                 0,
             )
-            .await
-            {
+            .await;
+            if !latest.is(ticket) {
+                return;
+            }
+            match result {
                 Ok(resp) => {
                     settlements.set(resp.items);
                     total.set(resp.total);
@@ -1187,17 +1191,12 @@ fn SettlementsView(selected_id: Option<String>) -> Element {
 
                 select {
                     class: "select select-bordered select-sm w-full",
-                    value: "{category_filter}",
                     onchange: move |e| category_filter.set(e.value()),
-                    option { value: "", "All categories" }
-                    option { value: UNCATEGORIZED_FILTER, "Uncategorized" }
-                    {categories_for_forms.iter().map(|c| rsx! {
-                        option {
-                            key: "{c.id}",
-                            value: "{c.id}",
-                            "{category_label(&categories_for_forms, &c.id).unwrap_or_else(|| c.name.clone())}"
-                        }
-                    })}
+                    option { value: "", selected: category_filter() == "", "All categories" }
+                    option { value: UNCATEGORIZED_FILTER, selected: category_filter() == UNCATEGORIZED_FILTER, "Uncategorized" }
+                    for (id, label) in category_options(&categories_for_forms) {
+                        option { key: "{id}", value: "{id}", selected: category_filter() == id, "{label}" }
+                    }
                 }
 
                 if loading() && settlements().is_empty() {
@@ -1362,6 +1361,7 @@ fn SettlementDetailPane(
     let mut show_edit = use_signal(|| false);
     let mut entry_kind: Signal<Option<String>> = use_signal(|| None);
     let mut confirm_delete = use_signal(|| false);
+    let mut entry_to_delete: Signal<Option<SettlementEntryResponse>> = use_signal(|| None);
     let nav = use_navigator();
 
     let load_id = id.clone();
@@ -1539,23 +1539,13 @@ fn SettlementDetailPane(
                             } else {
                                 div { class: "mt-3 divide-y divide-base-300 rounded-lg border border-base-300",
                                     {d.entries.iter().map(|entry| {
-                                        let sid = entries_settlement_id.clone();
-                                        let eid = entry.id.clone();
+                                        let to_delete = entry.clone();
                                         rsx! {
                                             SettlementEntryRow {
                                                 key: "{entry.id}",
                                                 entry: entry.clone(),
                                                 currency: currency.clone(),
-                                                on_delete: move |_| {
-                                                    let sid = sid.clone();
-                                                    let eid = eid.clone();
-                                                    spawn(async move {
-                                                        match use_finance::delete_settlement_entry(&sid, &eid).await {
-                                                            Ok(_) => refresh += 1,
-                                                            Err(e) => error.set(Some(e)),
-                                                        }
-                                                    });
-                                                },
+                                                on_delete: move |_| entry_to_delete.set(Some(to_delete.clone())),
                                             }
                                         }
                                     })}
@@ -1563,6 +1553,29 @@ fn SettlementDetailPane(
                             }
                         }
 
+                        if let Some(entry) = entry_to_delete() {
+                            ConfirmDialog {
+                                title: "Delete entry?",
+                                text: format!(
+                                    "The entry \"{}\" of {} from {} will be deleted.",
+                                    entry_kind_label(&entry.kind),
+                                    format_money(entry.amount_minor, &s.currency),
+                                    short_date(&entry.date),
+                                ),
+                                confirm: "Delete",
+                                on_confirm: move |_| {
+                                    let sid = entries_settlement_id.clone();
+                                    let eid = entry.id.clone();
+                                    spawn(async move {
+                                        match use_finance::delete_settlement_entry(&sid, &eid).await {
+                                            Ok(_) => refresh += 1,
+                                            Err(e) => error.set(Some(e)),
+                                        }
+                                    });
+                                },
+                                on_close: move |_| entry_to_delete.set(None),
+                            }
+                        }
                         if show_edit() {
                             SettlementFormModal {
                                 key: "{s.id}-edit",
@@ -1683,7 +1696,7 @@ fn SettlementFormModal(
         initial
             .as_ref()
             .map(|s| short_date(&s.opened_at))
-            .unwrap_or_else(today_iso)
+            .unwrap_or_else(local_time::today)
     });
     let mut next_payment_at = use_signal(|| {
         initial
@@ -1693,9 +1706,7 @@ fn SettlementFormModal(
     });
     let mut error: Signal<Option<String>> = use_signal(|| None);
     let mut saving = use_signal(|| false);
-    // Local copy so a category created inline is selectable immediately;
-    // the parent's list refreshes when the settlement is saved.
-    let mut category_options = use_signal(|| categories.clone());
+    let mut created_categories: Signal<Vec<FinanceCategoryResponse>> = use_signal(Vec::new);
     let mut new_category_open = use_signal(|| false);
     let mut new_category_name = use_signal(String::new);
     let mut creating_category = use_signal(|| false);
@@ -1730,16 +1741,16 @@ fn SettlementFormModal(
                         span { class: "label-text pb-1", "Direction" }
                         select {
                             class: "select select-bordered",
-                            value: "{direction}",
                             onchange: move |e| direction.set(e.value()),
-                            option { value: "owed_to_me", "Owed to me" }
-                            option { value: "owed_by_me", "Owed by me" }
+                            option { value: "owed_to_me", selected: direction() == "owed_to_me", "Owed to me" }
+                            option { value: "owed_by_me", selected: direction() == "owed_by_me", "Owed by me" }
                         }
                     }
                     label { class: "form-control",
                         span { class: "label-text pb-1", "Amount" }
                         input {
                             class: "input input-bordered",
+                            inputmode: "decimal",
                             value: "{amount}",
                             oninput: move |e| amount.set(e.value()),
                         }
@@ -1784,25 +1795,17 @@ fn SettlementFormModal(
                     label { class: "form-control",
                         span { class: "label-text pb-1", "Category" }
                         select {
-                            key: "category-select-{category_options().len()}",
+
                             class: "select select-bordered",
-                            value: "{category_id}",
+
                             onchange: move |e| category_id.set(e.value()),
                             option { value: "", selected: category_id().is_empty(), "Uncategorized" }
                             {
-                                let opts = category_options();
+                                let opts = with_created(&categories, &created_categories());
                                 let selected_id = category_id();
-                                opts.iter()
-                                    .map(|c| rsx! {
-                                        option {
-                                            key: "{c.id}",
-                                            value: "{c.id}",
-                                            selected: c.id == selected_id,
-                                            "{category_label(&opts, &c.id).unwrap_or_else(|| c.name.clone())}"
-                                        }
-                                    })
-                                    .collect::<Vec<_>>()
-                                    .into_iter()
+                                category_options(&opts).into_iter().map(move |(id, label)| rsx! {
+                                    option { key: "{id}", value: "{id}", selected: id == selected_id, "{label}" }
+                                })
                             }
                         }
                     }
@@ -1830,7 +1833,7 @@ fn SettlementFormModal(
                                             match use_finance::create_category(&req).await {
                                                 Ok(c) => {
                                                     category_id.set(c.id.clone());
-                                                    category_options.with_mut(|list| list.push(c));
+                                                    created_categories.with_mut(|list| list.push(c));
                                                     new_category_name.set(String::new());
                                                     new_category_open.set(false);
                                                     error.set(None);
@@ -1955,7 +1958,7 @@ fn SettlementEntryModal(
         }
     });
     let mut counterparty = use_signal(String::new);
-    let mut date = use_signal(today_iso);
+    let mut date = use_signal(local_time::today);
     let mut note = use_signal(String::new);
     let mut error: Signal<Option<String>> = use_signal(|| None);
     let mut saving = use_signal(|| false);
@@ -1976,13 +1979,12 @@ fn SettlementEntryModal(
                         span { class: "label-text pb-1", "Type" }
                         select {
                             class: "select select-bordered",
-                            value: "{kind}",
                             onchange: move |e| kind.set(e.value()),
                             if !closed {
-                                option { value: "payment", "Payment" }
-                                option { value: "forgiveness", "Forgiveness" }
+                                option { value: "payment", selected: kind() == "payment", "Payment" }
+                                option { value: "forgiveness", selected: kind() == "forgiveness", "Forgiveness" }
                             }
-                            option { value: "charge", "Charge" }
+                            option { value: "charge", selected: kind() == "charge", "Charge" }
                         }
                     }
                     if kind() == "charge" {
@@ -1994,6 +1996,7 @@ fn SettlementEntryModal(
                         span { class: "label-text pb-1", "Amount" }
                         input {
                             class: "input input-bordered",
+                            inputmode: "decimal",
                             value: "{amount}",
                             oninput: move |e| amount.set(e.value()),
                         }
@@ -2079,22 +2082,21 @@ fn TransactionActions(
     transaction: TransactionResponse,
     edit_target: Signal<Option<TransactionResponse>>,
     rule_from_tx: Signal<Option<TransactionResponse>>,
-    refresh: Signal<u32>,
-    error: Signal<Option<String>>,
+    delete_target: Signal<Option<TransactionResponse>>,
 ) -> Element {
     let mut edit_target = edit_target;
     let mut rule_from_tx = rule_from_tx;
-    let mut refresh = refresh;
-    let mut error = error;
+    let mut delete_target = delete_target;
     let t_edit = transaction.clone();
     let t_rule = transaction.clone();
-    let t_id = transaction.id.clone();
+    let t_delete = transaction.clone();
 
     rsx! {
         div { class: "dropdown dropdown-end",
             div {
                 tabindex: "0",
                 role: "button",
+                "aria-label": "Transaction menu",
                 class: "btn btn-ghost btn-xs btn-circle",
                 IconMoreVertical {}
             }
@@ -2104,14 +2106,20 @@ fn TransactionActions(
                 if !transaction.is_split {
                     li {
                         a {
-                            onclick: move |_| edit_target.set(Some(t_edit.clone())),
+                            onclick: move |_| {
+                                close_menu();
+                                edit_target.set(Some(t_edit.clone()));
+                            },
                             "Edit"
                         }
                     }
                 }
                 li {
                     a {
-                        onclick: move |_| rule_from_tx.set(Some(t_rule.clone())),
+                        onclick: move |_| {
+                            close_menu();
+                            rule_from_tx.set(Some(t_rule.clone()));
+                        },
                         "Create rule..."
                     }
                 }
@@ -2119,13 +2127,8 @@ fn TransactionActions(
                     a {
                         class: "text-error",
                         onclick: move |_| {
-                            let id = t_id.clone();
-                            spawn(async move {
-                                match use_finance::delete_transaction(&id).await {
-                                    Ok(_) => refresh += 1,
-                                    Err(e) => error.set(Some(e)),
-                                }
-                            });
+                            close_menu();
+                            delete_target.set(Some(t_delete.clone()));
                         },
                         "Delete"
                     }
@@ -2135,207 +2138,190 @@ fn TransactionActions(
     }
 }
 
+const TRANSACTIONS_PAGE: u32 = 50;
+/// The server answers at most this many transactions at once.
+const TRANSACTIONS_MAX: u32 = 500;
+
+fn non_empty(value: &str) -> Option<&str> {
+    Some(value).filter(|v| !v.is_empty())
+}
+
+#[derive(Clone, Default, PartialEq)]
+struct TransactionFilter {
+    account: String,
+    /// A category id or `UNCATEGORIZED_FILTER`.
+    category: Option<String>,
+    uncategorized: bool,
+    from: String,
+    to: String,
+    reconciliations: bool,
+}
+
+impl TransactionFilter {
+    fn has_dates(&self) -> bool {
+        !self.from.is_empty() || !self.to.is_empty()
+    }
+
+    async fn load(&self, limit: u32, skip: u32) -> Result<TransactionListResponse, String> {
+        let category = self.category.as_deref();
+        use_finance::list_transactions(
+            non_empty(&self.account),
+            category.filter(|c| *c != UNCATEGORIZED_FILTER),
+            self.uncategorized || category == Some(UNCATEGORIZED_FILTER),
+            non_empty(&self.from),
+            non_empty(&self.to),
+            self.reconciliations,
+            limit,
+            skip,
+        )
+        .await
+    }
+
+    async fn load_summary(&self) -> Result<CategorySummaryResponse, String> {
+        use_finance::transaction_category_summary(
+            non_empty(&self.account),
+            self.uncategorized,
+            non_empty(&self.from),
+            non_empty(&self.to),
+            self.reconciliations,
+        )
+        .await
+    }
+}
+
 #[component]
 fn TransactionsTab() -> Element {
     let mut transactions: Signal<Vec<TransactionResponse>> = use_signal(Vec::new);
     let mut total: Signal<u64> = use_signal(|| 0);
     let mut accounts: Signal<Vec<AccountResponse>> = use_signal(Vec::new);
     let mut categories: Signal<Vec<FinanceCategoryResponse>> = use_signal(Vec::new);
+    let mut accounts_loaded = use_signal(|| false);
     let mut loading = use_signal(|| true);
     let mut error: Signal<Option<String>> = use_signal(|| None);
     let mut refresh = use_signal(|| 0u32);
     let mut show_create = use_signal(|| false);
     let mut edit_target: Signal<Option<TransactionResponse>> = use_signal(|| None);
     let mut rule_from_tx: Signal<Option<TransactionResponse>> = use_signal(|| None);
-    let mut filter_account: Signal<String> = use_signal(String::new);
-    let mut category_filter: Signal<Option<String>> = use_signal(|| None);
-    let mut only_uncat = use_signal(|| false);
-    let mut date_from: Signal<String> = use_signal(String::new);
-    let mut date_to: Signal<String> = use_signal(String::new);
-    let mut include_recon = use_signal(|| false);
+    let mut delete_target: Signal<Option<TransactionResponse>> = use_signal(|| None);
+    let mut filter = use_signal(TransactionFilter::default);
     let mut split_view = use_signal(|| false);
     let breakdown_expanded = use_signal(|| false);
     let mut balances: Signal<HashMap<String, i64>> = use_signal(HashMap::new);
     let mut summary: Signal<Option<CategorySummaryResponse>> = use_signal(|| None);
     let mut loading_more = use_signal(|| false);
-    let page_size: u32 = 50;
+    let mut shown_filter: Signal<Option<TransactionFilter>> = use_signal(|| None);
+    let latest_list = use_latest();
+    let latest_accounts = use_latest();
+    let latest_summary = use_latest();
 
-    // First-page fetch — runs on mount, when filters change, and when
-    // the refresh nonce is bumped (after edit/delete/import/etc.).
-    // Always replaces `transactions`.
+    // An import can create accounts and a rule form categories, so their names
+    // are read again with every refresh.
     use_effect(move || {
         let _ = refresh();
-        let _ = filter_account();
-        let _ = category_filter();
-        let _ = only_uncat();
-        let _ = date_from();
-        let _ = date_to();
-        let _ = include_recon();
+        let ticket = latest_accounts.start();
+        spawn(async move {
+            if let Ok(list) = use_finance::list_categories().await {
+                categories.set(list);
+            }
+            match use_finance::list_accounts().await {
+                Ok(list) => {
+                    accounts.set(list.clone());
+                    accounts_loaded.set(true);
+                    let loaded = load_balances(&list).await;
+                    if latest_accounts.is(ticket) {
+                        balances.set(loaded);
+                    }
+                }
+                Err(e) => error.set(Some(e)),
+            }
+        });
+    });
+
+    use_effect(move || {
+        let _ = refresh();
+        let wanted = filter();
+        let ticket = latest_list.start();
+        let same_filter = shown_filter.peek().as_ref() == Some(&wanted);
+        // Someone who edits a row far down the list wants to stay there.
+        let limit = if same_filter {
+            (transactions.peek().len() as u32).clamp(TRANSACTIONS_PAGE, TRANSACTIONS_MAX)
+        } else {
+            TRANSACTIONS_PAGE
+        };
         spawn(async move {
             loading.set(true);
-            // Always refresh — CSV import can auto-create a new account
-            // whose id then needs to resolve to a name in the table.
-            if let Ok(a) = use_finance::list_accounts().await {
-                accounts.set(a);
+            loading_more.set(false);
+            let result = wanted.load(limit, 0).await;
+            if !latest_list.is(ticket) {
+                return;
             }
-            // Refetch every refresh — the rule modal may have minted a
-            // fresh category whose id then shows up in the transaction
-            // list before this map knows the name (renders as "?").
-            if let Ok(c) = use_finance::list_categories().await {
-                categories.set(c);
-            }
-            let acc_filter = filter_account();
-            let acc_opt = if acc_filter.is_empty() {
-                None
-            } else {
-                Some(acc_filter.as_str())
-            };
-            let cat_filter = category_filter();
-            let cat_opt = cat_filter.as_deref().filter(|c| *c != UNCATEGORIZED_FILTER);
-            let uncat_filter = only_uncat() || cat_filter.as_deref() == Some(UNCATEGORIZED_FILTER);
-            let from_val = date_from();
-            let from_opt = if from_val.is_empty() {
-                None
-            } else {
-                Some(from_val.as_str())
-            };
-            let to_val = date_to();
-            let to_opt = if to_val.is_empty() {
-                None
-            } else {
-                Some(to_val.as_str())
-            };
-            match use_finance::list_transactions(
-                acc_opt,
-                cat_opt,
-                uncat_filter,
-                from_opt,
-                to_opt,
-                include_recon(),
-                page_size,
-                0,
-            )
-            .await
-            {
+            match result {
                 Ok(resp) => {
                     transactions.set(resp.items);
                     total.set(resp.total);
+                    shown_filter.set(Some(wanted));
                     error.set(None);
                 }
-                Err(e) => error.set(Some(e)),
+                Err(e) => {
+                    if !same_filter {
+                        transactions.set(Vec::new());
+                        total.set(0);
+                        shown_filter.set(None);
+                    }
+                    error.set(Some(e));
+                }
             }
             loading.set(false);
         });
     });
 
-    // Refetch summary panel data (per-account balances + per-category
-    // aggregation) whenever filters change or the refresh nonce bumps.
-    // Reads the same Signals as the transactions fetch above so Dioxus
-    // subscribes the effect to each filter.
     use_effect(move || {
         let _ = refresh();
-        let _ = filter_account();
-        let _ = only_uncat();
-        let _ = date_from();
-        let _ = date_to();
-        let _ = include_recon();
+        let wanted = filter();
+        let ticket = latest_summary.start();
+        if !wanted.has_dates() {
+            summary.set(None);
+            return;
+        }
         spawn(async move {
-            // Per-account balances — one call per visible account.
-            if let Ok(list) = use_finance::list_accounts().await {
-                let mut map: HashMap<String, i64> = HashMap::new();
-                for a in &list {
-                    if let Ok(b) = use_finance::account_balance(&a.id).await {
-                        map.insert(a.id.clone(), b.balance_minor);
-                    }
-                }
-                balances.set(map);
-            }
-
-            // Category summary — only meaningful with a date range.
-            let from_val = date_from.peek().clone();
-            let to_val = date_to.peek().clone();
-            if from_val.is_empty() && to_val.is_empty() {
-                summary.set(None);
+            let result = wanted.load_summary().await;
+            if !latest_summary.is(ticket) {
                 return;
             }
-            let acc = filter_account.peek().clone();
-            let only_un = *only_uncat.peek();
-            let inc_rec = *include_recon.peek();
-            let acc_opt = if acc.is_empty() {
-                None
-            } else {
-                Some(acc.as_str())
-            };
-            let from_opt = if from_val.is_empty() {
-                None
-            } else {
-                Some(from_val.as_str())
-            };
-            let to_opt = if to_val.is_empty() {
-                None
-            } else {
-                Some(to_val.as_str())
-            };
-            match use_finance::transaction_category_summary(
-                acc_opt, only_un, from_opt, to_opt, inc_rec,
-            )
-            .await
-            {
-                Ok(s) => summary.set(Some(s)),
-                Err(_) => summary.set(None),
+            match result {
+                Ok(loaded) => summary.set(Some(loaded)),
+                Err(e) => {
+                    summary.set(None);
+                    error.set(Some(e));
+                }
             }
         });
     });
 
-    // No-arg `Fn` trigger, called from both the visible Load-more
-    // button and the IntersectionObserver sentinel. Reads via `.peek()`
-    // and moves mutations into the spawned future so the closure stays
-    // Fn (and thus Copy, since it only captures Signals + u32).
+    // Must stay `Fn`, so signals are only written inside the future.
     let trigger_load_more = move || {
-        if *loading_more.peek() {
+        if *loading_more.peek() || *loading.peek() {
             return;
         }
-        let skip_val = transactions.peek().len() as u32;
-        let acc = filter_account.peek().clone();
-        let cat = category_filter.peek().clone();
-        let only_un = *only_uncat.peek();
-        let from_val = date_from.peek().clone();
-        let to_val = date_to.peek().clone();
-        let inc_recon = *include_recon.peek();
+        let wanted = filter.peek().clone();
+        let skip = transactions.peek().len() as u32;
+        let ticket = latest_list.start();
         spawn(async move {
             loading_more.set(true);
-            let acc_opt = if acc.is_empty() {
-                None
-            } else {
-                Some(acc.as_str())
-            };
-            let cat_opt = cat.as_deref().filter(|c| *c != UNCATEGORIZED_FILTER);
-            let uncat_filter = only_un || cat.as_deref() == Some(UNCATEGORIZED_FILTER);
-            let from_opt = if from_val.is_empty() {
-                None
-            } else {
-                Some(from_val.as_str())
-            };
-            let to_opt = if to_val.is_empty() {
-                None
-            } else {
-                Some(to_val.as_str())
-            };
-            match use_finance::list_transactions(
-                acc_opt,
-                cat_opt,
-                uncat_filter,
-                from_opt,
-                to_opt,
-                inc_recon,
-                page_size,
-                skip_val,
-            )
-            .await
-            {
+            let result = wanted.load(TRANSACTIONS_PAGE, skip).await;
+            if !latest_list.is(ticket) {
+                return;
+            }
+            match result {
                 Ok(resp) => {
-                    transactions.write().extend(resp.items);
                     total.set(resp.total);
+                    // Rows move when something is added elsewhere meanwhile.
+                    let mut list = transactions.write();
+                    for item in resp.items {
+                        if !list.iter().any(|t| t.id == item.id) {
+                            list.push(item);
+                        }
+                    }
                 }
                 Err(e) => error.set(Some(e)),
             }
@@ -2344,14 +2330,26 @@ fn TransactionsTab() -> Element {
     };
 
     let accounts_for_select = accounts();
-    let no_accounts = accounts_for_select.is_empty();
-    let selected_category_label = category_filter().map(|id| {
+    let no_accounts = accounts_loaded() && accounts_for_select.is_empty();
+    let has_active_account = accounts_for_select.iter().any(|a| a.archived_at.is_none());
+    let has_dates = filter().has_dates();
+    let balance_map = balances();
+    let selected_category_label = filter().category.map(|id| {
         if id == UNCATEGORIZED_FILTER {
             "Uncategorized".to_string()
         } else {
             category_label(&categories(), &id).unwrap_or_else(|| "Selected category".into())
         }
     });
+
+    let preset = {
+        let filter = filter();
+        let range = (filter.from, filter.to);
+        DATE_PRESETS
+            .iter()
+            .map(|(id, _)| *id)
+            .find(|id| date_range_for_preset(id) == range)
+    };
 
     let render_row = move |t: &TransactionResponse| -> Element {
         let date_short = t.date.split('T').next().unwrap_or(&t.date).to_string();
@@ -2387,9 +2385,8 @@ fn TransactionsTab() -> Element {
                         transaction: t.clone(),
                         edit_target,
                         rule_from_tx,
-                        refresh,
-                        error,
-                    }
+                            delete_target,
+                        }
                 }
             }
         }
@@ -2423,9 +2420,8 @@ fn TransactionsTab() -> Element {
                         transaction: t.clone(),
                         edit_target,
                         rule_from_tx,
-                        refresh,
-                        error,
-                    }
+                            delete_target,
+                        }
                 }
             }
         }
@@ -2467,9 +2463,8 @@ fn TransactionsTab() -> Element {
                             transaction: t.clone(),
                             edit_target,
                             rule_from_tx,
-                            refresh,
-                            error,
-                        }
+                                delete_target,
+                            }
                     }
                 }
                 div { class: "mt-2 flex flex-wrap items-center gap-1 text-xs",
@@ -2493,23 +2488,27 @@ fn TransactionsTab() -> Element {
                 h2 { class: "text-xl font-semibold", "Transactions" }
                 button {
                     class: "btn btn-primary btn-sm shrink-0",
-                    disabled: no_accounts,
+                    disabled: !has_active_account,
                     onclick: move |_| show_create.set(true),
                     IconPlus {}
                     span { "Add transaction" }
                 }
             }
             div { class: "rounded-lg border border-base-300 bg-base-100 p-3 shadow-sm",
-                div { class: "grid grid-cols-2 gap-2 md:grid-cols-4 xl:grid-cols-8 xl:items-end",
+                div { class: "grid grid-cols-2 gap-2 md:grid-cols-4 xl:grid-cols-5",
                     label { class: "form-control col-span-2 xl:col-span-2 min-w-0",
                         span { class: "block text-xs opacity-70 pb-1", "Account" }
                         select {
                             class: "select select-bordered select-sm w-full min-w-0",
-                            value: "{filter_account}",
-                            onchange: move |e| filter_account.set(e.value()),
-                            option { value: "", "All accounts" }
+                            onchange: move |e| filter.write().account = e.value(),
+                            option { value: "", selected: filter().account.is_empty(), "All accounts" }
                             {accounts().iter().map(|a| rsx! {
-                                option { key: "{a.id}", value: "{a.id}", "{a.name}" }
+                                option {
+                                    key: "{a.id}",
+                                    value: "{a.id}",
+                                    selected: filter().account == a.id,
+                                    "{a.name}"
+                                }
                             })}
                         }
                     }
@@ -2517,19 +2516,16 @@ fn TransactionsTab() -> Element {
                         span { class: "block text-xs opacity-70 pb-1", "Range" }
                         select {
                             class: "select select-bordered select-sm w-full min-w-0",
-                            value: "",
                             onchange: move |e| {
-                                let (f, t) = date_range_for_preset(&e.value());
-                                date_from.set(f);
-                                date_to.set(t);
+                                let (from, to) = date_range_for_preset(&e.value());
+                                let mut filter = filter.write();
+                                filter.from = from;
+                                filter.to = to;
                             },
-                            option { value: "", "Date range..." }
-                            option { value: "this_month", "This month" }
-                            option { value: "last_month", "Last month" }
-                            option { value: "last_30_days", "Last 30 days" }
-                            option { value: "this_year", "This year" }
-                            option { value: "last_year", "Last year" }
-                            option { value: "all_time", "All time" }
+                            option { value: "", selected: preset.is_none(), disabled: true, "Own range" }
+                            for (id, label) in DATE_PRESETS {
+                                option { key: "{id}", value: id, selected: preset == Some(id), {label} }
+                            }
                         }
                     }
                     label { class: "form-control min-w-0",
@@ -2537,8 +2533,8 @@ fn TransactionsTab() -> Element {
                         input {
                             r#type: "date",
                             class: "input input-bordered input-sm w-full min-w-0",
-                            value: "{date_from}",
-                            oninput: move |e| date_from.set(e.value()),
+                            value: "{filter().from}",
+                            oninput: move |e| filter.write().from = e.value(),
                         }
                     }
                     label { class: "form-control min-w-0",
@@ -2546,21 +2542,21 @@ fn TransactionsTab() -> Element {
                         input {
                             r#type: "date",
                             class: "input input-bordered input-sm w-full min-w-0",
-                            value: "{date_to}",
-                            oninput: move |e| date_to.set(e.value()),
+                            value: "{filter().to}",
+                            oninput: move |e| filter.write().to = e.value(),
                         }
                     }
-                    div { class: "col-span-2 md:col-span-4 xl:col-span-3 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 xl:pt-6",
+                    div { class: "col-span-full grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2",
                         label { class: "flex h-8 items-center gap-2 rounded border border-base-300 bg-base-200/40 px-3 text-sm cursor-pointer min-w-0",
                             input {
                                 r#type: "checkbox",
                                 class: "checkbox checkbox-sm",
-                                checked: only_uncat(),
+                                checked: filter().uncategorized,
                                 onchange: move |e| {
-                                    let checked = e.checked();
-                                    only_uncat.set(checked);
-                                    if checked {
-                                        category_filter.set(None);
+                                    let mut filter = filter.write();
+                                    filter.uncategorized = e.checked();
+                                    if filter.uncategorized {
+                                        filter.category = None;
                                     }
                                 },
                             }
@@ -2570,13 +2566,13 @@ fn TransactionsTab() -> Element {
                             input {
                                 r#type: "checkbox",
                                 class: "checkbox checkbox-sm",
-                                checked: include_recon(),
-                                onchange: move |e| include_recon.set(e.checked()),
+                                checked: filter().reconciliations,
+                                onchange: move |e| filter.write().reconciliations = e.checked(),
                             }
                             span { class: "truncate", "Show reconciliations" }
                         }
                         {
-                            let date_set = !date_from().is_empty() || !date_to().is_empty();
+                            let date_set = has_dates;
                             rsx! {
                                 label { class: "hidden lg:flex h-8 items-center gap-2 rounded border border-base-300 bg-base-200/40 px-3 text-sm cursor-pointer min-w-0",
                                     input {
@@ -2595,13 +2591,13 @@ fn TransactionsTab() -> Element {
                         }
                     }
                     if let Some(label) = selected_category_label.clone() {
-                        div { class: "col-span-2 md:col-span-4 xl:col-span-8 flex flex-wrap items-center gap-2 rounded bg-primary/10 px-3 py-2 text-sm",
+                        div { class: "col-span-full flex flex-wrap items-center gap-2 rounded bg-primary/10 px-3 py-2 text-sm",
                             span { class: "text-base-content/70", "Category" }
                             span { class: "font-medium", "{label}" }
                             button {
                                 r#type: "button",
                                 class: "btn btn-ghost btn-xs",
-                                onclick: move |_| category_filter.set(None),
+                                onclick: move |_| filter.write().category = None,
                                 "Clear"
                             }
                         }
@@ -2614,19 +2610,19 @@ fn TransactionsTab() -> Element {
                 "No accounts yet — add one from the Accounts page, or import a CSV with an IBAN-aware schema to auto-create one."
             }
         }
-        if !no_accounts {
+        if accounts_loaded() && !no_accounts {
             SummaryStrip {
                 accounts: accounts_for_select.clone(),
                 categories: categories(),
-                balances: balances(),
+                balances: balance_map,
                 summary: summary(),
-                account_filter: filter_account(),
-                has_date_range: !date_from().is_empty() || !date_to().is_empty(),
+                account_filter: filter().account,
                 expanded: breakdown_expanded,
-                selected_category_filter: category_filter(),
+                selected_category_filter: filter().category,
                 on_category_filter: move |selected| {
-                    category_filter.set(selected);
-                    only_uncat.set(false);
+                    let mut filter = filter.write();
+                    filter.category = selected;
+                    filter.uncategorized = false;
                 },
             }
         }
@@ -2641,14 +2637,28 @@ fn TransactionsTab() -> Element {
             }
         } else {
             {
-                let date_set = !date_from().is_empty() || !date_to().is_empty();
-                let show_split = split_view() && date_set;
+                let show_split = split_view() && has_dates;
                 let txs = transactions();
-                let (income_total, expense_total) =
-                    txs.iter().fold((0i64, 0i64), |(i, e), t| {
-                        if t.amount_minor >= 0 { (i + t.amount_minor, e) } else { (i, e + t.amount_minor) }
-                    });
-                let currency = txs.first().map(|t| t.currency.clone()).unwrap_or_default();
+                let filter = filter();
+                // From the server, because only part of the rows may be loaded.
+                let totals = summary().map(|s| {
+                    let category = filter
+                        .category
+                        .as_deref()
+                        .map(|c| Some(c).filter(|c| *c != UNCATEGORIZED_FILTER));
+                    summarize(&s.items, &categories(), category)
+                });
+                let total_text = |amount: fn(&CurrencySummary) -> i64| {
+                    totals
+                        .iter()
+                        .flatten()
+                        .filter(|t| amount(t) != 0)
+                        .map(|t| format_money(amount(t), &t.currency))
+                        .collect::<Vec<_>>()
+                        .join(" · ")
+                };
+                let income_total = total_text(|t| t.income);
+                let expense_total = total_text(|t| t.expense);
                 rsx! {
                     div { class: "lg:hidden space-y-2",
                         {txs.iter().map(|t| {
@@ -2663,7 +2673,7 @@ fn TransactionsTab() -> Element {
                                     div { class: "flex justify-between items-baseline mb-2 gap-3",
                                         h3 { class: "font-semibold text-success", "Income" }
                                         span { class: "font-mono text-success text-right",
-                                            "{format_money(income_total, &currency)}"
+                                            "{income_total}"
                                         }
                                     }
                                     div { class: "rounded-lg border border-base-300",
@@ -2688,7 +2698,7 @@ fn TransactionsTab() -> Element {
                                     div { class: "flex justify-between items-baseline mb-2 gap-3",
                                         h3 { class: "font-semibold text-error", "Expenses" }
                                         span { class: "font-mono text-error text-right",
-                                            "{format_money(expense_total, &currency)}"
+                                            "{expense_total}"
                                         }
                                     }
                                     div { class: "rounded-lg border border-base-300",
@@ -2755,10 +2765,37 @@ fn TransactionsTab() -> Element {
             }
         }
 
+        if let Some(t) = delete_target() {
+            ConfirmDialog {
+                title: "Delete transaction?",
+                text: if t.source_snapshot_id.is_some() {
+                    format!("The balance check of {} is deleted as well.", short_date(&t.date))
+                } else {
+                    format!(
+                        "\"{}\" of {} from {} will be deleted.",
+                        t.description,
+                        format_money(t.amount_minor, &t.currency),
+                        short_date(&t.date),
+                    )
+                },
+                confirm: "Delete",
+                on_confirm: move |_| {
+                    let id = t.id.clone();
+                    spawn(async move {
+                        match use_finance::delete_transaction(&id).await {
+                            Ok(_) => refresh += 1,
+                            Err(e) => error.set(Some(e)),
+                        }
+                    });
+                },
+                on_close: move |_| delete_target.set(None),
+            }
+        }
         if show_create() {
             TransactionFormModal {
                 initial: None,
                 accounts: accounts_for_select.clone(),
+                preferred_account: filter().account,
                 categories: categories(),
                 on_close: move |_| show_create.set(false),
                 on_saved: move |_| { show_create.set(false); refresh += 1; },
@@ -2776,10 +2813,7 @@ fn TransactionsTab() -> Element {
         }
         if let Some(t) = rule_from_tx() {
             {
-                let cat_map: HashMap<String, String> = categories()
-                    .iter()
-                    .map(|c| (c.id.clone(), c.name.clone()))
-                    .collect();
+
                 let prefill = RulePrefill {
                     pattern: t.description.clone(),
                     category_id: t.category_id.clone(),
@@ -2790,7 +2824,7 @@ fn TransactionsTab() -> Element {
                         key: "{t.id}",
                         initial: None,
                         prefill: Some(prefill),
-                        categories: cat_map,
+                        categories: categories(),
                         on_close: move |_| rule_from_tx.set(None),
                         on_saved: move |_| { rule_from_tx.set(None); refresh += 1; },
                     }
@@ -2800,29 +2834,8 @@ fn TransactionsTab() -> Element {
     }
 }
 
-/// Dumb summary panel above the transactions table — the parent is
-/// responsible for fetching balances + summary so signal subscriptions
-/// fire correctly when filter Signals change.
-///
-/// Always shows per-account balances (only the selected one when an
-/// account filter is active). When a date range is set, additionally
-/// shows total income/expense for that range, and a collapsible
-/// breakdown of those amounts by category.
-#[derive(Clone)]
-struct CategoryBreakdownChild {
-    category_id: String,
-    name: String,
-    total: i64,
-}
-
-#[derive(Clone)]
-struct CategoryBreakdownRow {
-    category_id: Option<String>,
-    name: String,
-    total: i64,
-    children: Vec<CategoryBreakdownChild>,
-}
-
+/// Account balances, and with a date range the income and expenses in it,
+/// optionally by category. The parent loads everything.
 #[component]
 fn SummaryStrip(
     accounts: Vec<AccountResponse>,
@@ -2830,293 +2843,85 @@ fn SummaryStrip(
     balances: HashMap<String, i64>,
     summary: Option<CategorySummaryResponse>,
     account_filter: String,
-    has_date_range: bool,
     expanded: Signal<bool>,
     selected_category_filter: Option<String>,
     on_category_filter: EventHandler<Option<String>>,
 ) -> Element {
     let mut expanded = expanded;
 
-    let visible_accounts: Vec<&AccountResponse> = if account_filter.is_empty() {
-        accounts
-            .iter()
-            .filter(|a| a.archived_at.is_none())
-            .collect()
-    } else {
-        accounts.iter().filter(|a| a.id == account_filter).collect()
-    };
-
-    // Parent rows are aggregate totals. Children stay visible underneath so the
-    // user can filter either the whole category group or one subcategory.
-    let breakdown: Vec<CategoryBreakdownRow> = summary
-        .as_ref()
-        .map(|s| {
-            let mut totals: HashMap<Option<String>, i64> = HashMap::new();
-            for item in &s.items {
-                totals.insert(
-                    item.category_id.clone(),
-                    item.income_minor.saturating_add(item.expense_minor),
-                );
-            }
-
-            let mut rows = Vec::new();
-            for parent in category_effective_roots(&categories) {
-                let parent_key = Some(parent.id.clone());
-                let parent_direct = totals.get(&parent_key).copied().unwrap_or(0);
-                let mut children: Vec<CategoryBreakdownChild> =
-                    category_children(&categories, &parent.id)
-                        .into_iter()
-                        .filter_map(|child| {
-                            let key = Some(child.id.clone());
-                            totals.get(&key).map(|total| CategoryBreakdownChild {
-                                category_id: child.id,
-                                name: child.name,
-                                total: *total,
-                            })
-                        })
-                        .collect();
-                children.sort_by_key(|child| -child.total.abs());
-                let child_total = children
-                    .iter()
-                    .fold(0i64, |sum, child| sum.saturating_add(child.total));
-                if totals.contains_key(&parent_key) || !children.is_empty() {
-                    rows.push(CategoryBreakdownRow {
-                        category_id: Some(parent.id),
-                        name: parent.name,
-                        total: parent_direct.saturating_add(child_total),
-                        children,
-                    });
-                }
-            }
-
-            if let Some(total) = totals.get(&None) {
-                rows.push(CategoryBreakdownRow {
-                    category_id: None,
-                    name: "Uncategorized".into(),
-                    total: *total,
-                    children: Vec::new(),
-                });
-            }
-
-            for item in &s.items {
-                let Some(category_id) = item.category_id.as_ref() else {
-                    continue;
-                };
-                if !categories.iter().any(|c| &c.id == category_id) {
-                    rows.push(CategoryBreakdownRow {
-                        category_id: Some(category_id.clone()),
-                        name: "Unknown category".into(),
-                        total: item.income_minor.saturating_add(item.expense_minor),
-                        children: Vec::new(),
-                    });
-                }
-            }
-
-            rows.sort_by_key(|row| -row.total.abs());
-            rows
-        })
-        .unwrap_or_default();
-    let breakdown_max_abs = breakdown
+    let visible_accounts: Vec<&AccountResponse> = accounts
         .iter()
-        .flat_map(|row| {
-            std::iter::once(row.total.abs())
-                .chain(row.children.iter().map(|child| child.total.abs()))
+        .filter(|a| {
+            if account_filter.is_empty() {
+                a.archived_at.is_none()
+            } else {
+                a.id == account_filter
+            }
         })
-        .max()
-        .unwrap_or(1)
-        .max(1);
+        .collect();
 
-    let income_total = summary.as_ref().map(|s| s.income_total_minor).unwrap_or(0);
-    let expense_total = summary.as_ref().map(|s| s.expense_total_minor).unwrap_or(0);
-    let net_total = income_total + expense_total;
-    // Use the filtered account's currency when available; otherwise the
-    // first account's. Mixed-currency totals would need per-currency
-    // breakdown, which is out of scope for v1.
-    let currency_hint = visible_accounts
-        .first()
-        .map(|a| a.currency.clone())
-        .or_else(|| accounts.first().map(|a| a.currency.clone()))
+    let has_summary = summary.is_some();
+    let currencies = summary
+        .map(|s| summarize(&s.items, &categories, None))
         .unwrap_or_default();
+    let several = currencies.len() > 1;
 
     rsx! {
         div { class: "mb-4 space-y-2",
             if !visible_accounts.is_empty() {
                 div { class: "flex flex-wrap gap-2 items-stretch",
                     {visible_accounts.iter().map(|a| {
-                        let bal = balances.get(&a.id).copied().unwrap_or(a.opening_balance_minor);
+                        let balance = balance_text(&balances, a);
                         rsx! {
                             div { key: "{a.id}",
                                 class: "bg-base-200 rounded-lg px-3 py-2 min-w-0 w-full sm:w-auto sm:min-w-[10rem]",
                                 div { class: "text-xs opacity-70 truncate", "{a.name}" }
-                                div { class: "font-mono font-semibold",
-                                    "{format_money(bal, &a.currency)}"
-                                }
+                                div { class: "font-mono font-semibold", "{balance}" }
                             }
                         }
                     })}
                 }
             }
 
-            if has_date_range {
-                div { class: "grid grid-cols-1 sm:grid-cols-3 lg:grid-cols-[1fr_1fr_1fr_auto] gap-2 rounded-lg border border-base-300 bg-base-100 p-2 shadow-sm",
-                    div { class: "rounded bg-base-200/60 px-3 py-2 min-w-0",
-                        div { class: "text-xs opacity-60", "Income" }
-                        div { class: "text-lg font-semibold text-success font-mono truncate",
-                            "{format_money(income_total, &currency_hint)}"
-                        }
-                    }
-                    div { class: "rounded bg-base-200/60 px-3 py-2 min-w-0",
-                        div { class: "text-xs opacity-60", "Expenses" }
-                        div { class: "text-lg font-semibold text-error font-mono truncate",
-                            "{format_money(expense_total, &currency_hint)}"
-                        }
-                    }
-                    div { class: "rounded bg-base-200/60 px-3 py-2 min-w-0",
-                        div { class: "text-xs opacity-60", "Net" }
-                        div {
-                            class: if net_total >= 0 {
-                                "text-lg font-semibold font-mono text-success truncate"
-                            } else {
-                                "text-lg font-semibold font-mono text-error truncate"
-                            },
-                            "{format_money(net_total, &currency_hint)}"
-                        }
-                    }
-                    div { class: "flex items-center sm:col-span-3 lg:col-span-1",
-                        button {
-                            class: "btn btn-ghost btn-sm w-full lg:w-auto",
-                            onclick: move |_| expanded.set(!expanded()),
-                            if expanded() { "Hide breakdown" } else { "Show breakdown" }
-                        }
+            if has_summary && currencies.is_empty() {
+                p { class: "py-2 text-center text-sm opacity-60",
+                    "No transactions in the selected range."
+                }
+            }
+            for c in currencies.iter() {
+                div {
+                    key: "{c.currency}",
+                    class: "grid grid-cols-3 gap-2 rounded-lg border border-base-300 bg-base-100 p-3 shadow-sm",
+                    SummaryAmount { label: "Income", amount: c.income, currency: c.currency.clone(), positive: true }
+                    SummaryAmount { label: "Expenses", amount: c.expense, currency: c.currency.clone(), positive: false }
+                    SummaryAmount {
+                        label: "Net",
+                        amount: c.income + c.expense,
+                        currency: c.currency.clone(),
+                        positive: c.income + c.expense >= 0,
                     }
                 }
             }
-
-            if has_date_range && expanded() {
-                div { class: "bg-base-100 rounded-lg border border-base-300 p-3",
-                    if breakdown.is_empty() {
-                        div { class: "text-sm opacity-60 text-center py-2",
-                            "No transactions in the selected range."
-                        }
-                    } else {
-                        ul { class: "space-y-2",
-                            {breakdown.iter().map(|row| {
-                                let filter_value = row.category_id
-                                    .clone()
-                                    .unwrap_or_else(|| UNCATEGORIZED_FILTER.to_string());
-                                let selected = selected_category_filter
-                                    .as_deref()
-                                    == Some(filter_value.as_str());
-                                let width_pct =
-                                    (row.total.abs() as f64 / breakdown_max_abs as f64) * 100.0;
-                                let positive = row.total >= 0;
-                                let bar_class = if positive {
-                                    "h-2 rounded-full bg-success"
-                                } else {
-                                    "h-2 rounded-full bg-error"
-                                };
-                                let amount_class = if positive {
-                                    "text-success font-mono text-sm"
-                                } else {
-                                    "text-error font-mono text-sm"
-                                };
-                                let n = row.name.clone();
-                                let t = row.total;
-                                let cur = currency_hint.clone();
-                                let children = row.children.clone();
-                                let has_children = !children.is_empty();
-                                let name_class = if has_children {
-                                    "truncate text-sm font-medium"
-                                } else {
-                                    "truncate text-sm"
-                                };
-                                let row_class = if selected {
-                                    "grid w-full grid-cols-1 sm:grid-cols-[minmax(8rem,12rem)_minmax(0,1fr)_8rem] sm:items-center gap-1 sm:gap-3 rounded bg-primary/10 px-2 py-1 text-left ring-1 ring-primary/30"
-                                } else {
-                                    "grid w-full grid-cols-1 sm:grid-cols-[minmax(8rem,12rem)_minmax(0,1fr)_8rem] sm:items-center gap-1 sm:gap-3 rounded px-2 py-1 text-left hover:bg-base-200"
-                                };
-                                rsx! {
-                                    li { key: "{filter_value}",
-                                        button {
-                                            r#type: "button",
-                                            class: "{row_class}",
-                                            onclick: move |_| {
-                                                if selected {
-                                                    on_category_filter.call(None);
-                                                } else {
-                                                    on_category_filter.call(Some(filter_value.clone()));
-                                                }
-                                            },
-                                            span { class: "{name_class}", "{n}" }
-                                            div { class: "bg-base-200 rounded-full h-2",
-                                                div {
-                                                    class: "{bar_class}",
-                                                    style: "width: {width_pct:.1}%",
-                                                }
-                                            }
-                                            span { class: "{amount_class} text-right",
-                                                "{format_money(t, &cur)}"
-                                            }
-                                        }
-                                        if has_children {
-                                            div { class: "ml-4 border-l border-base-300/70 pl-3 space-y-1 mt-1",
-                                                {children.iter().map(|child| {
-                                                    let child_filter = child.category_id.clone();
-                                                    let child_selected = selected_category_filter
-                                                        .as_deref()
-                                                        == Some(child_filter.as_str());
-                                                    let child_width_pct =
-                                                        (child.total.abs() as f64
-                                                            / breakdown_max_abs as f64) * 100.0;
-                                                    let child_positive = child.total >= 0;
-                                                    let child_bar_class = if child_positive {
-                                                        "h-2 rounded-full bg-success"
-                                                    } else {
-                                                        "h-2 rounded-full bg-error"
-                                                    };
-                                                    let child_amount_class = if child_positive {
-                                                        "text-success font-mono text-sm"
-                                                    } else {
-                                                        "text-error font-mono text-sm"
-                                                    };
-                                                    let child_name = child.name.clone();
-                                                    let child_total = child.total;
-                                                    let child_cur = currency_hint.clone();
-                                                    let child_row_class = if child_selected {
-                                                        "grid w-full grid-cols-1 sm:grid-cols-[minmax(7rem,11rem)_minmax(0,1fr)_8rem] sm:items-center gap-1 sm:gap-3 rounded bg-primary/10 px-2 py-1 text-left ring-1 ring-primary/30"
-                                                    } else {
-                                                        "grid w-full grid-cols-1 sm:grid-cols-[minmax(7rem,11rem)_minmax(0,1fr)_8rem] sm:items-center gap-1 sm:gap-3 rounded px-2 py-1 text-left hover:bg-base-200"
-                                                    };
-                                                    rsx! {
-                                                        button {
-                                                            key: "{child_filter}",
-                                                            r#type: "button",
-                                                            class: "{child_row_class}",
-                                                            onclick: move |_| {
-                                                                if child_selected {
-                                                                    on_category_filter.call(None);
-                                                                } else {
-                                                                    on_category_filter.call(Some(child_filter.clone()));
-                                                                }
-                                                            },
-                                                            span { class: "truncate text-sm opacity-90", "{child_name}" }
-                                                            div { class: "bg-base-200 rounded-full h-2",
-                                                                div {
-                                                                    class: "{child_bar_class}",
-                                                                    style: "width: {child_width_pct:.1}%",
-                                                                }
-                                                            }
-                                                            span { class: "{child_amount_class} text-right",
-                                                                "{format_money(child_total, &child_cur)}"
-                                                            }
-                                                        }
-                                                    }
-                                                })}
-                                            }
-                                        }
-                                    }
-                                }
-                            })}
+            if !currencies.is_empty() {
+                button {
+                    class: "btn btn-ghost btn-sm",
+                    onclick: move |_| expanded.toggle(),
+                    if expanded() { "Hide breakdown" } else { "Show breakdown" }
+                }
+                if expanded() {
+                    for c in currencies {
+                        div {
+                            key: "{c.currency}",
+                            class: "bg-base-100 rounded-lg border border-base-300 p-3",
+                            if several {
+                                h3 { class: "mb-2 text-sm font-semibold", "{c.currency}" }
+                            }
+                            CategoryBreakdown {
+                                rows: c.rows,
+                                currency: c.currency,
+                                selected: selected_category_filter.clone(),
+                                on_select: on_category_filter,
+                            }
                         }
                     }
                 }
@@ -3126,15 +2931,114 @@ fn SummaryStrip(
 }
 
 #[component]
+fn SummaryAmount(label: String, amount: i64, currency: String, positive: bool) -> Element {
+    let colour = if positive {
+        "text-success"
+    } else {
+        "text-error"
+    };
+    rsx! {
+        div { class: "rounded bg-base-200/60 px-2 sm:px-3 py-2 min-w-0",
+            div { class: "text-xs opacity-60", "{label}" }
+            div { class: "text-sm sm:text-lg font-semibold font-mono break-words {colour}",
+                "{format_money(amount, &currency)}"
+            }
+        }
+    }
+}
+
+/// Parents show the total of their group, so a click can filter by the group
+/// or by one subcategory.
+#[component]
+fn CategoryBreakdown(
+    rows: Vec<BreakdownRow>,
+    currency: String,
+    selected: Option<String>,
+    on_select: EventHandler<Option<String>>,
+) -> Element {
+    let largest = rows
+        .iter()
+        .flat_map(|row| {
+            std::iter::once(row.total.abs()).chain(row.children.iter().map(|c| c.total.abs()))
+        })
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let bar = move |id: String, name: String, total: i64, nested: bool| {
+        let is_selected = selected.as_deref() == Some(id.as_str());
+        let width = total.abs() as f64 / largest as f64 * 100.0;
+        let (bar, text) = if total >= 0 {
+            ("bg-success", "text-success")
+        } else {
+            ("bg-error", "text-error")
+        };
+        let columns = if nested {
+            "sm:grid-cols-[minmax(7rem,11rem)_minmax(0,1fr)_8rem] py-1"
+        } else {
+            "sm:grid-cols-[minmax(8rem,12rem)_minmax(0,1fr)_8rem] py-1.5"
+        };
+        let state = if is_selected {
+            "bg-primary/10 ring-1 ring-primary/30"
+        } else {
+            "hover:bg-base-200"
+        };
+        rsx! {
+            button {
+                key: "{id}",
+                r#type: "button",
+                class: "grid w-full grid-cols-1 {columns} sm:items-center gap-1 sm:gap-3 rounded px-2 text-left transition-colors {state}",
+                onclick: move |_| on_select.call((!is_selected).then(|| id.clone())),
+                span { class: if nested { "truncate text-sm opacity-90" } else { "truncate text-sm font-medium" },
+                    "{name}"
+                }
+                div { class: "bg-base-200 rounded-full h-2",
+                    div { class: "h-2 rounded-full {bar}", style: "width: {width:.1}%" }
+                }
+                span { class: "{text} font-mono text-sm text-right", "{format_money(total, &currency)}" }
+            }
+        }
+    };
+    rsx! {
+        ul { class: "space-y-2",
+            {rows.iter().map(|row| {
+                let id = row.category_id.clone().unwrap_or_else(|| UNCATEGORIZED_FILTER.into());
+                rsx! {
+                    li { key: "{id}",
+                        {bar(id.clone(), row.name.clone(), row.total, false)}
+                        if !row.children.is_empty() {
+                            div { class: "ml-4 border-l border-base-300/70 pl-3 space-y-1 mt-1",
+                                {row.children.iter().map(|c| bar(c.category_id.clone(), c.name.clone(), c.total, true))}
+                            }
+                        }
+                    }
+                }
+            })}
+        }
+    }
+}
+
+#[component]
 fn TransactionFormModal(
     initial: Option<TransactionResponse>,
     accounts: Vec<AccountResponse>,
+    #[props(default)] preferred_account: String,
     categories: Vec<FinanceCategoryResponse>,
     on_close: EventHandler<()>,
     on_saved: EventHandler<()>,
 ) -> Element {
     let editing = initial.is_some();
-    let mut local_cats: Signal<Vec<FinanceCategoryResponse>> = use_signal(|| categories.clone());
+    // Its date and amount follow from the balance check.
+    let is_adjustment = initial
+        .as_ref()
+        .is_some_and(|t| t.source_snapshot_id.is_some());
+    let selectable: Vec<AccountResponse> = accounts
+        .into_iter()
+        .filter(|a| match &initial {
+            Some(t) => a.id == t.account_id,
+            None => a.archived_at.is_none(),
+        })
+        .collect();
+    let mut created_categories: Signal<Vec<FinanceCategoryResponse>> = use_signal(Vec::new);
     let mut show_new_cat = use_signal(|| false);
     let mut new_cat_name = use_signal(String::new);
     let mut new_cat_busy = use_signal(|| false);
@@ -3142,20 +3046,26 @@ fn TransactionFormModal(
         initial
             .as_ref()
             .map(|t| t.date.split('T').next().unwrap_or(&t.date).to_string())
-            .unwrap_or_else(today_iso)
+            .unwrap_or_else(local_time::today)
     });
     let mut account_id = use_signal(|| {
         initial
             .as_ref()
             .map(|t| t.account_id.clone())
-            .or_else(|| accounts.first().map(|a| a.id.clone()))
+            .or_else(|| {
+                selectable
+                    .iter()
+                    .find(|a| a.id == preferred_account)
+                    .or(selectable.first())
+                    .map(|a| a.id.clone())
+            })
             .unwrap_or_default()
     });
     let mut amount = use_signal(|| {
         initial
             .as_ref()
-            .map(|t| format_amount_input(t.amount_minor))
-            .unwrap_or_else(|| "0.00".into())
+            .map(|t| format_money_input(t.amount_minor))
+            .unwrap_or_default()
     });
     let mut description = use_signal(|| {
         initial
@@ -3194,6 +3104,7 @@ fn TransactionFormModal(
                     input {
                         r#type: "date",
                         class: "input input-bordered",
+                        disabled: is_adjustment,
                         value: "{date}",
                         oninput: move |e| date.set(e.value()),
                     }
@@ -3202,21 +3113,27 @@ fn TransactionFormModal(
                     label { class: "label", span { class: "label-text", "Account" } }
                     select {
                         class: "select select-bordered",
-                        value: "{account_id}",
                         disabled: account_locked,
                         onchange: move |e| account_id.set(e.value()),
-                        {accounts.iter().map(|a| rsx! {
-                            option { key: "{a.id}", value: "{a.id}", "{a.name} ({a.currency})" }
+                        {selectable.iter().map(|a| rsx! {
+                            option {
+                                key: "{a.id}",
+                                value: "{a.id}",
+                                selected: account_id() == a.id,
+                                "{a.name} ({a.currency})"
+                            }
                         })}
                     }
                 }
                 div { class: "form-control mt-2",
                     label { class: "label",
                         span { class: "label-text", "Amount" }
-                        span { class: "label-text-alt opacity-60", "negative = debit / outflow" }
+                        span { class: "label-text-alt opacity-60", if is_adjustment { "set by the balance check" } else { "minus for expenses" } }
                     }
                     input {
                         class: "input input-bordered",
+                        placeholder: "-12.50",
+                        disabled: is_adjustment,
                         value: "{amount}",
                         oninput: move |e| amount.set(e.value()),
                     }
@@ -3265,7 +3182,7 @@ fn TransactionFormModal(
                                         match use_finance::create_category(&req).await {
                                             Ok(c) => {
                                                 let new_id = c.id.clone();
-                                                local_cats.with_mut(|v| v.push(c));
+                                                created_categories.with_mut(|v| v.push(c));
                                                 category_id.set(new_id);
                                                 show_new_cat.set(false);
                                             }
@@ -3286,12 +3203,11 @@ fn TransactionFormModal(
                     } else {
                         select {
                             class: "select select-bordered",
-                            value: "{category_id}",
                             onchange: move |e| category_id.set(e.value()),
-                            option { value: "", "(uncategorized)" }
-                            {local_cats().iter().map(|c| rsx! {
-                                option { key: "{c.id}", value: "{c.id}", "{c.name}" }
-                            })}
+                            option { value: "", selected: category_id().is_empty(), "(uncategorized)" }
+                            for (id, label) in category_options(&with_created(&categories, &created_categories())) {
+                                option { key: "{id}", value: "{id}", selected: category_id() == id, "{label}" }
+                            }
                         }
                     }
                 }
@@ -3315,6 +3231,7 @@ fn TransactionFormModal(
                                 error.set(None);
                                 saving.set(true);
                                 let amount_minor = match parse_money(&amount()) {
+                                    Ok(0) if !editing => { error.set(Some("Enter an amount other than zero".into())); saving.set(false); return; }
                                     Ok(v) => v,
                                     Err(e) => { error.set(Some(e)); saving.set(false); return; }
                                 };
@@ -3327,8 +3244,8 @@ fn TransactionFormModal(
                                         date: Some(date()),
                                         amount_minor: Some(amount_minor),
                                         description: Some(description()),
-                                        category_id: Some(cat_opt),
-                                        notes: Some(notes_opt),
+                                        category_id: Some(Some(cat_opt.unwrap_or_default())),
+                                        notes: Some(Some(notes_opt.unwrap_or_default())),
                                     };
                                     use_finance::update_transaction(&id, &req).await.map(|_| ())
                                 } else {
@@ -3363,7 +3280,14 @@ fn ImportCsvModal(
     on_imported: EventHandler<()>,
 ) -> Element {
     let mut schemas: Signal<Vec<ImportSchemaResponse>> = use_signal(Vec::new);
-    let mut account_id = use_signal(|| accounts.first().map(|a| a.id.clone()).unwrap_or_default());
+    let accounts: Vec<AccountResponse> = accounts
+        .into_iter()
+        .filter(|a| a.archived_at.is_none())
+        .collect();
+    // Empty means "match by IBAN" if the schema can do that, else "not chosen".
+    // Never preselected: a file in the wrong account is tedious to undo.
+    let mut account_id = use_signal(String::new);
+    let latest_file = use_latest();
     let mut schema_id = use_signal(String::new);
     let mut file_name: Signal<Option<String>> = use_signal(|| None);
     let mut file_bytes: Signal<Option<Vec<u8>>> = use_signal(|| None);
@@ -3393,14 +3317,25 @@ fn ImportCsvModal(
             return;
         };
         file_name.set(Some(file.name()));
+        file_bytes.set(None);
+        error.set(None);
+        let ticket = latest_file.start();
         spawn(async move {
-            match file.read_bytes().await {
+            let content = file.read_bytes().await;
+            if !latest_file.is(ticket) {
+                return;
+            }
+            match content {
                 Ok(bytes) => file_bytes.set(Some(bytes.to_vec())),
                 Err(e) => error.set(Some(format!("Failed to read file: {e}"))),
             }
         });
     };
 
+    let supports_auto = schemas()
+        .iter()
+        .any(|s| s.id == schema_id() && s.iban_column.is_some());
+    let account_missing = account_id().is_empty() && !supports_auto;
     let accounts_clone = accounts.clone();
     let submit = move |_| {
         if submitting() {
@@ -3454,7 +3389,7 @@ fn ImportCsvModal(
                             div { class: "font-medium text-sm mb-1", "Row errors (first {r.error_details.len()}):" }
                             ul { class: "text-xs opacity-80 max-h-32 overflow-y-auto",
                                 {r.error_details.iter().map(|e| rsx! {
-                                    li { "line {e.line}: {e.message}" }
+                                    li { key: "{e.line}", "line {e.line}: {e.message}" }
                                 })}
                             }
                         }
@@ -3474,17 +3409,14 @@ fn ImportCsvModal(
                         label { class: "label", span { class: "label-text", "Schema" } }
                         select {
                             class: "select select-bordered",
-                            value: "{schema_id}",
                             disabled: schemas().is_empty(),
                             onchange: move |e| schema_id.set(e.value()),
                             {schemas().iter().map(|s| rsx! {
-                                option { key: "{s.id}", value: "{s.id}", "{s.name}" }
+                                option { key: "{s.id}", value: "{s.id}", selected: schema_id() == s.id, "{s.name}" }
                             })}
                         }
                     }
                     {
-                        let selected = schemas().iter().find(|s| s.id == schema_id()).cloned();
-                        let supports_auto = selected.as_ref().map(|s| s.iban_column.is_some()).unwrap_or(false);
                         rsx! {
                             div { class: "form-control mb-3",
                                 label { class: "label",
@@ -3495,13 +3427,20 @@ fn ImportCsvModal(
                                 }
                                 select {
                                     class: "select select-bordered",
-                                    value: "{account_id}",
+
                                     onchange: move |e| account_id.set(e.value()),
-                                    if supports_auto {
-                                        option { value: "", "Auto (match by IBAN, or create)" }
+                                    option {
+                                        value: "",
+                                        selected: account_id().is_empty(),
+                                        if supports_auto { "Auto (match by IBAN, or create)" } else { "Choose an account" }
                                     }
                                     {accounts_clone.iter().map(|a| rsx! {
-                                        option { key: "{a.id}", value: "{a.id}", "{a.name} ({a.currency})" }
+                                        option {
+                                            key: "{a.id}",
+                                            value: "{a.id}",
+                                            selected: account_id() == a.id,
+                                            "{a.name} ({a.currency})"
+                                        }
                                     })}
                                 }
                             }
@@ -3529,7 +3468,7 @@ fn ImportCsvModal(
                         }
                         button {
                             class: "btn btn-primary",
-                            disabled: submitting() || file_bytes().is_none(),
+                            disabled: submitting() || file_bytes().is_none() || account_missing,
                             onclick: submit,
                             if submitting() { "Importing…" } else { "Import" }
                         }
@@ -3548,6 +3487,7 @@ fn SchemasTab() -> Element {
     let mut refresh = use_signal(|| 0u32);
     let mut show_create = use_signal(|| false);
     let mut edit_target: Signal<Option<ImportSchemaResponse>> = use_signal(|| None);
+    let mut delete_target: DeleteTarget = use_signal(|| None);
 
     use_effect(move || {
         let _ = refresh();
@@ -3587,16 +3527,16 @@ fn SchemasTab() -> Element {
                 table { class: "table table-zebra",
                     thead { tr {
                         th { "Name" }
-                        th { "Encoding" }
-                        th { "Delimiter" }
-                        th { "Decimal" }
+                        th { class: "hidden md:table-cell", "Encoding" }
+                        th { class: "hidden md:table-cell", "Delimiter" }
+                        th { class: "hidden md:table-cell", "Decimal" }
                         th { "" }
                     } }
                     tbody {
                         {schemas().iter().map(|s| {
                             let s_edit = s.clone();
                             let s_id_clone = s.id.clone();
-                            let s_id_delete = s.id.clone();
+                            let s_delete = (s.id.clone(), s.name.clone());
                             let is_builtin = s.is_builtin;
                             rsx! {
                                 tr { key: "{s.id}",
@@ -3606,9 +3546,9 @@ fn SchemasTab() -> Element {
                                             span { class: "badge badge-ghost badge-sm ml-2", "built-in" }
                                         }
                                     }
-                                    td { class: "opacity-60", "{s.encoding}" }
-                                    td { class: "opacity-60 font-mono text-xs", "{s.delimiter}" }
-                                    td { class: "opacity-60", "{s.decimal_separator}" }
+                                    td { class: "hidden md:table-cell opacity-60", "{s.encoding}" }
+                                    td { class: "hidden md:table-cell opacity-60 font-mono text-xs", "{s.delimiter}" }
+                                    td { class: "hidden md:table-cell opacity-60", "{s.decimal_separator}" }
                                     td { class: "text-right whitespace-nowrap",
                                         if !is_builtin {
                                             button {
@@ -3633,15 +3573,7 @@ fn SchemasTab() -> Element {
                                         if !is_builtin {
                                             button {
                                                 class: "btn btn-ghost btn-xs text-error",
-                                                onclick: move |_| {
-                                                    let id = s_id_delete.clone();
-                                                    spawn(async move {
-                                                        match use_finance::delete_import_schema(&id).await {
-                                                            Ok(_) => refresh += 1,
-                                                            Err(e) => error.set(Some(e)),
-                                                        }
-                                                    });
-                                                },
+                                                onclick: move |_| delete_target.set(Some(s_delete.clone())),
                                                 "Delete"
                                             }
                                         }
@@ -3651,6 +3583,23 @@ fn SchemasTab() -> Element {
                         })}
                     }
                 }
+            }
+        }
+        if let Some((id, name)) = delete_target() {
+            ConfirmDialog {
+                title: "Delete schema?",
+                text: format!("\"{name}\" will be deleted. Transactions imported with it stay."),
+                confirm: "Delete",
+                on_confirm: move |_| {
+                    let id = id.clone();
+                    spawn(async move {
+                        match use_finance::delete_import_schema(&id).await {
+                            Ok(_) => refresh += 1,
+                            Err(e) => error.set(Some(e)),
+                        }
+                    });
+                },
+                on_close: move |_| delete_target.set(None),
             }
         }
         if show_create() {
@@ -3909,10 +3858,9 @@ fn SchemaFormModal(
                         label { class: "label", span { class: "label-text", "Decimal separator" } }
                         select {
                             class: "select select-bordered",
-                            value: "{decimal_separator}",
                             onchange: move |e| decimal_separator.set(e.value()),
-                            option { value: "dot", "Dot (1,234.56)" }
-                            option { value: "comma", "Comma (1.234,56)" }
+                            option { value: "dot", selected: decimal_separator() == "dot", "Dot (1,234.56)" }
+                            option { value: "comma", selected: decimal_separator() == "comma", "Comma (1.234,56)" }
                         }
                     }
                     div { class: "form-control",
@@ -3952,14 +3900,13 @@ fn SchemaFormModal(
                         label { class: "label", span { class: "label-text", "Date format" } }
                         select {
                             class: "select select-bordered",
-                            value: "{date_format}",
                             onchange: move |e| date_format.set(e.value()),
-                            option { value: "DD.MM.YY", "DD.MM.YY (German)" }
-                            option { value: "DD.MM.YYYY", "DD.MM.YYYY" }
-                            option { value: "DD/MM/YYYY", "DD/MM/YYYY" }
-                            option { value: "MM/DD/YYYY", "MM/DD/YYYY (US)" }
-                            option { value: "YYYY-MM-DD", "YYYY-MM-DD (ISO)" }
-                            option { value: "YYYY-MM-DD HH:MM:SS", "YYYY-MM-DD HH:MM:SS" }
+                            option { value: "DD.MM.YY", selected: date_format() == "DD.MM.YY", "DD.MM.YY (German)" }
+                            option { value: "DD.MM.YYYY", selected: date_format() == "DD.MM.YYYY", "DD.MM.YYYY" }
+                            option { value: "DD/MM/YYYY", selected: date_format() == "DD/MM/YYYY", "DD/MM/YYYY" }
+                            option { value: "MM/DD/YYYY", selected: date_format() == "MM/DD/YYYY", "MM/DD/YYYY (US)" }
+                            option { value: "YYYY-MM-DD", selected: date_format() == "YYYY-MM-DD", "YYYY-MM-DD (ISO)" }
+                            option { value: "YYYY-MM-DD HH:MM:SS", selected: date_format() == "YYYY-MM-DD HH:MM:SS", "YYYY-MM-DD HH:MM:SS" }
                         }
                     }
                     div { class: "form-control",
@@ -3976,10 +3923,9 @@ fn SchemaFormModal(
                         label { class: "label", span { class: "label-text", "Amount sign convention" } }
                         select {
                             class: "select select-bordered",
-                            value: "{amount_sign_convention}",
                             onchange: move |e| amount_sign_convention.set(e.value()),
-                            option { value: "positive_credit", "Positive = credit (money in)" }
-                            option { value: "positive_debit", "Positive = debit (money out)" }
+                            option { value: "positive_credit", selected: amount_sign_convention() == "positive_credit", "Positive = credit (money in)" }
+                            option { value: "positive_debit", selected: amount_sign_convention() == "positive_debit", "Positive = debit (money out)" }
                         }
                     }
                     div { class: "form-control md:col-span-2",
@@ -3999,10 +3945,9 @@ fn SchemaFormModal(
                         label { class: "label", span { class: "label-text", "Currency source" } }
                         select {
                             class: "select select-bordered",
-                            value: "{currency_source}",
                             onchange: move |e| currency_source.set(e.value()),
-                            option { value: "column", "From column" }
-                            option { value: "fixed", "Fixed value" }
+                            option { value: "column", selected: currency_source() == "column", "From column" }
+                            option { value: "fixed", selected: currency_source() == "fixed", "Fixed value" }
                         }
                     }
                     if currency_source() == "column" {
@@ -4097,6 +4042,7 @@ fn ImportsTab() -> Element {
     let mut refresh = use_signal(|| 0u32);
     let mut reverting: Signal<Option<String>> = use_signal(|| None);
     let mut show_import = use_signal(|| false);
+    let mut revert_target: DeleteTarget = use_signal(|| None);
 
     use_effect(move || {
         let _ = refresh();
@@ -4148,21 +4094,25 @@ fn ImportsTab() -> Element {
             }
         } else {
             div { class: "overflow-x-auto",
-                table { class: "table table-zebra",
+                table { class: "table table-zebra table-sm sm:table-md",
                     thead { tr {
                         th { "When" }
                         th { "File" }
-                        th { "Account" }
-                        th { "Schema" }
-                        th { class: "text-right", "Created" }
-                        th { class: "text-right", "Skipped" }
-                        th { class: "text-right", "Errors" }
+                        th { class: "hidden md:table-cell", "Account" }
+                        th { class: "hidden md:table-cell", "Schema" }
+                        th { class: "hidden sm:table-cell text-right", "Created" }
+                        th { class: "hidden md:table-cell text-right", "Skipped" }
+                        th { class: "hidden md:table-cell text-right", "Errors" }
                         th { "Status" }
                         th { "" }
                     } }
                     tbody {
                         {runs().iter().map(|r| {
-                            let when = r.created_at.get(..10).unwrap_or(&r.created_at).to_string();
+                            let when = local_time::date_time(&r.created_at);
+                            let question = format!(
+                                "All {} transactions imported from \"{}\" will be deleted.",
+                                r.summary.created, r.source.filename,
+                            );
                             let account_name = account_lookup().get(&r.account_id).cloned().unwrap_or_else(|| "—".into());
                             let schema_name = schemas().get(&r.schema_id).cloned().unwrap_or_else(|| "—".into());
                             let status = r.status.clone();
@@ -4171,14 +4121,17 @@ fn ImportsTab() -> Element {
                             let busy = reverting().as_deref() == Some(run_id.as_str());
                             rsx! {
                                 tr { key: "{r.id}",
-                                    td { class: "whitespace-nowrap", "{when}" }
-                                    td { class: "max-w-xs truncate", title: "{r.source.filename}", "{r.source.filename}" }
-                                    td { "{account_name}" }
-                                    td { class: "opacity-70", "{schema_name}" }
-                                    td { class: "text-right", "{r.summary.created}" }
-                                    td { class: "text-right opacity-70", "{r.summary.skipped_duplicate}" }
+                                    td { class: "sm:whitespace-nowrap",
+                                            "{when}"
+                                            div { class: "sm:hidden text-xs opacity-70", "{r.summary.created} created" }
+                                        }
+                                    td { class: "max-w-[8rem] md:max-w-xs truncate", title: "{r.source.filename}", "{r.source.filename}" }
+                                    td { class: "hidden md:table-cell", "{account_name}" }
+                                    td { class: "hidden md:table-cell opacity-70", "{schema_name}" }
+                                    td { class: "hidden sm:table-cell text-right", "{r.summary.created}" }
+                                    td { class: "hidden md:table-cell text-right opacity-70", "{r.summary.skipped_duplicate}" }
                                     td {
-                                        class: if r.summary.errored > 0 { "text-right text-error" } else { "text-right opacity-70" },
+                                        class: if r.summary.errored > 0 { "hidden md:table-cell text-right text-error" } else { "hidden md:table-cell text-right opacity-70" },
                                         "{r.summary.errored}"
                                     }
                                     td {
@@ -4193,17 +4146,7 @@ fn ImportsTab() -> Element {
                                             button {
                                                 class: "btn btn-ghost btn-xs text-error",
                                                 disabled: busy,
-                                                onclick: move |_| {
-                                                    let id = run_id.clone();
-                                                    reverting.set(Some(id.clone()));
-                                                    spawn(async move {
-                                                        match use_finance::revert_import_run(&id).await {
-                                                            Ok(_) => refresh += 1,
-                                                            Err(e) => error.set(Some(e)),
-                                                        }
-                                                        reverting.set(None);
-                                                    });
-                                                },
+                                                onclick: move |_| revert_target.set(Some((run_id.clone(), question.clone()))),
                                                 if busy { "Reverting…" } else { "Revert" }
                                             }
                                         }
@@ -4213,6 +4156,25 @@ fn ImportsTab() -> Element {
                         })}
                     }
                 }
+            }
+        }
+        if let Some((id, question)) = revert_target() {
+            ConfirmDialog {
+                title: "Revert import?",
+                text: question,
+                confirm: "Revert",
+                on_confirm: move |_| {
+                    let id = id.clone();
+                    reverting.set(Some(id.clone()));
+                    spawn(async move {
+                        match use_finance::revert_import_run(&id).await {
+                            Ok(_) => refresh += 1,
+                            Err(e) => error.set(Some(e)),
+                        }
+                        reverting.set(None);
+                    });
+                },
+                on_close: move |_| revert_target.set(None),
             }
         }
         if show_import() {
@@ -4228,10 +4190,12 @@ fn ImportsTab() -> Element {
 #[component]
 fn ReconcileModal(
     account: AccountResponse,
+    /// A past check changed, and with it the balance.
+    on_changed: EventHandler<()>,
     on_close: EventHandler<()>,
     on_done: EventHandler<()>,
 ) -> Element {
-    let today = today_iso();
+    let today = local_time::today();
     let mut on_date = use_signal(|| today.clone());
     let mut actual = use_signal(String::new);
     let mut note = use_signal(String::new);
@@ -4240,6 +4204,12 @@ fn ReconcileModal(
     let mut error: Signal<Option<String>> = use_signal(|| None);
     let mut busy = use_signal(|| false);
     let mut refresh = use_signal(|| 0u32);
+    let mut delete_target: DeleteTarget = use_signal(|| None);
+    let mut snapshot_changed = move || {
+        refresh += 1;
+        preview.set(None);
+        on_changed.call(());
+    };
 
     let acc_id = account.id.clone();
     let currency = account.currency.clone();
@@ -4249,8 +4219,9 @@ fn ReconcileModal(
         let _ = refresh();
         let id = acc_id_for_snaps.clone();
         spawn(async move {
-            if let Ok(list) = use_finance::list_account_snapshots(&id).await {
-                snapshots.set(list);
+            match use_finance::list_account_snapshots(&id).await {
+                Ok(list) => snapshots.set(list),
+                Err(e) => error.set(Some(e)),
             }
         });
     });
@@ -4276,8 +4247,12 @@ fn ReconcileModal(
         busy.set(true);
         error.set(None);
         spawn(async move {
-            match use_finance::reconcile_preview(&id, &req).await {
-                Ok(p) => preview.set(Some(p)),
+            let result = use_finance::reconcile_preview(&id, &req).await;
+            let unchanged = *on_date.peek() == req.on_date
+                && parse_money(&actual.peek()) == Ok(req.actual_balance_minor);
+            match result {
+                Ok(p) if unchanged => preview.set(Some(p)),
+                Ok(_) => {}
                 Err(e) => error.set(Some(e)),
             }
             busy.set(false);
@@ -4339,7 +4314,10 @@ fn ReconcileModal(
                             r#type: "date",
                             class: "input input-bordered",
                             value: "{on_date}",
-                            oninput: move |e| on_date.set(e.value()),
+                            oninput: move |e| {
+                                on_date.set(e.value());
+                                preview.set(None);
+                            },
                         }
                     }
                     div { class: "form-control",
@@ -4352,7 +4330,10 @@ fn ReconcileModal(
                             class: "input input-bordered text-right font-mono",
                             placeholder: "0.00",
                             value: "{actual}",
-                            oninput: move |e| actual.set(e.value()),
+                            oninput: move |e| {
+                                actual.set(e.value());
+                                preview.set(None);
+                            },
                         }
                     }
                 }
@@ -4398,7 +4379,7 @@ fn ReconcileModal(
                         ul { class: "text-xs",
                             {snapshots().iter().map(|s| {
                                 let s_id = s.id.clone();
-                                let s_id_del = s.id.clone();
+                                let s_delete = (s.id.clone(), s.on_date.clone());
                                 let drift = s.drift_minor;
                                 let date = s.on_date.clone();
                                 rsx! {
@@ -4419,7 +4400,7 @@ fn ReconcileModal(
                                                         let id = s_id.clone();
                                                         spawn(async move {
                                                             match use_finance::recompute_snapshot(&id).await {
-                                                                Ok(_) => refresh += 1,
+                                                                Ok(_) => snapshot_changed(),
                                                                 Err(e) => error.set(Some(e)),
                                                             }
                                                         });
@@ -4429,15 +4410,7 @@ fn ReconcileModal(
                                             }
                                             button {
                                                 class: "btn btn-ghost btn-xs text-error",
-                                                onclick: move |_| {
-                                                    let id = s_id_del.clone();
-                                                    spawn(async move {
-                                                        match use_finance::delete_snapshot(&id).await {
-                                                            Ok(_) => refresh += 1,
-                                                            Err(e) => error.set(Some(e)),
-                                                        }
-                                                    });
-                                                },
+                                                onclick: move |_| delete_target.set(Some(s_delete.clone())),
                                                 "Delete"
                                             }
                                         }
@@ -4465,13 +4438,46 @@ fn ReconcileModal(
                 }
             }
         }
+        if let Some((id, name)) = delete_target() {
+            ConfirmDialog {
+                title: "Delete reconciliation?",
+                text: format!("The check of {name} and its adjustment will be deleted."),
+                confirm: "Delete",
+                on_confirm: move |_| {
+                    let id = id.clone();
+                    spawn(async move {
+                        match use_finance::delete_snapshot(&id).await {
+                            Ok(_) => snapshot_changed(),
+                            Err(e) => error.set(Some(e)),
+                        }
+                    });
+                },
+                on_close: move |_| delete_target.set(None),
+            }
+        }
     }
+}
+
+const PATTERN_KINDS: [(&str, &str); 4] = [
+    ("substring", "Contains"),
+    ("starts_with", "Starts with"),
+    ("wildcard", "Wildcard"),
+    ("regex", "Regex"),
+];
+
+fn pattern_kind_label(value: &str) -> String {
+    PATTERN_KINDS
+        .iter()
+        .find(|(id, _)| *id == value)
+        .map_or(value, |(_, label)| label)
+        .to_string()
 }
 
 #[component]
 fn RulesTab() -> Element {
     let mut rules: Signal<Vec<FinanceRuleResponse>> = use_signal(Vec::new);
-    let mut categories: Signal<HashMap<String, String>> = use_signal(HashMap::new);
+    let mut categories: Signal<Vec<FinanceCategoryResponse>> = use_signal(Vec::new);
+    let mut delete_target: DeleteTarget = use_signal(|| None);
     let mut loading = use_signal(|| true);
     let mut error: Signal<Option<String>> = use_signal(|| None);
     let mut refresh = use_signal(|| 0u32);
@@ -4482,6 +4488,12 @@ fn RulesTab() -> Element {
     let mut reordering = use_signal(|| false);
     let mut drag_rule_idx: Signal<Option<usize>> = use_signal(|| None);
     let mut drop_rule_idx: Signal<Option<usize>> = use_signal(|| None);
+    use_drag_cleanup(move || {
+        if drag_rule_idx.peek().is_some() {
+            drag_rule_idx.set(None);
+            drop_rule_idx.set(None);
+        }
+    });
 
     use_effect(move || {
         let _ = refresh();
@@ -4495,7 +4507,7 @@ fn RulesTab() -> Element {
                 Err(e) => error.set(Some(e)),
             }
             if let Ok(cats) = use_finance::list_categories().await {
-                categories.set(cats.into_iter().map(|c| (c.id, c.name)).collect());
+                categories.set(cats);
             }
             loading.set(false);
         });
@@ -4554,7 +4566,7 @@ fn RulesTab() -> Element {
     };
 
     rsx! {
-        div { class: "flex justify-between items-center mb-4",
+        div { class: "flex flex-wrap justify-between items-center gap-2 mb-4",
             h2 { class: "text-xl font-semibold", "Categorization rules" }
             div { class: "flex gap-2",
                 button {
@@ -4593,9 +4605,9 @@ fn RulesTab() -> Element {
                     thead { tr {
                         th { class: "w-10", "" }
                         th { "Name" }
-                        th { "Pattern" }
-                        th { "Match" }
-                        th { "Category" }
+                        th { class: "hidden sm:table-cell", "Pattern" }
+                        th { class: "hidden md:table-cell", "Match" }
+                        th { class: "hidden sm:table-cell", "Category" }
                         th { "" }
                     } }
                     tbody {
@@ -4606,9 +4618,9 @@ fn RulesTab() -> Element {
                         },
                         {rules().iter().enumerate().map(|(idx, r)| {
                             let r_edit = r.clone();
-                            let r_id = r.id.clone();
-                            let category_name = categories().get(&r.category_id).cloned().unwrap_or_else(|| "—".into());
-                            let kind = r.pattern_kind.clone();
+                            let r_delete = (r.id.clone(), r.name.clone());
+                            let category_name = category_label(&categories(), &r.category_id).unwrap_or_else(|| "—".into());
+                            let kind = pattern_kind_label(&r.pattern_kind);
                             let enabled = r.enabled;
                             let drag_source = *drag_rule_idx.read() == Some(idx);
                             let drag_from = *drag_rule_idx.read();
@@ -4643,6 +4655,7 @@ fn RulesTab() -> Element {
                                         onpointerdown: move |e: Event<PointerData>| {
                                             e.stop_propagation();
                                             e.prevent_default();
+                                            release_pointer(&e);
                                             drag_rule_idx.set(Some(idx));
                                             drop_rule_idx.set(Some(idx));
                                         },
@@ -4657,10 +4670,11 @@ fn RulesTab() -> Element {
                                     td {
                                         "{r.name}"
                                         if !enabled { span { class: "badge badge-ghost ml-2 text-xs", "disabled" } }
+                                            div { class: "sm:hidden text-xs opacity-70", "{category_name}" }
                                     }
-                                    td { class: "font-mono text-xs", "{r.pattern}" }
-                                    td { class: "opacity-70 text-xs", "{kind}" }
-                                    td { "{category_name}" }
+                                    td { class: "hidden sm:table-cell font-mono text-xs break-all", "{r.pattern}" }
+                                    td { class: "hidden md:table-cell opacity-70 text-xs", "{kind}" }
+                                    td { class: "hidden sm:table-cell", "{category_name}" }
                                     td { class: "text-right whitespace-nowrap",
                                         button {
                                             class: "btn btn-ghost btn-xs",
@@ -4669,15 +4683,7 @@ fn RulesTab() -> Element {
                                         }
                                         button {
                                             class: "btn btn-ghost btn-xs text-error",
-                                            onclick: move |_| {
-                                                let id = r_id.clone();
-                                                spawn(async move {
-                                                    match use_finance::delete_rule(&id).await {
-                                                        Ok(_) => refresh += 1,
-                                                        Err(e) => error.set(Some(e)),
-                                                    }
-                                                });
-                                            },
+                                            onclick: move |_| delete_target.set(Some(r_delete.clone())),
                                             "Delete"
                                         }
                                     }
@@ -4686,6 +4692,23 @@ fn RulesTab() -> Element {
                         })}
                     }
                 }
+            }
+        }
+        if let Some((id, name)) = delete_target() {
+            ConfirmDialog {
+                title: "Delete rule?",
+                text: format!("\"{name}\" will be deleted. Transactions keep their categories until the rules are applied again."),
+                confirm: "Delete",
+                on_confirm: move |_| {
+                    let id = id.clone();
+                    spawn(async move {
+                        match use_finance::delete_rule(&id).await {
+                            Ok(_) => refresh += 1,
+                            Err(e) => error.set(Some(e)),
+                        }
+                    });
+                },
+                on_close: move |_| delete_target.set(None),
             }
         }
         if show_create() {
@@ -4711,7 +4734,7 @@ fn RulesTab() -> Element {
 #[derive(Clone, PartialEq)]
 pub struct RulePrefill {
     pub pattern: String,
-    /// Pre-selected category, falls back to "first category" when None.
+    /// Preselected category. Without one the user has to choose.
     pub category_id: Option<String>,
     /// Used as a starting name (typically derived from the transaction
     /// description), but the user can change it before saving.
@@ -4722,13 +4745,13 @@ pub struct RulePrefill {
 fn RuleFormModal(
     initial: Option<FinanceRuleResponse>,
     #[props(default)] prefill: Option<RulePrefill>,
-    categories: HashMap<String, String>,
+    categories: Vec<FinanceCategoryResponse>,
     on_close: EventHandler<()>,
     on_saved: EventHandler<()>,
 ) -> Element {
     let is_edit = initial.is_some();
     let editing_id = initial.as_ref().map(|r| r.id.clone());
-    let initial_priority = initial.as_ref().map(|r| r.priority).unwrap_or(0);
+    let mut priority = use_signal(|| initial.as_ref().map(|r| r.priority).unwrap_or(0));
 
     let mut name = use_signal(|| {
         initial
@@ -4757,27 +4780,25 @@ fn RuleFormModal(
             .as_ref()
             .map(|r| r.category_id.clone())
             .or_else(|| prefill.as_ref().and_then(|p| p.category_id.clone()))
-            .or_else(|| categories.iter().next().map(|(k, _)| k.clone()))
             .unwrap_or_default()
     });
     let mut enabled = use_signal(|| initial.as_ref().map(|r| r.enabled).unwrap_or(true));
 
-    let mut local_cats: Signal<HashMap<String, String>> = use_signal(|| categories);
+    let mut created_categories: Signal<Vec<FinanceCategoryResponse>> = use_signal(Vec::new);
     let mut show_new_cat = use_signal(|| false);
     let mut new_cat_name = use_signal(String::new);
     let mut new_cat_busy = use_signal(|| false);
 
     let mut test_results: Signal<Option<TestRuleResponse>> = use_signal(|| None);
     let mut submitting = use_signal(|| false);
+    let mut changed = use_signal(|| false);
     let mut applying = use_signal(|| false);
     let mut apply_result: Signal<Option<(u32, u32)>> = use_signal(|| None);
     let mut error: Signal<Option<String>> = use_signal(|| None);
 
-    let cat_options = use_memo(move || {
-        let mut v: Vec<(String, String)> = local_cats().into_iter().collect();
-        v.sort_by(|a, b| a.1.cmp(&b.1));
-        v
-    });
+    let cat_options = category_options(&with_created(&categories, &created_categories()));
+    // Set once a new rule is stored, so that a second attempt does not add it again.
+    let mut saved_id: Signal<Option<String>> = use_signal(|| editing_id.clone());
 
     let run_test = move |_| {
         let req = TestRuleRequest {
@@ -4785,92 +4806,69 @@ fn RuleFormModal(
             pattern_kind: pattern_kind(),
             case_insensitive: case_insensitive(),
         };
+        error.set(None);
         spawn(async move {
-            match use_finance::test_rule(&req).await {
+            let result = use_finance::test_rule(&req).await;
+            let unchanged = *pattern.peek() == req.pattern
+                && *pattern_kind.peek() == req.pattern_kind
+                && *case_insensitive.peek() == req.case_insensitive;
+            if !unchanged {
+                return;
+            }
+            match result {
                 Ok(r) => test_results.set(Some(r)),
                 Err(e) => error.set(Some(e)),
             }
         });
     };
 
-    let build_req = move || -> std::result::Result<FinanceRuleRequest, String> {
-        Ok(FinanceRuleRequest {
+    let mut submit = move |apply: bool| {
+        if submitting() || applying() {
+            return;
+        }
+        if category_id().is_empty() {
+            error.set(Some("Choose a category".into()));
+            return;
+        }
+        let req = FinanceRuleRequest {
             name: name(),
             pattern: pattern(),
             pattern_kind: pattern_kind(),
             case_insensitive: case_insensitive(),
             category_id: category_id(),
-            priority: initial_priority,
+            priority: priority(),
             enabled: enabled(),
-        })
-    };
-
-    let editing_id_a = editing_id.clone();
-    let submit = move |_| {
-        if submitting() || applying() {
-            return;
-        }
-        let req = match build_req() {
-            Ok(r) => r,
-            Err(e) => {
-                error.set(Some(e));
-                return;
-            }
         };
         submitting.set(true);
         error.set(None);
-        let editing_id = editing_id_a.clone();
         spawn(async move {
-            let result = match editing_id {
-                Some(id) => use_finance::update_rule(&id, &req).await,
+            let existing = saved_id.peek().clone();
+            let saved = match &existing {
+                Some(id) => use_finance::update_rule(id, &req).await,
                 None => use_finance::create_rule(&req).await,
             };
-            match result {
-                Ok(_) => on_saved.call(()),
-                Err(e) => {
-                    error.set(Some(e));
-                    submitting.set(false);
-                }
-            }
-        });
-    };
-
-    let editing_id_b = editing_id.clone();
-    let submit_and_apply = move |_| {
-        if submitting() || applying() {
-            return;
-        }
-        let req = match build_req() {
-            Ok(r) => r,
-            Err(e) => {
-                error.set(Some(e));
-                return;
-            }
-        };
-        submitting.set(true);
-        error.set(None);
-        apply_result.set(None);
-        let editing_id = editing_id_b.clone();
-        spawn(async move {
-            let saved = match editing_id {
-                Some(id) => use_finance::update_rule(&id, &req).await,
-                None => use_finance::create_rule(&req).await,
-            };
+            submitting.set(false);
             match saved {
-                Ok(_) => {
-                    submitting.set(false);
-                    applying.set(true);
-                    match use_finance::apply_rules().await {
-                        Ok(s) => apply_result.set(Some((s.updated, s.still_unmatched))),
-                        Err(e) => error.set(Some(e)),
-                    }
-                    applying.set(false);
+                Ok(rule) => {
+                    saved_id.set(Some(rule.id));
+                    priority.set(rule.priority);
+                    changed.set(true);
                 }
                 Err(e) => {
                     error.set(Some(e));
-                    submitting.set(false);
+                    return;
                 }
             }
+            if !apply {
+                on_saved.call(());
+                return;
+            }
+            applying.set(true);
+            match use_finance::apply_rules().await {
+                Ok(s) => apply_result.set(Some((s.updated, s.still_unmatched))),
+                Err(e) => error.set(Some(format!("The rule is saved, but not applied: {e}"))),
+            }
+            applying.set(false);
         });
     };
 
@@ -4900,19 +4898,23 @@ fn RuleFormModal(
                             class: "input input-bordered font-mono",
                             value: "{pattern}",
                             placeholder: "e.g. spotify, PayPal*Amazon*, ^Miete",
-                            oninput: move |e| pattern.set(e.value()),
+                            oninput: move |e| {
+                                pattern.set(e.value());
+                                test_results.set(None);
+                            },
                         }
                     }
                     div { class: "form-control min-w-0",
                         span { class: "block text-sm pb-2", "Match" }
                         select {
                             class: "select select-bordered w-full",
-                            value: "{pattern_kind}",
-                            onchange: move |e| pattern_kind.set(e.value()),
-                            option { value: "substring", "Contains" }
-                            option { value: "starts_with", "Starts with" }
-                            option { value: "wildcard", "Wildcard" }
-                            option { value: "regex", "Regex" }
+                            onchange: move |e| {
+                                pattern_kind.set(e.value());
+                                test_results.set(None);
+                            },
+                            for (id, label) in PATTERN_KINDS {
+                                option { key: "{id}", value: id, selected: pattern_kind() == id, {label} }
+                            }
                         }
                     }
                     div { class: "form-control min-w-0",
@@ -4922,7 +4924,10 @@ fn RuleFormModal(
                                 r#type: "checkbox",
                                 class: "checkbox checkbox-sm",
                                 checked: case_insensitive(),
-                                oninput: move |e| case_insensitive.set(e.checked()),
+                                oninput: move |e| {
+                                    case_insensitive.set(e.checked());
+                                    test_results.set(None);
+                                },
                             }
                             span { class: "label-text", "Case-insensitive" }
                         }
@@ -4956,16 +4961,14 @@ fn RuleFormModal(
                                         let name = new_cat_name().trim().to_string();
                                         spawn(async move {
                                             let req = CreateFinanceCategoryRequest {
-                                                name: name.clone(),
+                                                name,
                                                 parent_id: None,
                                                 colour: None,
                                             };
                                             match use_finance::create_category(&req).await {
                                                 Ok(c) => {
-                                                    let new_id = c.id.clone();
-                                                    let new_name = c.name.clone();
-                                                    local_cats.with_mut(|m| { m.insert(new_id.clone(), new_name); });
-                                                    category_id.set(new_id);
+                                                    category_id.set(c.id.clone());
+                                                    created_categories.write().push(c);
                                                     show_new_cat.set(false);
                                                 }
                                                 Err(e) => error.set(Some(e)),
@@ -4985,9 +4988,9 @@ fn RuleFormModal(
                         } else {
                             select {
                                 class: "select select-bordered w-full",
-                                value: "{category_id}",
                                 onchange: move |e| category_id.set(e.value()),
-                                {cat_options().into_iter().map(|(id, n)| rsx! {
+                                option { value: "", disabled: true, selected: category_id().is_empty(), "Choose a category" }
+                                {cat_options.into_iter().map(|(id, n)| rsx! {
                                     option {
                                         key: "{id}",
                                         value: "{id}",
@@ -5051,28 +5054,25 @@ fn RuleFormModal(
                     button {
                         class: "btn btn-ghost",
                         onclick: move |_| {
-                            if apply_result().is_some() {
-                                // An apply already wrote new categories;
-                                // the parent must refresh — route through
-                                // on_saved (which both refreshes and closes).
+                            if changed() {
                                 on_saved.call(());
                             } else {
                                 on_close.call(());
                             }
                         },
-                        if apply_result().is_some() { "Close" } else { "Cancel" }
+                        if changed() { "Close" } else { "Cancel" }
                     }
                     if apply_result().is_none() {
                         button {
                             class: "btn",
                             disabled: submitting() || applying(),
-                            onclick: submit_and_apply,
+                            onclick: move |_| submit(true),
                             if applying() { "Applying…" } else { "Save & apply" }
                         }
                         button {
                             class: "btn btn-primary",
                             disabled: submitting() || applying(),
-                            onclick: submit,
+                            onclick: move |_| submit(false),
                             if submitting() { "Saving…" } else if is_edit { "Save" } else { "Create" }
                         }
                     }

@@ -48,3 +48,21 @@ where
         Rc::new(Guard { cb })
     });
 }
+
+/// A touch stays bound to the element it started on, so without this the
+/// elements a finger moves over never get `pointerenter`.
+pub fn release_pointer(event: &Event<PointerData>) {
+    let Some(pointer) = event.data().downcast::<web_sys::PointerEvent>().cloned() else {
+        return;
+    };
+    let mut element = pointer
+        .target()
+        .and_then(|t| t.dyn_into::<web_sys::Element>().ok());
+    while let Some(current) = element {
+        if current.has_pointer_capture(pointer.pointer_id()) {
+            let _ = current.release_pointer_capture(pointer.pointer_id());
+            return;
+        }
+        element = current.parent_element();
+    }
+}

@@ -68,6 +68,7 @@ crates/uncloud-server/
     storage_migration.rs  ← Offline `migrate` subcommand: idempotency, hash verification, version archives, cleanup
     storage_s3.rs         ← S3Storage backend against a MinIO container
     storage_sftp.rs       ← SftpStorage backend (password + private-key auth, TOFU host-key pinning)
+    finance_*.rs          ← CSV import, categories, rules, balance checks and settlements
     mail.rs               ← Mail sync, reading and forwarding against a GreenMail container
     backup.rs             ← Backup dump → restore round-trip (marked `#[ignore]` — needs Mongo)
 ```

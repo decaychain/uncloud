@@ -35,4 +35,4 @@ The original roadmap items — App Platform, S3-Compatible API, and unified Back
 - Designed around making CSV re-imports safe: stable `source_ref` hash per row, imported fields separated from user-applied fields with provenance, transaction-with-legs schema from day one to leave splits as a future addition without a migration.
 - Design: [finance-tracker-design.md](finance-tracker-design.md).
 - Foundation (manual entry: accounts/categories/transactions) shipped. CSV import (Sparkasse CAMT V8 profile) shipped, with the `ImportProfile` trait set up so additional bank formats can be plugged in.
-- Remaining: pending-settlements module, rules engine, transaction splits in the UI, additional bank profiles.
+- Remaining: transaction splits in the UI, currencies without two decimals.
