@@ -202,9 +202,11 @@ cargo test -p uncloud-server --test backup -- --ignored
 
 End-to-end CLI smoke (`init` / `create` / `list` / `check` / `restore --dry-run`) is verified manually on an empty database.
 
-### Desktop app (`crates/uncloud-desktop/src/lib.rs`)
+### Desktop app (`crates/uncloud-desktop/src/`)
 
 Unit tests for the startup auto-login policy: the retry schedule (`auto_login_retry_delay_doubles_to_a_minute`) and which login errors end the retries (`only_a_refusal_of_the_credentials_ends_auto_login`).
+
+`reading_the_folder_is_not_a_change` (`file_watcher.rs`) checks that the filesystem watcher reports writes but not reads, so that a sync does not trigger the next one.
 
 ```bash
 cargo test -p uncloud-desktop --lib

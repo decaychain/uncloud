@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{Config, Event, EventKind, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher};
 use tauri::{async_runtime, AppHandle};
 use tokio::sync::mpsc;
 use tokio::sync::{Mutex, RwLock};
@@ -37,6 +37,19 @@ struct WatcherSignal {
     resurrects: bool,
 }
 
+/// Report changes only. Every sync opens the folders it scans, so a watcher
+/// that also reports opens makes each sync trigger the next one, forever.
+fn watch_changes(
+    root: &Path,
+    handler: impl FnMut(notify::Result<Event>) + Send + 'static,
+) -> notify::Result<RecommendedWatcher> {
+    let config =
+        Config::default().with_event_kinds(EventKindMask::CORE | EventKindMask::ACCESS_CLOSE);
+    let mut watcher = RecommendedWatcher::new(handler, config)?;
+    watcher.watch(root, RecursiveMode::Recursive)?;
+    Ok(watcher)
+}
+
 /// Spawn a recursive watcher on `root`, debounced. Each batch of events
 /// (separated by [`DEBOUNCE`] of silence) fires one [`spawn_sync`] call.
 ///
@@ -58,7 +71,7 @@ pub fn start(
     // engine treats scan-time absence as authoritative, and we don't
     // want a delete event to invalidate its own pending state.
     let (tx, mut rx) = mpsc::unbounded_channel::<WatcherSignal>();
-    let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| match res {
+    let watcher = watch_changes(root, move |res| match res {
         Ok(event) => {
             let resurrects = matches!(event.kind, EventKind::Create(_) | EventKind::Modify(_));
             let _ = tx.send(WatcherSignal {
@@ -68,7 +81,6 @@ pub fn start(
         }
         Err(e) => warn!("file watcher: {}", e),
     })?;
-    watcher.watch(root, RecursiveMode::Recursive)?;
     info!("file watcher: watching {}", root.display());
 
     async_runtime::spawn(async move {
@@ -145,5 +157,51 @@ pub fn start_or_log(
             error!("file watcher start failed for {}: {}", root.display(), e);
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
+
+    fn drain(rx: &Receiver<Event>) -> Vec<Event> {
+        let mut events = Vec::new();
+        loop {
+            match rx.recv_timeout(Duration::from_millis(300)) {
+                Ok(event) => events.push(event),
+                Err(RecvTimeoutError::Timeout) => return events,
+                Err(RecvTimeoutError::Disconnected) => panic!("watcher stopped"),
+            }
+        }
+    }
+
+    #[test]
+    fn reading_the_folder_is_not_a_change() {
+        let root = std::env::temp_dir().join(format!("uncloud-watcher-{}", std::process::id()));
+        let sub = root.join("sub");
+        let file = sub.join("a.txt");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(&file, "one").unwrap();
+
+        let (tx, rx) = channel();
+        let watcher = watch_changes(&root, move |event| {
+            let _ = tx.send(event.unwrap());
+        })
+        .unwrap();
+        drain(&rx);
+
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(&sub).unwrap().count(), 1);
+        assert_eq!(std::fs::read(&file).unwrap(), b"one");
+        let after_read = drain(&rx);
+
+        std::fs::write(&file, "two").unwrap();
+        let after_write = drain(&rx);
+
+        drop(watcher);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(after_read.is_empty(), "{after_read:?}");
+        assert!(after_write.iter().any(|e| e.paths.contains(&file)));
     }
 }
