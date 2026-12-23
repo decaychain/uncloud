@@ -1056,18 +1056,13 @@ async fn commit_object(
     target: Target,
     staged: Staged,
 ) -> S3Result<File> {
-    let (state, user) = (state.clone(), user.clone());
-    super::files::finish_after_disconnect(async move {
-        let backend = target.backend.clone();
-        let temp_path = staged.temp_path.clone();
-        let result = commit_staged(&state, &user, target, staged).await;
-        if result.is_err() {
-            let _ = backend.abort_temp(&temp_path).await;
-        }
-        result
-    })
-    .await
-    .map_err(internal_error)?
+    let backend = target.backend.clone();
+    let temp_path = staged.temp_path.clone();
+    let result = commit_staged(state, user, target, staged).await;
+    if result.is_err() {
+        let _ = backend.abort_temp(&temp_path).await;
+    }
+    result
 }
 
 async fn commit_staged(
@@ -1256,7 +1251,12 @@ async fn put_object(
         Some(source) => stage_copy(&state, &*target.backend, source, None).await?,
         None => stage_request_body(&state, &*target.backend, request).await?,
     };
-    let file = commit_object(&state, user, target, staged).await?;
+    let user = user.0.clone();
+    let file = super::files::finish_after_disconnect(async move {
+        commit_object(&state, &user, target, staged).await
+    })
+    .await
+    .map_err(internal_error)??;
     Ok(if is_copy {
         copy_result("CopyObjectResult", &file.checksum_sha256)
     } else {
@@ -1541,6 +1541,17 @@ fn select_parts<'a>(
         .collect()
 }
 
+// A retry or abort can arrive while a disconnected completion still runs.
+// Serialize the final operations before looking up the upload so only one
+// can consume its parts. Keep this separate from the file content locks.
+async fn lock_multipart(upload_id: &str) -> tokio::sync::MutexGuard<'static, ()> {
+    use tokio::sync::Mutex;
+    static LOCKS: [Mutex<()>; 256] = [const { Mutex::const_new(()) }; 256];
+    LOCKS[Sha256::digest(upload_id.as_bytes())[0] as usize]
+        .lock()
+        .await
+}
+
 async fn complete_multipart_upload(
     state: Arc<AppState>,
     user: &S3User,
@@ -1551,7 +1562,7 @@ async fn complete_multipart_upload(
 ) -> S3Result<Response> {
     validate_bucket(user, bucket)?;
     let params = parse_query(raw_query);
-    let upload = find_upload(&state, user, upload_id_param(&params)?).await?;
+    let upload_id = upload_id_param(&params)?;
 
     let malformed = || {
         s3_error_response(
@@ -1566,6 +1577,8 @@ async fn complete_multipart_upload(
     let listed = parse_completed_parts(&body)
         .filter(|parts| !parts.is_empty())
         .ok_or_else(malformed)?;
+    let guard = lock_multipart(upload_id).await;
+    let upload = find_upload(&state, user, upload_id).await?;
     let parts = select_parts(&upload.parts, &listed)
         .map_err(|(code, message)| s3_error_response(StatusCode::BAD_REQUEST, code, message))?;
 
@@ -1592,24 +1605,26 @@ async fn complete_multipart_upload(
 
     let backend = target.backend.clone();
     let temp_paths: Vec<String> = parts.iter().map(|part| part.temp_path.clone()).collect();
-    let (temp_path, checksum) = backend
-        .concat_temps(&temp_paths)
-        .await
-        .map_err(internal_error)?;
-    let file = commit_object(
-        &state,
-        user,
-        target,
-        Staged {
+    // Keep concatenation, commit and successful cleanup in the same task.
+    // On failure the original parts remain available for another attempt.
+    let user = user.0.clone();
+    let file = super::files::finish_after_disconnect(async move {
+        let _guard = guard;
+        let (temp_path, checksum) = backend
+            .concat_temps(&temp_paths)
+            .await
+            .map_err(internal_error)?;
+        let staged = Staged {
             temp_path,
             size,
             checksum,
-        },
-    )
-    .await?;
-
-    // Only now: until the object exists, the client may retry the completion.
-    discard_upload(&state, &*backend, &upload).await;
+        };
+        let file = commit_object(&state, &user, target, staged).await?;
+        discard_upload(&state, &*backend, &upload).await;
+        S3Result::Ok(file)
+    })
+    .await
+    .map_err(internal_error)??;
 
     let body = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -1633,7 +1648,9 @@ async fn abort_multipart_upload(
 ) -> S3Result<Response> {
     validate_bucket(user, bucket)?;
     let params = parse_query(raw_query);
-    let upload = find_upload(&state, user, upload_id_param(&params)?).await?;
+    let upload_id = upload_id_param(&params)?;
+    let _guard = lock_multipart(upload_id).await;
+    let upload = find_upload(&state, user, upload_id).await?;
     let backend = state
         .storage
         .get_backend(upload.storage_id)
