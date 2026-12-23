@@ -109,6 +109,7 @@ pub async fn restore_version(
     let version_id = ObjectId::parse_str(&version_id_str)
         .map_err(|_| AppError::BadRequest("Invalid version ID".to_string()))?;
 
+    let _guard = super::files::lock_content(file_id).await;
     let files_coll = state.db.collection::<File>("files");
     let file = files_coll
         .find_one(doc! { "_id": file_id, "owner_id": user.id, "deleted_at": bson::Bson::Null })

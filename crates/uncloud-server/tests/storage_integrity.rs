@@ -686,3 +686,42 @@ async fn reopening_a_recent_vault_keeps_its_folder_path() {
     assert_eq!(list[0]["folder_path"], "Private/Keys");
     app.cleanup().await;
 }
+
+#[tokio::test]
+async fn concurrent_replacements_of_the_same_revision_have_one_winner() {
+    use axum_test::multipart::{MultipartForm, Part};
+    use sha2::{Digest, Sha256};
+
+    let app = TestApp::new().await;
+    app.register_and_login("alice").await;
+    let id = upload(&app, "vault.kdbx", "one", None).await;
+    let based_on = |base: &str, new: &str| {
+        let checksum = hex::encode(Sha256::digest(base));
+        app.server
+            .post(&format!(
+                "/api/files/{id}/content?expected_checksum={checksum}"
+            ))
+            .multipart(MultipartForm::new().add_part(
+                "file",
+                Part::bytes(new.as_bytes().to_vec()).file_name("vault.kdbx"),
+            ))
+    };
+
+    let (a, b) = tokio::join!(async { based_on("one", "two").await }, async {
+        based_on("one", "three").await
+    });
+    let winner = match (a.status_code(), b.status_code()) {
+        (StatusCode::OK, StatusCode::CONFLICT) => "two",
+        (StatusCode::CONFLICT, StatusCode::OK) => "three",
+        statuses => panic!("expected exactly one successful replacement: {statuses:?}"),
+    };
+    assert_eq!(content(&app, &id).await, winner);
+    let versions: Vec<Value> = app
+        .server
+        .get(&format!("/api/files/{id}/versions"))
+        .await
+        .json();
+    assert_eq!(versions.len(), 1);
+    based_on(winner, "four").await.assert_status_ok();
+    app.cleanup().await;
+}

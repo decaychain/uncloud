@@ -1068,9 +1068,26 @@ async fn commit_object(
 async fn commit_staged(
     state: &Arc<AppState>,
     user: &User,
-    target: Target,
+    mut target: Target,
     staged: Staged,
 ) -> S3Result<File> {
+    let _guard = if let Some(previous) = &target.existing {
+        let guard = super::files::lock_content(previous.id).await;
+        let current = state
+            .db
+            .collection::<File>("files")
+            .find_one(doc! {
+                "_id": previous.id, "storage_id": target.storage_id,
+                "storage_path": &previous.storage_path, "deleted_at": bson::Bson::Null,
+            })
+            .await
+            .map_err(internal_error)?
+            .ok_or_else(no_such_key)?;
+        target.existing = Some(current);
+        Some(guard)
+    } else {
+        None
+    };
     let previous_size = target.existing.as_ref().map_or(0, |file| file.size_bytes);
     let size_delta = staged.size - previous_size;
     if size_delta > 0 && !user.has_quota_space(size_delta) {

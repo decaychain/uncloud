@@ -790,6 +790,15 @@ pub(crate) fn version_path(storage_path: &str) -> String {
     }
 }
 
+/// All versioned replacements in this server must read the current file under
+/// this lock and hold it through the blob and metadata writes. Stripe by id
+/// so memory stays bounded even when many different files are edited.
+pub(crate) async fn lock_content(id: ObjectId) -> tokio::sync::MutexGuard<'static, ()> {
+    use tokio::sync::Mutex;
+    static LOCKS: [Mutex<()>; 256] = [const { Mutex::const_new(()) }; 256];
+    LOCKS[id.bytes()[11] as usize].lock().await
+}
+
 #[derive(Debug, Deserialize)]
 pub struct UpdateContentQuery {
     /// SHA-256 of the content the client's changes are based on. When the
@@ -857,11 +866,16 @@ pub async fn update_file_content(
         .filter(|s| s.size_bytes() > 0)
         .ok_or_else(|| AppError::BadRequest("No file data provided".to_string()))?;
 
-    // The upload may have taken a while, so look at the file again.
+    // Stage outside the lock so a slow upload does not block other saves.
+    let _guard = lock_content(file_id).await;
+    let staged_storage = file.storage_id;
     let file = collection
         .find_one(doc! { "_id": file_id, "deleted_at": mongodb::bson::Bson::Null })
         .await?
         .ok_or_else(|| AppError::NotFound("File not found".to_string()))?;
+    if file.storage_id != staged_storage {
+        return Err(AppError::Conflict("File moved to another storage".into()));
+    }
     check_expected_checksum(&file, &query)?;
 
     // 1. Count existing versions to determine the next version number.

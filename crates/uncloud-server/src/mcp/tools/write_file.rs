@@ -123,6 +123,21 @@ pub async fn call(
         )));
     }
 
+    let (existing, _guard) = if let Some(previous) = existing {
+        let guard = crate::routes::files::lock_content(previous.id).await;
+        let current = files_coll
+            .find_one(doc! {
+                "_id": previous.id, "owner_id": owner_id,
+                "storage_path": &previous.storage_path, "deleted_at": Bson::Null,
+            })
+            .await
+            .map_err(|e| ToolError::exec(format!("file lookup failed: {e}")))?
+            .ok_or_else(|| ToolError::exec("File moved or deleted"))?;
+        (Some(current), Some(guard))
+    } else {
+        (None, None)
+    };
+
     // Quota check against the user.
     {
         let users_coll = state.db.collection::<User>("users");
