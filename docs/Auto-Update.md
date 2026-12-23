@@ -265,12 +265,21 @@ link time.
 
 ### Linux runtime env vars (`crates/uncloud-desktop/src/main.rs`)
 
-Three Linux-only knobs are set in `main()` before any GTK/WebKit code
+Four Linux-only knobs are set in `main()` before any GTK/WebKit code
 runs. Don't drop them without understanding what each closes:
 
 * `__NV_DISABLE_EXPLICIT_SYNC=1` — set by default in Wayland sessions
   unless already configured by the user. This avoids NVIDIA explicit-sync
   protocol errors while preserving WebKitGTK accelerated compositing.
+* `WEBKIT_DISABLE_DMABUF_RENDERER=1` — set by default when the NVIDIA
+  driver is loaded, unless already configured by the user (`0` turns the
+  renderer back on). A card without Resizable BAR can map 256 MiB at a
+  time (`nvidia-smi -q -d MEMORY`, "BAR1"). When other programs use that
+  up, WebKitGTK cannot show its DMA-BUF frames: the window is blank while
+  the page behind it works, or the driver crashes the app, and the kernel
+  logs `nv_drm_semsurf_fence_create_ioctl ... Failed to lookup gem
+  object`. Frames go through shared memory instead; the web process still
+  renders on the GPU.
 * `NO_AT_BRIDGE=1` — skips GTK's AT-SPI accessibility bridge. Tauri
   renders inside WebKit, so the bridge wasn't carrying useful
   screen-reader content; meanwhile, on Fedora 43 it consistently

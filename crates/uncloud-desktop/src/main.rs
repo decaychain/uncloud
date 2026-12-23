@@ -12,6 +12,18 @@ fn main() {
         std::env::set_var("__NV_DISABLE_EXPLICIT_SYNC", "1");
     }
 
+    // WebKitGTK hands frames to the window as GPU buffers. Once other programs
+    // have used up the memory an NVIDIA card can map (256 MiB without Resizable
+    // BAR), the driver cannot import them: the window stays blank, or the
+    // driver crashes the app. Shared memory avoids that and still lets the web
+    // process render on the GPU.
+    #[cfg(target_os = "linux")]
+    if std::path::Path::new("/proc/driver/nvidia/version").exists()
+        && std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none()
+    {
+        std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+    }
+
     // Skip GTK's AT-SPI accessibility bridge. Tauri renders through
     // WebKit anyway, so the bridge wasn't doing useful screen-reader
     // work — and on Fedora 43 it consistently triggers the libdbus
