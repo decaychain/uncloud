@@ -142,6 +142,11 @@ fn UnsavedVault() -> Element {
             },
         )
     };
+    if session.read().saving {
+        return rsx! {
+            div { class: "alert alert-info", "Vault locked. Saving changes…" }
+        };
+    }
     let mut unlock = move || {
         let matches = session
             .peek()

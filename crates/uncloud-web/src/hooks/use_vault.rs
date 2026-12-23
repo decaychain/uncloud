@@ -15,6 +15,7 @@ use crate::vault;
 
 /// How long an unlocked vault may sit unused before it is locked.
 const IDLE_LOCK_MINUTES: i64 = 5;
+const SAVE_TIMEOUT_MS: u32 = 15_000;
 
 /// Encrypting blocks the page, so give it a moment to show the spinner first.
 async fn let_page_paint() {
@@ -136,8 +137,15 @@ pub async fn save(
     mut session: Signal<VaultSession>,
     mode: SaveMode,
 ) -> Result<(), VaultSaveError> {
-    while session.peek().saving {
-        TimeoutFuture::new(100).await;
+    // A lock can arrive during an explicit save. Join it without retrying
+    // a timed-out request or a conflict. Only newer edits need another save.
+    if session.peek().saving {
+        while session.peek().saving {
+            TimeoutFuture::new(100).await;
+        }
+        if let Some(error) = session.peek().save_error.clone() {
+            return Err(error);
+        }
     }
     if !session.peek().is_dirty() {
         return Ok(());
@@ -149,16 +157,39 @@ pub async fn save(
     }
     let_page_paint().await;
 
-    let result = upload_current(session, mode).await;
+    let result = save_with_timeout(session, mode).await;
     let mut session = session.write();
     session.saving = false;
     session.save_error = result.clone().err();
+    if session.locked && !session.is_dirty() {
+        session.clear();
+    }
     result
+}
+
+async fn save_with_timeout(
+    session: Signal<VaultSession>,
+    mode: SaveMode,
+) -> Result<(), VaultSaveError> {
+    use futures::future::{select, Either};
+    let controller = web_sys::AbortController::new()
+        .map_err(|_| VaultSaveError::Failed("Could not start the upload.".into()))?;
+    let upload = upload_current(session, mode, controller.signal());
+    match select(Box::pin(upload), TimeoutFuture::new(SAVE_TIMEOUT_MS)).await {
+        Either::Left((result, _)) => result,
+        Either::Right(_) => {
+            controller.abort();
+            Err(VaultSaveError::Failed(
+                "Saving timed out. Your changes are still in this browser.".into(),
+            ))
+        }
+    }
 }
 
 async fn upload_current(
     mut session: Signal<VaultSession>,
     mode: SaveMode,
+    signal: web_sys::AbortSignal,
 ) -> Result<(), VaultSaveError> {
     let failed = VaultSaveError::Failed;
     let (file_id, file_name, expected, revision, bytes) = {
@@ -179,6 +210,7 @@ async fn upload_current(
         SaveMode::Overwrite => format!("/files/{file_id}/content"),
     };
     let response = api::post(&path)
+        .abort_signal(Some(&signal))
         .body(file_form(&bytes, &file_name, None).map_err(failed)?)
         .map_err(|e| failed(e.to_string()))?
         .send()
@@ -244,10 +276,11 @@ pub async fn save_copy(mut session: Signal<VaultSession>) -> Result<(), String> 
     Ok(())
 }
 
-/// Save what is unsaved, then lock.
-pub async fn save_and_lock(mut session: Signal<VaultSession>) {
-    let _ = save(session, SaveMode::Checked).await;
+/// Hide the vault before any network wait. Sign-out needs the current
+/// credentials until the bounded save finishes. Idle locking runs at the root.
+pub async fn lock_and_save(mut session: Signal<VaultSession>) {
     session.write().lock();
+    let _ = save(session, SaveMode::Checked).await;
 }
 
 // ── App-wide guard ────────────────────────────────────────────────────────
@@ -274,11 +307,10 @@ pub fn use_vault_guard(mut session: Signal<VaultSession>, auth: Signal<AuthState
             TimeoutFuture::new(15_000).await;
             let idle = {
                 let session = session.peek();
-                !session.saving
-                    && session.is_stale(chrono::Duration::minutes(IDLE_LOCK_MINUTES))
+                session.is_stale(chrono::Duration::minutes(IDLE_LOCK_MINUTES))
             };
             if idle {
-                save_and_lock(session).await;
+                lock_and_save(session).await;
             }
         }
     });

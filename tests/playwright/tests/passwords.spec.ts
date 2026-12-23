@@ -13,6 +13,13 @@ function vaultName(): string {
   return `vault-${randomUUID().slice(0, 8)}.kdbx`;
 }
 
+async function signIn(page: Page) {
+  await page.getByPlaceholder("Enter your username").fill("e2euser");
+  await page.getByPlaceholder("Enter your password").fill("TestPassword123!");
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await page.waitForURL(/\/$/, { timeout: 15000 });
+}
+
 async function createVault(page: Page): Promise<string> {
   const name = vaultName();
   await page.goto("/passwords");
@@ -216,24 +223,57 @@ test.describe("Passwords", () => {
     });
   });
 
+  test("idle lock hides entries even while a save is stalled", async ({ page }) => {
+    await page.clock.install();
+    const name = await createVault(page);
+    await addEntry(page, { Title: "Recover after timeout" });
+    await page.route("**/content?expected_checksum=*", () => {});
+    const upload = page.waitForRequest(/content\?expected_checksum=/);
+    await page.clock.fastForward(6 * 60 * 1000);
+    await upload;
+    await expect(page.getByText("Vault locked. Saving changes…")).toBeVisible();
+    await expect(page.getByRole("heading", { name })).toBeHidden();
+    await expect(page.getByText("Recover after timeout")).toHaveCount(0);
+    await page.clock.fastForward(16000);
+    await expect(page.getByText(/Saving timed out/)).toBeVisible();
+    await page.getByPlaceholder("Master password", { exact: true }).fill(MASTER);
+    await page.getByRole("button", { name: "Unlock", exact: true }).click();
+    await expect(page.getByRole("button", { name: /Recover after timeout/ })).toBeVisible();
+    await page.unroute("**/content?expected_checksum=*");
+    await save(page);
+  });
+
+  test("sign-out locks immediately and joins an in-flight save", async ({ page }) => {
+    await page.clock.install();
+    await page.context().clearCookies();
+    await page.goto("/login");
+    await signIn(page);
+    await createVault(page);
+    await addEntry(page, { Title: "In progress" });
+    let requests = 0;
+    await page.route("**/content?expected_checksum=*", () => { requests++; });
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await expect.poll(() => requests).toBe(1);
+    await page.locator(".navbar .dropdown-end [tabindex]").first().click();
+    await page.getByText("Sign out", { exact: true }).last().click();
+    await expect(page.getByText("Vault locked. Saving changes…")).toBeVisible();
+    await page.clock.fastForward(16000);
+    await page.waitForURL(/\/login/, { timeout: 5000 });
+    expect(requests).toBe(1);
+  });
+
   test("signing out saves the open vault", async ({ page }) => {
     // Its own session: signing out ends it, and the other tests share theirs.
     await page.context().clearCookies();
     await page.goto("/login");
-    const signIn = async () => {
-      await page.getByPlaceholder("Enter your username").fill("e2euser");
-      await page.getByPlaceholder("Enter your password").fill("TestPassword123!");
-      await page.getByRole("button", { name: "Sign in" }).click();
-      await page.waitForURL(/\/$/, { timeout: 15000 });
-    };
-    await signIn();
+    await signIn(page);
     const name = await createVault(page);
     await addEntry(page, { Title: "Written before signing out" });
     await page.locator(".navbar .dropdown-end [tabindex]").first().click();
     await page.getByText("Sign out", { exact: true }).last().click();
     await page.waitForURL(/\/login/, { timeout: 15000 });
 
-    await signIn();
+    await signIn(page);
     await page.goto("/passwords");
     await unlock(page, name);
     await expect(

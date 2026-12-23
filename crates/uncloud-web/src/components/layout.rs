@@ -345,7 +345,7 @@ fn Navbar() -> Element {
     let on_logout = move |_| {
         spawn(async move {
             // Saving needs the session that is about to end.
-            crate::hooks::use_vault::save_and_lock(vault_session).await;
+            crate::hooks::use_vault::lock_and_save(vault_session).await;
             let _ = crate::hooks::use_auth::logout().await;
             auth_state.write().user = None;
             nav.push("/login");
