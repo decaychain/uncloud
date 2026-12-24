@@ -20,6 +20,7 @@ use uncloud_common::{
 use wasm_bindgen::JsCast;
 
 use crate::components::confirm_dialog::ConfirmDialog;
+use crate::components::finance_duplicates::DuplicatesModal;
 use crate::components::icons::{IconChevronLeft, IconGripVertical, IconMoreVertical, IconPlus};
 use crate::components::scroll_sentinel::ScrollSentinel;
 use crate::finance_summary::{
@@ -2200,6 +2201,7 @@ fn TransactionsTab() -> Element {
     let mut error: Signal<Option<String>> = use_signal(|| None);
     let mut refresh = use_signal(|| 0u32);
     let mut show_create = use_signal(|| false);
+    let mut show_duplicates = use_signal(|| false);
     let mut edit_target: Signal<Option<TransactionResponse>> = use_signal(|| None);
     let mut rule_from_tx: Signal<Option<TransactionResponse>> = use_signal(|| None);
     let mut delete_target: Signal<Option<TransactionResponse>> = use_signal(|| None);
@@ -2486,12 +2488,20 @@ fn TransactionsTab() -> Element {
         div { class: "mb-4 space-y-3",
             div { class: "flex items-center justify-between gap-3",
                 h2 { class: "text-xl font-semibold", "Transactions" }
-                button {
-                    class: "btn btn-primary btn-sm shrink-0",
-                    disabled: !has_active_account,
-                    onclick: move |_| show_create.set(true),
-                    IconPlus {}
-                    span { "Add transaction" }
+                div { class: "flex flex-wrap justify-end gap-2",
+                    button {
+                        class: "btn btn-ghost btn-sm",
+                        disabled: !accounts_loaded() || no_accounts,
+                        onclick: move |_| show_duplicates.set(true),
+                        "Find duplicates"
+                    }
+                    button {
+                        class: "btn btn-primary btn-sm",
+                        disabled: !has_active_account,
+                        onclick: move |_| show_create.set(true),
+                        IconPlus {}
+                        span { "Add transaction" }
+                    }
                 }
             }
             div { class: "rounded-lg border border-base-300 bg-base-100 p-3 shadow-sm",
@@ -2789,6 +2799,15 @@ fn TransactionsTab() -> Element {
                     });
                 },
                 on_close: move |_| delete_target.set(None),
+            }
+        }
+        if show_duplicates() {
+            DuplicatesModal {
+                accounts: accounts_for_select.clone(),
+                categories: categories(),
+                account: filter().account,
+                on_close: move |_| show_duplicates.set(false),
+                on_removed: move |_| refresh += 1,
             }
         }
         if show_create() {

@@ -2,6 +2,7 @@ pub mod backup;
 pub mod config;
 pub mod db;
 pub mod error;
+pub mod finance_duplicates;
 pub mod finance_import;
 pub mod finance_rules;
 pub mod frontend;

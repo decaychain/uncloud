@@ -78,6 +78,15 @@ pub struct TransactionLeg {
     pub note: Option<String>,
 }
 
+/// An imported row that was merged into another entry as a duplicate.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MergedImport {
+    #[serde(default)]
+    pub source_ref: Option<String>,
+    #[serde(default)]
+    pub import_run_id: Option<ObjectId>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FinanceTransaction {
     #[serde(rename = "_id")]
@@ -109,6 +118,10 @@ pub struct FinanceTransaction {
     /// snapshot via `POST /finance/snapshots/{id}/recompute`.
     #[serde(default)]
     pub source_snapshot_id: Option<ObjectId>,
+    /// Imported duplicates this entry replaced. The importer skips their rows,
+    /// or the next export of the same period would bring them back.
+    #[serde(default)]
+    pub merged_imports: Vec<MergedImport>,
     #[serde(with = "chrono_datetime_as_bson_datetime")]
     pub created_at: DateTime<Utc>,
     #[serde(with = "chrono_datetime_as_bson_datetime")]

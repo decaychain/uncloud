@@ -4,12 +4,14 @@ use uncloud_common::{
     AccountBalanceResponse, AccountResponse, ApplyRulesResponse, BalanceSnapshotResponse,
     CategorySummaryResponse, CreateAccountRequest, CreateFinanceCategoryRequest,
     CreateFinanceSettlementRequest, CreateSettlementEntryRequest, CreateTransactionRequest,
-    FinanceCategoryResponse, FinanceRuleRequest, FinanceRuleResponse,
-    FinanceSettlementDetailResponse, FinanceSettlementListResponse, FinanceSettlementResponse,
-    ImportCsvResponse, ImportRunResponse, ImportSchemaRequest, ImportSchemaResponse,
+    DuplicateTransactionsResponse, FinanceCategoryResponse, FinanceRuleRequest,
+    FinanceRuleResponse, FinanceSettlementDetailResponse, FinanceSettlementListResponse,
+    FinanceSettlementResponse, ImportCsvResponse, ImportRunResponse, ImportSchemaRequest,
+    ImportSchemaResponse, MergeTransactionsRequest, MergeTransactionsResponse,
     ReconcilePreviewResponse, ReconcileRequest, ReorderRulesRequest, TestRuleRequest,
-    TestRuleResponse, TransactionListResponse, TransactionResponse, UpdateAccountRequest,
-    UpdateFinanceCategoryRequest, UpdateFinanceSettlementRequest, UpdateTransactionRequest,
+    TestRuleResponse, TransactionListResponse, TransactionMerge, TransactionResponse,
+    UpdateAccountRequest, UpdateFinanceCategoryRequest, UpdateFinanceSettlementRequest,
+    UpdateTransactionRequest,
 };
 
 use super::api;
@@ -271,6 +273,45 @@ pub async fn delete_transaction(id: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     if r.ok() || r.status() == 204 {
         Ok(())
+    } else {
+        Err(api::error_text(r).await)
+    }
+}
+
+pub async fn find_duplicates(
+    account_id: Option<&str>,
+    days: u32,
+) -> Result<DuplicateTransactionsResponse, String> {
+    let account = account_id
+        .filter(|id| !id.is_empty())
+        .map(|id| format!("&account_id={id}"))
+        .unwrap_or_default();
+    let r = api::get(&format!(
+        "/finance/transactions/duplicates?days={days}{account}"
+    ))
+    .send()
+    .await
+    .map_err(|e| e.to_string())?;
+    if r.ok() {
+        r.json().await.map_err(|e| e.to_string())
+    } else {
+        Err(api::error_text(r).await)
+    }
+}
+
+/// Returns how many entries were removed.
+pub async fn merge_transactions(merges: Vec<TransactionMerge>) -> Result<u64, String> {
+    let r = api::post("/finance/transactions/merge")
+        .json(&MergeTransactionsRequest { merges })
+        .map_err(|e| e.to_string())?
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if r.ok() {
+        r.json::<MergeTransactionsResponse>()
+            .await
+            .map(|answer| answer.removed)
+            .map_err(|e| e.to_string())
     } else {
         Err(api::error_text(r).await)
     }

@@ -110,6 +110,37 @@ test.describe("Finance", () => {
     expect([saved.category_id, saved.notes]).toEqual([null, null]);
   });
 
+  test("duplicates are found, reviewed and merged", async ({ page, request }) => {
+    const account = await newAccount(request);
+    const category = await create(request, "categories", { name: "Food" });
+    await newTransaction(request, account, { date: "2026-05-04", description: "Rent" });
+    await newTransaction(request, account, { date: "2026-05-04", description: "rent", category_id: category.id });
+    await newTransaction(request, account, { date: "2026-05-04", description: "Cinema", amount_minor: -900 });
+    await newTransaction(request, account, { date: "2026-05-06", description: "CARD 77 CINEMA", amount_minor: -900 });
+    await page.goto("/finance");
+    await page.getByRole("button", { name: "Find duplicates" }).click();
+
+    const groups = dialog(page).getByTestId("duplicate-group");
+    await expect(groups).toHaveCount(1);
+    await expect(groups.getByLabel("Remove rent", { exact: true })).toBeChecked();
+    // The last remaining entry cannot be removed as well.
+    await expect(groups.getByLabel("Remove Rent", { exact: true })).toBeDisabled();
+
+    await dialog(page).getByText("Also compare dates").click();
+    await expect(groups).toHaveCount(2);
+    const cinema = groups.filter({ hasText: "Cinema" });
+    await expect(cinema.getByRole("checkbox", { checked: true })).toHaveCount(0);
+    await cinema.getByLabel("Remove Cinema").check();
+    await dialog(page).getByRole("button", { name: "Remove 2 entries" }).click();
+    await expect(dialog(page)).toContainText("2 entries removed.");
+    await expect(dialog(page)).toContainText("No duplicates found.");
+    await dialog(page).getByRole("button", { name: "Close" }).click();
+
+    await expect(page.getByText("2 of 2")).toBeVisible();
+    await expect(row(page, "Rent")).toContainText("Food");
+    await expect(row(page, "CARD 77 CINEMA")).toBeVisible();
+  });
+
   test("deleting far down the list keeps the loaded rows", async ({ page, request }) => {
     const account = await newAccount(request);
     for (let i = 0; i < 60; i++) {

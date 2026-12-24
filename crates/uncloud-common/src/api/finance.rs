@@ -157,6 +157,42 @@ pub struct TransactionListResponse {
     pub total: u64,
 }
 
+/// Entries of one account with the same amount that probably record the same
+/// payment.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DuplicateTransactionGroup {
+    /// Oldest entry first.
+    pub transactions: Vec<TransactionResponse>,
+    /// All entries have the same date and text.
+    pub exact: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DuplicateTransactionsResponse {
+    pub groups: Vec<DuplicateTransactionGroup>,
+    /// Number of groups found. `groups` holds the newest ones when there are
+    /// too many for one answer.
+    pub total: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MergeTransactionsRequest {
+    pub merges: Vec<TransactionMerge>,
+}
+
+/// `remove_ids` are deleted. Their category, notes and settlement links move
+/// to `keep_id` where that has none.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TransactionMerge {
+    pub keep_id: String,
+    pub remove_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MergeTransactionsResponse {
+    pub removed: u64,
+}
+
 // ── Settlements / IOUs ──────────────────────────────────────────────────
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
