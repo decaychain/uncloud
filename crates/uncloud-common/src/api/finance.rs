@@ -356,7 +356,7 @@ pub struct ImportRunResponse {
     pub account_id: String,
     pub schema_id: String,
     pub source: ImportRunSourceDto,
-    /// "applied" or "reverted".
+    /// "pending", "applied" or "reverted".
     pub status: String,
     pub summary: ImportRunSummaryDto,
     pub errors: Vec<ImportRowError>,

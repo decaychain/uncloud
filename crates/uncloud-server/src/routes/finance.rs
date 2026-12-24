@@ -30,8 +30,8 @@ use crate::models::{
     AmountSignConvention, BalanceSnapshot, CategorySource, CurrencySource, DecimalSeparator,
     FinanceAccount, FinanceCategory, FinanceRule, FinanceSettlement, FinanceTransaction, ImportRun,
     ImportRunError as ModelImportRunError, ImportRunStatus, ImportRunSummary, ImportSchema,
-    ImportSource, ImportSourceKind, RulePatternKind, SettlementDirection, SettlementEntry,
-    SettlementEntryKind, SettlementStatus, StatementRow, TransactionLeg,
+    ImportSource, ImportSourceKind, ImportedPayment, RulePatternKind, SettlementDirection,
+    SettlementEntry, SettlementEntryKind, SettlementStatus, StatementRow, TransactionLeg,
 };
 use uncloud_common::{
     AccountBalanceResponse, AccountResponse, ApplyRulesResponse, BalanceSnapshotResponse,
@@ -2170,32 +2170,34 @@ pub async fn import_csv(
     let run_id = ObjectId::new();
     let txns = state.db.collection::<FinanceTransaction>(TRANSACTIONS);
     let file_sha256 = hex::encode(Sha256::digest(&csv_bytes));
-    // Resolve aliases once so reimporting a statement does not scan the
-    // account for every merged row.
-    #[derive(Deserialize)]
-    struct Survivor {
-        #[serde(rename = "_id")]
-        id: ObjectId,
-        merged_imports: Vec<crate::models::MergedImport>,
-    }
-    let mut survivors = txns
-        .clone_with_type::<Survivor>()
-        .find(doc! { "owner_id": user.id, "account_id": account.id,
-        "merged_imports.0": { "$exists": true } })
-        .projection(doc! { "merged_imports.source_ref": 1 })
-        .await?;
-    let mut merged_refs = HashMap::new();
-    while let Some(entry) = survivors.try_next().await? {
-        for import in entry.merged_imports {
-            if let Some(reference) = import.source_ref {
-                merged_refs.insert(reference, entry.id);
-            }
-        }
-    }
-    // With a reference column that is not unique, several rows collapse into
-    // one entry. It stands for the first of them; recording the others would
-    // keep it apart from its own duplicates.
-    let mut seen_refs: HashSet<String> = HashSet::new();
+    let known = known_payments(&txns, user.id, account.id, &parsed).await?;
+    let runs = state.db.collection::<ImportRun>(IMPORT_RUNS);
+    let now = Utc::now();
+    let mut run = ImportRun {
+        id: run_id,
+        owner_id: user.id,
+        account_id: account.id,
+        schema_id: schema.id,
+        source: ImportSource {
+            kind: ImportSourceKind::Upload,
+            filename: csv_filename.unwrap_or_else(|| "import.csv".to_string()),
+            size_bytes: csv_bytes.len() as u64,
+            sha256: file_sha256.clone(),
+            uncloud_file_id: None,
+        },
+        status: ImportRunStatus::Pending,
+        summary: ImportRunSummary {
+            created: 0,
+            skipped_duplicate: 0,
+            errored: 0,
+        },
+        errors: vec![],
+        created_at: now,
+        reverted_at: None,
+    };
+    runs.insert_one(&run).await?;
+
+    let mut seen_refs = HashMap::new();
     let mut imported = 0u32;
     let mut skipped = 0u32;
     let mut errors = 0u32;
@@ -2238,92 +2240,83 @@ pub async fn import_csv(
             continue;
         }
 
-        if seen_refs.contains(&row.source_ref) {
+        let line = row.line;
+        let reference = row.source_ref.clone();
+        let values = (row.date.date_naive(), row.amount_minor);
+        let existing = known.get(&reference);
+        let previous = seen_refs
+            .get(&reference)
+            .copied()
+            .or_else(|| existing.map(|(_, values)| *values));
+        if previous.is_some_and(|prior| prior != values) {
+            errors += 1;
+            if error_details.len() < 50 {
+                error_details.push(ImportRowError {
+                    line,
+                    message: "This reference has a different date or amount. Check the date, sign and reference columns. Correct the schema or revert the incorrect import before retrying.".into(),
+                });
+            }
+            continue;
+        }
+        if seen_refs.contains_key(&reference) {
             skipped += 1;
             continue;
         }
-        let reference = row.source_ref.clone();
         let position = StatementRow {
+            payment: Some(ImportedPayment {
+                source_ref: reference.clone(),
+                date: values.0,
+                amount_minor: values.1,
+            }),
             file_sha256: file_sha256.clone(),
-            line: row.line,
+            line,
             import_run_id: Some(run_id),
         };
-        let outcome = if let Some(id) = merged_refs.get(&row.source_ref) {
+        if let Some((id, _)) = existing {
             let sighting =
                 bson::to_bson(&position).map_err(|e| AppError::Internal(e.to_string()))?;
-            txns.update_one(
-                doc! { "_id": id, "owner_id": user.id },
-                doc! { "$addToSet": { "statement_rows": sighting } },
-            )
-            .await
-            .map_err(AppError::from)
-            .and_then(|result| {
-                if result.matched_count == 1 {
-                    Ok(InsertOutcome::Skipped)
-                } else {
-                    Err(AppError::Conflict(
-                        "Merged transaction no longer exists".into(),
-                    ))
-                }
-            })
+            let result = txns
+                .update_one(
+                    doc! { "_id": id, "owner_id": user.id, "account_id": account.id },
+                    doc! { "$addToSet": { "statement_rows": sighting } },
+                )
+                .await?;
+            if result.matched_count != 1 {
+                return Err(AppError::Conflict("Transaction no longer exists".into()));
+            }
+            skipped += 1;
         } else {
             let rule_match = rule_engine
                 .match_first(&row.description)
                 .map(|idx| (rules[idx].id, rules[idx].category_id));
-            insert_imported_row(&txns, user.id, &account, row, run_id, position, rule_match).await
-        };
-        if outcome.is_ok() {
-            seen_refs.insert(reference);
+            insert_imported_row(&txns, user.id, &account, row, run_id, position, rule_match)
+                .await?;
+            imported += 1;
         }
-        match outcome {
-            Ok(InsertOutcome::Inserted) => imported += 1,
-            Ok(InsertOutcome::Skipped) => skipped += 1,
-            Err(e) => {
-                errors += 1;
-                if error_details.len() < 50 {
-                    error_details.push(ImportRowError {
-                        line: (idx as u32) + 2,
-                        message: e.to_string(),
-                    });
-                }
-            }
-        }
+        seen_refs.insert(reference, values);
     }
 
-    let now = Utc::now();
-    let run = ImportRun {
-        id: run_id,
-        owner_id: user.id,
-        account_id: account.id,
-        schema_id: schema.id,
-        source: ImportSource {
-            kind: ImportSourceKind::Upload,
-            filename: csv_filename.unwrap_or_else(|| "import.csv".to_string()),
-            size_bytes: csv_bytes.len() as u64,
-            sha256: file_sha256,
-            uncloud_file_id: None,
-        },
-        status: ImportRunStatus::Applied,
-        summary: ImportRunSummary {
-            created: imported,
-            skipped_duplicate: skipped,
-            errored: errors,
-        },
-        errors: error_details
-            .iter()
-            .map(|e| ModelImportRunError {
-                line: e.line,
-                message: e.message.clone(),
-            })
-            .collect(),
-        created_at: now,
-        reverted_at: None,
+    run.status = ImportRunStatus::Applied;
+    run.summary = ImportRunSummary {
+        created: imported,
+        skipped_duplicate: skipped,
+        errored: errors,
     };
-    state
-        .db
-        .collection::<ImportRun>(IMPORT_RUNS)
-        .insert_one(&run)
-        .await?;
+    run.errors = error_details
+        .iter()
+        .map(|e| ModelImportRunError {
+            line: e.line,
+            message: e.message.clone(),
+        })
+        .collect();
+    if runs
+        .replace_one(doc! { "_id": run_id }, &run)
+        .await?
+        .matched_count
+        != 1
+    {
+        return Err(AppError::Conflict("Import run no longer exists".into()));
+    }
 
     Ok(Json(ImportCsvResponse {
         run_id: run_id.to_hex(),
@@ -2340,9 +2333,50 @@ pub async fn import_csv(
     }))
 }
 
-enum InsertOutcome {
-    Inserted,
-    Skipped,
+type PaymentValues = (chrono::NaiveDate, i64);
+
+/// Resolve both primary and merged references under the owner write lock.
+/// Older entries lack original bank values, so compare against the ledger.
+async fn known_payments(
+    txns: &mongodb::Collection<FinanceTransaction>,
+    owner: ObjectId,
+    account: ObjectId,
+    parsed: &[std::result::Result<ParsedRow, ParseError>],
+) -> Result<HashMap<String, (ObjectId, PaymentValues)>> {
+    let refs: Vec<_> = parsed
+        .iter()
+        .flatten()
+        .map(|row| row.source_ref.as_str())
+        .collect();
+    let mut known = HashMap::new();
+    for chunk in refs.chunks(5000) {
+        let mut existing = txns
+            .find(doc! {
+                "owner_id": owner, "account_id": account,
+                "$or": [
+                    { "source_ref": { "$in": chunk } },
+                    { "merged_imports.source_ref": { "$in": chunk } },
+                ],
+            })
+            .await?;
+        while let Some(t) = existing.try_next().await? {
+            let ledger = (t.id, (t.date.date_naive(), t.amount_minor));
+            for reference in t
+                .source_ref
+                .into_iter()
+                .chain(t.merged_imports.into_iter().filter_map(|m| m.source_ref))
+            {
+                known.insert(reference, ledger);
+            }
+            for payment in t.statement_rows.into_iter().filter_map(|r| r.payment) {
+                known.insert(
+                    payment.source_ref,
+                    (t.id, (payment.date, payment.amount_minor)),
+                );
+            }
+        }
+    }
+    Ok(known)
 }
 
 async fn insert_imported_row(
@@ -2353,7 +2387,7 @@ async fn insert_imported_row(
     run_id: ObjectId,
     position: StatementRow,
     rule_match: Option<(ObjectId, ObjectId)>,
-) -> std::result::Result<InsertOutcome, AppError> {
+) -> Result<()> {
     let now = Utc::now();
     let (cat_id, cat_source, rule_id) = match rule_match {
         Some((rid, cid)) => (Some(cid), CategorySource::Rule, Some(rid)),
@@ -2382,29 +2416,12 @@ async fn insert_imported_row(
         import_run_id: Some(run_id),
         source_snapshot_id: None,
         merged_imports: vec![],
-        statement_rows: vec![],
+        statement_rows: vec![position],
         created_at: now,
         updated_at: now,
     };
-
-    // Record the position atomically on both new and previously imported
-    // transactions. Reimports must not overwrite edits or change ownership.
-    let to_bson = |e: bson::ser::Error| AppError::Internal(e.to_string());
-    let mut insert = bson::to_document(&txn).map_err(to_bson)?;
-    insert.remove("statement_rows");
-    let result = txns
-        .update_one(
-            doc! { "owner_id": owner_id, "account_id": account.id, "source_ref": &txn.source_ref },
-            doc! { "$setOnInsert": insert,
-            "$addToSet": { "statement_rows": bson::to_bson(&position).map_err(to_bson)? } },
-        )
-        .upsert(true)
-        .await?;
-    Ok(if result.upserted_id.is_some() {
-        InsertOutcome::Inserted
-    } else {
-        InsertOutcome::Skipped
-    })
+    txns.insert_one(&txn).await?;
+    Ok(())
 }
 
 fn is_duplicate_key_error(err: &mongodb::error::Error) -> bool {
@@ -2503,6 +2520,7 @@ fn run_to_response(r: &ImportRun) -> ImportRunResponse {
             uncloud_file_id: r.source.uncloud_file_id.map(|id| id.to_hex()),
         },
         status: match r.status {
+            ImportRunStatus::Pending => "pending".into(),
             ImportRunStatus::Applied => "applied".into(),
             ImportRunStatus::Reverted => "reverted".into(),
         },
@@ -2560,24 +2578,30 @@ pub async fn revert_import_run(
     }
 
     let txns = state.db.collection::<FinanceTransaction>(TRANSACTIONS);
-    let mut reverted: HashSet<ObjectId> = runs
-        .find(doc! {
-            "owner_id": user.id,
-            "status": bson::to_bson(&ImportRunStatus::Reverted)
-                .map_err(|e| AppError::Internal(e.to_string()))?,
-        })
+    // A sighting can outlive a failed import. Only a confirmed run in this
+    // account may take ownership, even if an old record has a dangling id.
+    let applied: HashSet<ObjectId> = runs
+        .distinct(
+            "_id",
+            doc! {
+                "_id": { "$ne": run_oid },
+                "owner_id": user.id,
+                "account_id": run.account_id,
+                "status": bson::to_bson(&ImportRunStatus::Applied)
+                    .map_err(|e| AppError::Internal(e.to_string()))?,
+            },
+        )
         .await?
-        .map_ok(|run| run.id)
-        .try_collect()
-        .await?;
-    reverted.insert(run_oid);
+        .into_iter()
+        .filter_map(|id| id.as_object_id())
+        .collect();
     let other_import = doc! { "$elemMatch": { "import_run_id": {
-        "$type": "objectId",
-        "$nin": reverted.iter().copied().collect::<Vec<_>>(),
+        "$in": applied.iter().copied().collect::<Vec<_>>(),
     } } };
     let shared: Vec<FinanceTransaction> = txns
         .find(doc! {
             "owner_id": user.id,
+            "account_id": run.account_id,
             "import_run_id": run_oid,
             "$or": [
                 { "merged_imports": &other_import },
@@ -2589,7 +2613,7 @@ pub async fn revert_import_run(
         .await?;
     let to_bson = |e: bson::ser::Error| AppError::Internal(e.to_string());
     for mut entry in shared {
-        if hand_over(&mut entry, &reverted) {
+        if hand_over(&mut entry, &applied) {
             txns.update_one(
                 doc! { "_id": entry.id },
                 doc! { "$set": {
@@ -2603,6 +2627,7 @@ pub async fn revert_import_run(
     }
     txns.delete_many(doc! {
         "owner_id": user.id,
+        "account_id": run.account_id,
         "import_run_id": run_oid,
     })
     .await?;

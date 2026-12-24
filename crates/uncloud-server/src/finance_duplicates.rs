@@ -198,8 +198,8 @@ fn own_import(t: &FinanceTransaction) -> Option<MergedImport> {
 /// that it was merged with; returns whether there is one. The previous import
 /// stays known, for the same-statement check and so that importing the file
 /// again skips the row.
-pub fn hand_over(t: &mut FinanceTransaction, reverted: &HashSet<ObjectId>) -> bool {
-    let active = |run: Option<ObjectId>| run.is_some_and(|run| !reverted.contains(&run));
+pub fn hand_over(t: &mut FinanceTransaction, applied: &HashSet<ObjectId>) -> bool {
+    let active = |run: Option<ObjectId>| run.is_some_and(|run| applied.contains(&run));
     let next = if let Some(at) = t
         .merged_imports
         .iter()
@@ -212,7 +212,11 @@ pub fn hand_over(t: &mut FinanceTransaction, reverted: &HashSet<ObjectId>) -> bo
         .find(|row| active(row.import_run_id))
     {
         MergedImport {
-            source_ref: t.source_ref.clone(),
+            source_ref: row
+                .payment
+                .as_ref()
+                .map(|p| p.source_ref.clone())
+                .or_else(|| t.source_ref.clone()),
             import_run_id: row.import_run_id,
         }
     } else {
@@ -269,6 +273,7 @@ mod tests {
                 merged_imports: vec![],
                 statement_rows: import
                     .map(|(run, _)| StatementRow {
+                        payment: None,
                         file_sha256: run.to_hex(),
                         line: self.rows.len() as u32,
                         import_run_id: Some(run),
@@ -400,12 +405,12 @@ mod tests {
         let removed = book.rows.remove(1);
         let kept = &mut book.rows[0];
         merge_into(kept, &removed);
-        assert!(hand_over(kept, &HashSet::from([first])));
+        assert!(hand_over(kept, &HashSet::from([second])));
         assert_eq!(kept.import_run_id, Some(second));
         assert_eq!(kept.source_ref.as_deref(), Some("bb"));
         assert_eq!(kept.merged_imports[0].source_ref.as_deref(), Some("aa"));
         assert_eq!(kept.merged_imports[0].import_run_id, Some(first));
-        assert!(!hand_over(kept, &HashSet::from([first, second])));
+        assert!(!hand_over(kept, &HashSet::new()));
     }
 
     #[test]
@@ -415,15 +420,13 @@ mod tests {
         book.add(3, "Canteen", Some((first, "aa")));
         let entry = &mut book.rows[0];
         entry.statement_rows.push(StatementRow {
+            payment: None,
             file_sha256: "later".into(),
             line: 7,
             import_run_id: Some(second),
         });
-        assert!(!hand_over(
-            &mut entry.clone(),
-            &HashSet::from([first, second])
-        ));
-        assert!(hand_over(entry, &HashSet::from([first])));
+        assert!(!hand_over(&mut entry.clone(), &HashSet::new()));
+        assert!(hand_over(entry, &HashSet::from([second])));
         assert_eq!(entry.import_run_id, Some(second));
         assert_eq!(entry.source_ref.as_deref(), Some("aa"));
         assert_eq!(entry.merged_imports[0].import_run_id, Some(first));

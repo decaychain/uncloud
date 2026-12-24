@@ -533,10 +533,10 @@ async fn rows_that_shared_a_reference_have_duplicates_after_a_corrected_import()
     };
     let rows = format!("{}{}", row("05", "9,99"), row("12", "12,50"));
     let first = import_with(&app, &a, &by_mandate, &rows).await;
-    assert_eq!(
-        (&first["imported"], &first["skipped"]),
-        (&json!(1), &json!(1))
-    );
+    assert_eq!(first["imported"], 1);
+    assert_eq!(first["skipped"], 0);
+    assert_eq!(first["errors"], 1);
+    assert_eq!(first["error_details"][0]["line"], 3);
     let second = import_with(&app, &a, builtin, &rows).await;
     assert_eq!(second["imported"], 2);
     assert_eq!(get(&app, "transactions/duplicates").await["total"], 1);
@@ -573,5 +573,162 @@ async fn reverting_a_misread_import_leaves_the_corrected_one() {
     import_with(&app, &a, &corrected, &rows).await;
     revert(&app, &first).await;
     assert_eq!(descriptions(&app).await, ["Shop / Books", "Shop / Bücher"]);
+    app.cleanup().await;
+}
+
+fn assert_reference_conflict(result: &Value) {
+    assert_eq!(result["errors"], 1, "{result}");
+    assert_eq!(result["imported"], 0);
+    assert_eq!(result["skipped"], 0);
+    assert!(result["error_details"][0]["message"]
+        .as_str()
+        .unwrap()
+        .contains("different date or amount"));
+}
+
+#[tokio::test]
+async fn corrected_sign_requires_review_and_retry_instead_of_inheriting_wrong_amount() {
+    let app = TestApp::new().await;
+    app.register_and_login("alice").await;
+    let a = account(&app, "Account").await;
+    let builtin = get(&app, "import-schemas").await[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let wrong = schema_with(&app, "amount_sign_convention", json!("positive_debit")).await;
+    let rows = bank_row("ticket");
+    let first = import_with(&app, &a, &wrong, &rows).await;
+    let second = import_with(&app, &a, &builtin, &rows).await;
+    assert_reference_conflict(&second);
+    assert_eq!(
+        get(&app, "transactions").await["items"][0]["amount_minor"],
+        999
+    );
+    revert(&app, &first).await;
+    assert_eq!(get(&app, "transactions").await["total"], 0);
+    assert_eq!(import_with(&app, &a, &builtin, &rows).await["imported"], 1);
+    assert_eq!(
+        get(&app, "transactions").await["items"][0]["amount_minor"],
+        -999
+    );
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn reused_mandate_cannot_claim_a_different_payment_or_merged_alias() {
+    let app = TestApp::new().await;
+    app.register_and_login("alice").await;
+    let a = account(&app, "Account").await;
+    let schema = schema_with(&app, "bank_ref_column", json!(6)).await;
+    let row = |day: &str, amount: &str| {
+        format!("DE1;{day}.03.26;{day}.03.26;LASTSCHRIFT;gym;;M7;;;;;Shop;DE2;X;-{amount};EUR;Umsatz gebucht\n")
+    };
+    let first = import_with(&app, &a, &schema, &row("05", "9,99")).await;
+    for other in [row("12", "12,50"), row("12", "9,99"), row("05", "12,50")] {
+        assert_reference_conflict(&import_with(&app, &a, &schema, &other).await);
+    }
+    revert(&app, &first).await;
+    assert_eq!(get(&app, "transactions").await["total"], 0);
+    let manual = entry(&app, &a, -999, "Gym").await;
+    import_with(&app, &a, &schema, &row("05", "9,99")).await;
+    let preview = get(&app, "transactions/duplicates").await;
+    let imported = preview["groups"][0]["transactions"][1]["id"]
+        .as_str()
+        .unwrap();
+    merge(&app, &preview, &manual, &[imported])
+        .await
+        .assert_status_ok();
+    assert_reference_conflict(&import_with(&app, &a, &schema, &row("12", "12,50")).await);
+    assert_eq!(
+        import_with(&app, &a, &schema, &row("05", "9,99")).await["skipped"],
+        1
+    );
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn repeated_payment_uses_original_bank_values_and_preserves_edits() {
+    let app = TestApp::new().await;
+    app.register_and_login("alice").await;
+    let a = account(&app, "Account").await;
+    let rows = bank_row("ticket");
+    let first = import(&app, &a, &rows).await;
+    let list = get(&app, "transactions").await;
+    let id = list["items"][0]["id"].as_str().unwrap();
+    app.server
+        .put(&format!("{F}/transactions/{id}"))
+        .json(&json!({"amount_minor":-850,"date":"2026-03-06","notes":"edited"}))
+        .await
+        .assert_status_ok();
+    let second = import(&app, &a, &rows).await;
+    assert_eq!(second["skipped"], 1);
+    revert(&app, &first).await;
+    let after = get(&app, "transactions").await;
+    assert_eq!(after["items"][0]["amount_minor"], -850);
+    assert_eq!(after["items"][0]["notes"], "edited");
+    revert(&app, &second).await;
+    assert_eq!(get(&app, "transactions").await["total"], 0);
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn failed_final_write_leaves_reversible_run_that_cannot_inherit_payments() {
+    use mongodb::bson::doc;
+    let app = TestApp::new().await;
+    app.register_and_login("alice").await;
+    let a = account(&app, "Account").await;
+    let rows = bank_row("ticket");
+    let first = import(&app, &a, &rows).await;
+    // Allow the pending record and transaction writes, reject finalization.
+    app.db
+        .run_command(
+            doc! {"collMod":"finance_import_runs","validator":{"summary.skipped_duplicate":0}},
+        )
+        .await
+        .unwrap();
+    let failed = import(&app, &a, &format!("{rows}{}", bank_row("lunch"))).await;
+    assert!(failed["error"].is_string(), "{failed}");
+    let runs = get(&app, "imports").await;
+    let pending = runs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["status"] == "pending")
+        .unwrap();
+    assert_eq!(get(&app, "transactions").await["total"], 2);
+    revert(&app, &first).await;
+    assert_eq!(descriptions(&app).await, ["Shop / lunch"]);
+    revert(&app, &json!({"run_id":pending["id"]})).await;
+    assert_eq!(get(&app, "transactions").await["total"], 0);
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn missing_or_other_account_run_cannot_inherit_payments() {
+    use mongodb::bson::{doc, oid::ObjectId, Document};
+    let app = TestApp::new().await;
+    app.register_and_login("alice").await;
+    let a = account(&app, "Account").await;
+    let b = account(&app, "Other").await;
+    let rows = bank_row("ticket");
+    let first = import(&app, &a, &rows).await;
+    let other = import(&app, &b, &rows).await;
+    let other_id = ObjectId::parse_str(other["run_id"].as_str().unwrap()).unwrap();
+    // Simulate an interrupted older import and an unrelated run id.
+    app.db
+        .collection::<Document>("finance_transactions")
+        .update_one(
+            doc! {"account_id":ObjectId::parse_str(&a).unwrap()},
+            doc! {"$push":{"statement_rows":{"$each":[
+                {"file_sha256":"old","line":2,"import_run_id":ObjectId::new()},
+                {"file_sha256":"other","line":2,"import_run_id":other_id}
+            ]}}},
+        )
+        .await
+        .unwrap();
+    revert(&app, &first).await;
+    let list = get(&app, "transactions").await;
+    assert_eq!(list["total"], 1);
+    assert_eq!(list["items"][0]["account_id"], b);
     app.cleanup().await;
 }

@@ -287,6 +287,45 @@ test.describe("Finance", () => {
     expect(await list(request, "transactions")).toEqual([]);
   });
 
+  test("a corrected sign is reported as a row conflict until the wrong import is reverted", async ({ page, request }) => {
+    const account = await newAccount(request);
+    const builtin = (await list(request, "import-schemas")).find(s => s.is_builtin);
+    const clone = await create(request, `import-schemas/${builtin.id}/clone`, {});
+    const schema = `${API}/import-schemas/${clone.id}`;
+    const filename = `wrong-sign-${account.id}.csv`;
+    const buffer = Buffer.from("h;;;;;;;;;;;;;;;;\nDE1;05.03.26;05.03.26;KARTE;Ticket;;;;;;;Shop;DE2;X;-9,99;EUR;gebucht\n");
+    try {
+      expect((await request.put(schema, { data: { ...clone, amount_sign_convention: "positive_debit" } })).ok()).toBeTruthy();
+      const first = await request.post(`${API}/import`, {
+        multipart: {
+          account_id: account.id, schema_id: clone.id,
+          csv: { name: filename, mimeType: "text/csv", buffer },
+        },
+      });
+      expect((await first.json()).imported).toBe(1);
+      const upload = async () => {
+        await page.getByRole("button", { name: "Import CSV" }).click();
+        await field(dialog(page), "Account").selectOption(account.id);
+        await field(dialog(page), "Schema").selectOption(builtin.id);
+        await field(dialog(page), "CSV file").setInputFiles({ name: "correct.csv", mimeType: "text/csv", buffer });
+        await dialog(page).getByRole("button", { name: "Import", exact: true }).click();
+      };
+      await page.goto("/finance/imports");
+      await upload();
+      await expect(dialog(page)).toContainText("Import finished with row errors");
+      await expect(dialog(page)).toContainText("line 2: This reference has a different date or amount");
+      await dialog(page).getByRole("button", { name: "Done" }).click();
+      await row(page, filename).getByRole("button", { name: "Revert" }).click();
+      await dialog(page).getByRole("button", { name: "Revert" }).click();
+      await expect(row(page, filename)).toContainText("reverted");
+      await upload();
+      await expect(dialog(page)).toContainText("Imported: 1 · Skipped (duplicates): 0 · Errors: 0");
+      expect((await list(request, "transactions")).map(t => t.amount_minor)).toEqual([-999]);
+    } finally {
+      await request.delete(schema);
+    }
+  });
+
   test("a balance check has to be previewed again after a change", async ({ page, request }) => {
     const account = await newAccount(request);
     await newTransaction(request, account);
