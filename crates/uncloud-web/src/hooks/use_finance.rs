@@ -281,13 +281,14 @@ pub async fn delete_transaction(id: &str) -> Result<(), String> {
 pub async fn find_duplicates(
     account_id: Option<&str>,
     days: u32,
+    offset: usize,
 ) -> Result<DuplicateTransactionsResponse, String> {
     let account = account_id
         .filter(|id| !id.is_empty())
         .map(|id| format!("&account_id={id}"))
         .unwrap_or_default();
     let r = api::get(&format!(
-        "/finance/transactions/duplicates?days={days}{account}"
+        "/finance/transactions/duplicates?days={days}&offset={offset}{account}"
     ))
     .send()
     .await

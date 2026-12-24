@@ -157,14 +157,18 @@ pub struct TransactionListResponse {
     pub total: u64,
 }
 
+pub const DUPLICATE_PAGE_SIZE: usize = 100;
+
 /// Entries of one account with the same amount that probably record the same
 /// payment.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DuplicateTransactionGroup {
     /// Oldest entry first.
     pub transactions: Vec<TransactionResponse>,
-    /// All entries have the same date and text.
+    /// Same date and text, with enough statement history to preselect.
     pub exact: bool,
+    /// Opaque preview revisions keyed by transaction id.
+    pub revisions: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -186,6 +190,9 @@ pub struct MergeTransactionsRequest {
 pub struct TransactionMerge {
     pub keep_id: String,
     pub remove_ids: Vec<String>,
+    /// Date window and revisions from the duplicate search.
+    pub days: i64,
+    pub revisions: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

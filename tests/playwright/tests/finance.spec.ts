@@ -141,6 +141,47 @@ test.describe("Finance", () => {
     await expect(row(page, "CARD 77 CINEMA")).toBeVisible();
   });
 
+  test("partial duplicate removal requires a recipient and moves notes only there", async ({ page, request }) => {
+    const account = await newAccount(request);
+    const groceries = await newTransaction(request, account, { description: "Groceries" });
+    const dinner = await newTransaction(request, account, { description: "Dinner" });
+    await newTransaction(request, account, { description: "CARD Diner", notes: "Receipt 77" });
+    await page.goto("/finance");
+    await page.getByRole("button", { name: "Find duplicates" }).click();
+    const modal = dialog(page);
+    await modal.getByLabel("Remove CARD Diner").check();
+    const remove = modal.getByRole("button", { name: "Remove 1 entry" });
+    await expect(remove).toBeDisabled();
+    await modal.getByLabel("Move details to Dinner").check();
+    await expect(remove).toBeEnabled();
+    await remove.click();
+    await expect(modal).toContainText("1 entry removed.");
+    const entries = await list(request, "transactions");
+    expect(entries).toHaveLength(2);
+    expect(entries.find(t => t.id === groceries.id).notes).toBeNull();
+    expect(entries.find(t => t.id === dinner.id).notes).toBe("Receipt 77");
+  });
+
+  test("duplicate pages can be skipped without deleting or carrying selections", async ({ page, request }) => {
+    const account = await newAccount(request);
+    for (let i = 1; i <= 101; ++i) {
+      await newTransaction(request, account, { amount_minor: -i, description: `Tea ${i}` });
+      await newTransaction(request, account, { amount_minor: -i, description: `Coffee ${i}` });
+    }
+    await page.goto("/finance");
+    await page.getByRole("button", { name: "Find duplicates" }).click();
+    const modal = dialog(page);
+    await expect(modal.getByTestId("duplicate-group")).toHaveCount(100);
+    await modal.getByLabel("Remove Tea 101", { exact: true }).check();
+    await modal.getByRole("button", { name: "Next" }).click();
+    await expect(modal.getByTestId("duplicate-group")).toHaveCount(1);
+    await expect(modal.getByLabel("Remove Tea 1", { exact: true })).toBeVisible();
+    await expect(modal.getByRole("button", { name: "Remove 0 entries" })).toBeDisabled();
+    await modal.getByRole("button", { name: "Previous" }).click();
+    await expect(modal.getByTestId("duplicate-group")).toHaveCount(100);
+    await expect(modal.getByLabel("Remove Tea 101", { exact: true })).not.toBeChecked();
+  });
+
   test("deleting far down the list keeps the loaded rows", async ({ page, request }) => {
     const account = await newAccount(request);
     for (let i = 0; i < 60; i++) {

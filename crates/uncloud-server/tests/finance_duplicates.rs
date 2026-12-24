@@ -58,10 +58,15 @@ fn bank_row(text: &str) -> String {
     format!("DE1;05.03.26;05.03.26;LASTSCHRIFT;{text};;;;;;;Shop;DE2;X;-9,99;EUR;Umsatz gebucht\n")
 }
 
-async fn merge(app: &TestApp, keep: &str, remove: &[&str]) -> axum_test::TestResponse {
+async fn merge(
+    app: &TestApp,
+    preview: &Value,
+    keep: &str,
+    remove: &[&str],
+) -> axum_test::TestResponse {
     app.server
         .post(&format!("{F}/transactions/merge"))
-        .json(&json!({"merges": [{"keep_id": keep, "remove_ids": remove}]}))
+        .json(&json!({"merges": [{"keep_id": keep, "remove_ids": remove, "days": 0, "revisions": preview["groups"][0]["revisions"]}]}))
         .await
 }
 
@@ -98,7 +103,8 @@ async fn an_imported_duplicate_is_merged_and_not_imported_again() {
     )
     .await;
 
-    let merged = merge(&app, &manual, &[imported]).await;
+    let reviewed = get(&app, "transactions/duplicates").await;
+    let merged = merge(&app, &reviewed, &manual, &[imported]).await;
     merged.assert_status_ok();
     assert_eq!(merged.json::<Value>()["removed"], 1);
 
@@ -140,7 +146,7 @@ async fn only_matching_entries_of_the_owner_can_be_merged() {
     let scoped = get(&app, &format!("transactions/duplicates?account_id={cash}")).await;
     assert_eq!(scoped["total"], 0);
     for bad in [&elsewhere, &other_amount, &kept] {
-        merge(&app, &kept, &[&twin, bad])
+        merge(&app, &found, &kept, &[&twin, bad])
             .await
             .assert_status(StatusCode::BAD_REQUEST);
     }
@@ -151,16 +157,134 @@ async fn only_matching_entries_of_the_owner_can_be_merged() {
 
     app.register_and_login("mallory").await;
     assert_eq!(get(&app, "transactions/duplicates").await["total"], 0);
-    merge(&app, &kept, &[&twin])
+    merge(&app, &found, &kept, &[&twin])
         .await
         .assert_status(StatusCode::CONFLICT);
 
     app.login("alice", "password123!").await;
     assert_eq!(get(&app, "transactions").await["total"], 4);
-    merge(&app, &kept, &[&twin]).await.assert_status_ok();
-    merge(&app, &kept, &[&twin])
+    merge(&app, &found, &kept, &[&twin])
+        .await
+        .assert_status_ok();
+    merge(&app, &found, &kept, &[&twin])
         .await
         .assert_status(StatusCode::CONFLICT);
     assert_eq!(get(&app, "transactions").await["total"], 3);
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn opposing_merges_leave_one_survivor() {
+    let app = TestApp::new().await;
+    app.register_and_login("alice").await;
+    let a = account(&app, "Account").await;
+    let x = entry(&app, &a, -500, "Tea").await;
+    let y = entry(&app, &a, -500, "Tea").await;
+    let preview = get(&app, "transactions/duplicates").await;
+    let (left, right) = tokio::join!(async { merge(&app, &preview, &x, &[&y]).await }, async {
+        merge(&app, &preview, &y, &[&x]).await
+    });
+    let mut statuses = [left.status_code(), right.status_code()];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::CONFLICT]);
+    assert_eq!(get(&app, "transactions").await["total"], 1);
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn stale_merge_rejected_even_when_only_notes_changed() {
+    let app = TestApp::new().await;
+    app.register_and_login("alice").await;
+    let a = account(&app, "Account").await;
+    let x = entry(&app, &a, -500, "Tea").await;
+    let y = entry(&app, &a, -500, "Tea").await;
+    for edit in [
+        json!({"notes":"Reviewed"}),
+        json!({"date":"2026-04-05","description":"Coffee"}),
+    ] {
+        let preview = get(&app, "transactions/duplicates").await;
+        assert_eq!(preview["total"], 1);
+        app.server
+            .put(&format!("{F}/transactions/{y}"))
+            .json(&edit)
+            .await
+            .assert_status_ok();
+        merge(&app, &preview, &x, &[&y])
+            .await
+            .assert_status(StatusCode::CONFLICT);
+        assert_eq!(get(&app, "transactions").await["total"], 2);
+    }
+    assert_eq!(get(&app, "transactions/duplicates").await["total"], 0);
+    let z = entry(&app, &a, -500, "Tea").await;
+    let preview = get(&app, "transactions/duplicates").await;
+    app.server
+        .put(&format!("{F}/transactions/{x}"))
+        .json(&json!({"amount_minor": -501}))
+        .await
+        .assert_status_ok();
+    merge(&app, &preview, &x, &[&z])
+        .await
+        .assert_status(StatusCode::CONFLICT);
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn overlapping_statements_protect_skipped_rows_and_merged_survivors() {
+    let app = TestApp::new().await;
+    app.register_and_login("alice").await;
+    let a = account(&app, "Account").await;
+    let first = bank_row("ticket");
+    let second = first.replace("DE2", "DE3");
+    let third = first.replace("DE2", "DE4");
+    assert_eq!(import(&app, &a, &first).await["imported"], 1);
+    let r = import(&app, &a, &format!("{first}{second}")).await;
+    assert_eq!(r["imported"], 1);
+    assert_eq!(r["skipped"], 1);
+    assert_eq!(get(&app, "transactions/duplicates").await["total"], 0);
+
+    let manual = entry(&app, &a, -999, "Shop / ticket").await;
+    let preview = get(&app, "transactions/duplicates").await;
+    let imported = preview["groups"][0]["transactions"][0]["id"]
+        .as_str()
+        .unwrap();
+    merge(&app, &preview, &manual, &[imported])
+        .await
+        .assert_status_ok();
+    assert_eq!(get(&app, "transactions/duplicates").await["total"], 0);
+    assert_eq!(import(&app, &a, &third).await["imported"], 1);
+    let before = get(&app, "transactions/duplicates").await;
+    assert_eq!(before["total"], 1);
+    let combined = import(&app, &a, &format!("{first}{second}{third}")).await;
+    assert_eq!(combined["skipped"], 3);
+    assert_eq!(get(&app, "transactions/duplicates").await["total"], 0);
+    let rows = before["groups"][0]["transactions"].as_array().unwrap();
+    merge(
+        &app,
+        &before,
+        rows[0]["id"].as_str().unwrap(),
+        &[rows[1]["id"].as_str().unwrap()],
+    )
+    .await
+    .assert_status(StatusCode::CONFLICT);
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn older_groups_are_reachable_without_removing_recent_entries() {
+    let app = TestApp::new().await;
+    app.register_and_login("alice").await;
+    let a = account(&app, "Account").await;
+    for n in 1..=101 {
+        entry(&app, &a, -n, "Tea").await;
+        entry(&app, &a, -n, "Coffee").await;
+    }
+    let first = get(&app, "transactions/duplicates").await;
+    let last = get(&app, "transactions/duplicates?offset=100").await;
+    assert_eq!(first["total"], 101);
+    assert_eq!(last["total"], 101);
+    assert_eq!(first["groups"].as_array().unwrap().len(), 100);
+    assert_eq!(last["groups"].as_array().unwrap().len(), 1);
+    assert_eq!(last["groups"][0]["transactions"][0]["amount_minor"], -1);
+    assert_eq!(get(&app, "transactions").await["total"], 202);
     app.cleanup().await;
 }

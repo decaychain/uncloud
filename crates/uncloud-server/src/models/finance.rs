@@ -122,6 +122,10 @@ pub struct FinanceTransaction {
     /// or the next export of the same period would bring them back.
     #[serde(default)]
     pub merged_imports: Vec<MergedImport>,
+    /// CSV digests, including later statements that skipped this row.
+    /// Independent of the creating run used by import reversal.
+    #[serde(default)]
+    pub statement_ids: Vec<String>,
     #[serde(with = "chrono_datetime_as_bson_datetime")]
     pub created_at: DateTime<Utc>,
     #[serde(with = "chrono_datetime_as_bson_datetime")]

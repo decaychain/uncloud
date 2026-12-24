@@ -1,6 +1,6 @@
 //! Dialog that finds payments recorded twice and removes the extra entries.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use dioxus::prelude::*;
 use uncloud_common::{
@@ -25,26 +25,40 @@ fn preselected(groups: &[DuplicateTransactionGroup]) -> HashSet<String> {
         .collect()
 }
 
-/// The oldest entry of a group that is not ticked takes over from the others.
+/// A partial selection needs an explicit recipient. Never silently omit
+/// an incomplete group from a batch the user expects to remove in full.
 fn merges(
     groups: &[DuplicateTransactionGroup],
     selected: &HashSet<String>,
-) -> Vec<TransactionMerge> {
-    groups
-        .iter()
-        .filter_map(|group| {
-            let (remove, keep): (Vec<_>, Vec<_>) = group
-                .transactions
-                .iter()
-                .map(|t| t.id.clone())
-                .partition(|id| selected.contains(id));
-            let keep_id = keep.into_iter().next()?;
-            (!remove.is_empty()).then_some(TransactionMerge {
-                keep_id,
-                remove_ids: remove,
-            })
-        })
-        .collect()
+    recipients: &HashMap<String, String>,
+    days: u32,
+) -> Option<Vec<TransactionMerge>> {
+    let mut list = Vec::new();
+    for group in groups {
+        let (remove_ids, keep): (Vec<_>, Vec<_>) = group
+            .transactions
+            .iter()
+            .map(|t| t.id.clone())
+            .partition(|id| selected.contains(id));
+        if remove_ids.is_empty() {
+            continue;
+        }
+        let keep_id = match keep.as_slice() {
+            [] => return None,
+            [only] => only.clone(),
+            _ => recipients
+                .get(&group.transactions[0].id)
+                .filter(|id| keep.contains(id))?
+                .clone(),
+        };
+        list.push(TransactionMerge {
+            keep_id,
+            remove_ids,
+            revisions: group.revisions.clone(),
+            days: days.into(),
+        });
+    }
+    Some(list)
 }
 
 #[component]
@@ -63,6 +77,8 @@ pub fn DuplicatesModal(
     let mut removed: Signal<Option<u64>> = use_signal(|| None);
     let mut removing = use_signal(|| false);
     let mut search = use_signal(|| 0u32);
+    let mut offset = use_signal(|| 0usize);
+    let mut recipients = use_signal(HashMap::<String, String>::new);
 
     let scope = accounts
         .iter()
@@ -72,14 +88,19 @@ pub fn DuplicatesModal(
     use_effect(move || {
         let days = if nearby() { NEARBY_DAYS } else { 0 };
         let ticket = search();
+        let start = offset();
         let account = account.clone();
         spawn(async move {
-            let result = use_finance::find_duplicates(Some(&account), days).await;
+            let result = use_finance::find_duplicates(Some(&account), days, start).await;
             // Another search was started meanwhile.
-            if *search.peek() != ticket || *nearby.peek() != (days > 0) {
+            if *search.peek() != ticket {
                 return;
             }
             match result {
+                Ok(answer) if start > 0 && answer.groups.is_empty() => {
+                    // Another tab may have removed the last page.
+                    offset.set(0);
+                }
                 Ok(answer) => {
                     selected.set(preselected(&answer.groups));
                     found.set(Some(answer));
@@ -89,24 +110,30 @@ pub fn DuplicatesModal(
         });
     });
 
-    let mut start_search = move || {
+    let mut start_search = move |start| {
+        search += 1;
+        offset.set(start);
+        removed.set(None);
+        recipients.write().clear();
         found.set(None);
         error.set(None);
         selected.write().clear();
     };
 
-    let count = selected().len();
+    let count = selected.read().len();
+    let days = if nearby() { NEARBY_DAYS } else { 0 };
+    let plan = found
+        .read()
+        .as_ref()
+        .and_then(|answer| merges(&answer.groups, &selected.read(), &recipients.read(), days));
+    let ready = plan.is_some() && count > 0;
     let remove = move |_| {
-        let list = found
-            .peek()
-            .as_ref()
-            .map(|answer| merges(&answer.groups, &selected.peek()))
-            .unwrap_or_default();
+        let Some(list) = plan.clone() else { return };
         removing.set(true);
         spawn(async move {
             let result = use_finance::merge_transactions(list).await;
             removing.set(false);
-            start_search();
+            start_search(0);
             match result {
                 Ok(count) => {
                     removed.set(Some(count));
@@ -114,7 +141,6 @@ pub fn DuplicatesModal(
                 }
                 Err(e) => error.set(Some(e)),
             }
-            search += 1;
         });
     };
 
@@ -132,8 +158,7 @@ pub fn DuplicatesModal(
                         checked: nearby(),
                         disabled: removing(),
                         onchange: move |e| {
-                            start_search();
-                            removed.set(None);
+                            start_search(0);
                             nearby.set(e.checked());
                         },
                     }
@@ -159,10 +184,22 @@ pub fn DuplicatesModal(
                             p { class: "text-center py-8 opacity-60", "No duplicates found." }
                         },
                         Some(answer) => rsx! {
-                            if answer.total > answer.groups.len() as u64 {
-                                p { class: "text-sm opacity-70",
-                                    "The newest {answer.groups.len()} of {answer.total} are shown. The others follow when these are done."
+                            if offset() > 0 || answer.total > answer.groups.len() as u64 {
+                                div { class: "flex flex-wrap gap-2 items-center text-sm",
+                                    button {
+                                        class: "btn btn-sm", disabled: removing() || offset() == 0,
+                                        onclick: move |_| start_search(offset().saturating_sub(uncloud_common::DUPLICATE_PAGE_SIZE)),
+                                        "Previous"
+                                    }
+                                    span { "Groups {offset() + 1}–{offset() + answer.groups.len()} of {answer.total}" }
+                                    button {
+                                        class: "btn btn-sm",
+                                        disabled: removing() || (offset() + answer.groups.len()) as u64 >= answer.total,
+                                        onclick: move |_| start_search(offset() + uncloud_common::DUPLICATE_PAGE_SIZE),
+                                        "Next"
+                                    }
                                 }
+                                p { class: "text-xs opacity-70", "Selections apply to this page only and reset when you change pages." }
                             }
                             for group in answer.groups {
                                 DuplicateGroupCard {
@@ -171,6 +208,7 @@ pub fn DuplicatesModal(
                                     accounts: accounts.clone(),
                                     categories: categories.clone(),
                                     selected,
+                                    recipients,
                                     disabled: removing(),
                                 }
                             }
@@ -179,6 +217,9 @@ pub fn DuplicatesModal(
                 }
                 p { class: "text-xs opacity-60 mt-3",
                     "The entry that stays takes over category, notes and settlement links. Removed entries cannot be restored, and importing the same bank rows again skips them."
+                }
+                if count > 0 && !ready {
+                    p { class: "text-sm font-semibold mt-2", "Choose which entry receives the details in each group with multiple entries staying." }
                 }
                 div { class: "modal-action mt-3",
                     button {
@@ -189,7 +230,7 @@ pub fn DuplicatesModal(
                     }
                     button {
                         class: "btn btn-error",
-                        disabled: count == 0 || removing(),
+                        disabled: !ready || removing(),
                         onclick: remove,
                         if removing() {
                             "Removing…"
@@ -211,8 +252,10 @@ fn DuplicateGroupCard(
     accounts: Vec<AccountResponse>,
     categories: Vec<FinanceCategoryResponse>,
     selected: Signal<HashSet<String>>,
+    recipients: Signal<HashMap<String, String>>,
     disabled: bool,
 ) -> Element {
+    let mut recipients = recipients;
     let first = &group.transactions[0];
     let account = accounts
         .iter()
@@ -239,8 +282,28 @@ fn DuplicateGroupCard(
                     transaction: t.clone(),
                     category: t.category_id.as_deref().and_then(|id| category_label(&categories, id)),
                     selected,
+                    group_id: first.id.clone(),
+                    recipients,
                     // One entry of every group has to stay.
                     disabled: disabled || (staying == 1 && !selected.read().contains(&t.id)),
+                }
+                if staying > 1 && staying < group.transactions.len() && !selected.read().contains(&t.id) {
+                    label { class: "flex gap-2 items-center ml-7 mb-2 text-sm",
+                        input {
+                            r#type: "radio",
+                            class: "radio radio-sm",
+                            name: "recipient-{first.id}",
+                            "aria-label": "Move details to {t.description}",
+                            checked: recipients.read().get(&first.id) == Some(&t.id),
+                            disabled,
+                            onchange: {
+                                let key = first.id.clone();
+                                let id = t.id.clone();
+                                move |_| { recipients.write().insert(key.clone(), id.clone()); }
+                            }
+                        }
+                        "Move details here"
+                    }
                 }
             }
         }
@@ -252,8 +315,11 @@ fn DuplicateRow(
     transaction: TransactionResponse,
     category: Option<String>,
     selected: Signal<HashSet<String>>,
+    group_id: String,
+    recipients: Signal<HashMap<String, String>>,
     disabled: bool,
 ) -> Element {
+    let mut recipients = recipients;
     let mut selected = selected;
     let id = transaction.id.clone();
     let ticked = selected.read().contains(&id);
@@ -272,6 +338,7 @@ fn DuplicateRow(
                 checked: ticked,
                 disabled,
                 onchange: move |e| {
+                    recipients.write().remove(&group_id);
                     if e.checked() {
                         selected.write().insert(id.clone());
                     } else {
@@ -305,6 +372,7 @@ mod tests {
     fn group(ids: &[&str], exact: bool) -> DuplicateTransactionGroup {
         DuplicateTransactionGroup {
             exact,
+            revisions: Default::default(),
             transactions: ids
                 .iter()
                 .map(|id| TransactionResponse {
@@ -335,10 +403,20 @@ mod tests {
 
         selected.insert("a".into());
         selected.insert("d".into());
-        // A group without a remaining entry is left alone.
-        let list = merges(&groups, &selected);
-        assert_eq!(list.len(), 1);
-        assert_eq!(list[0].keep_id, "e");
-        assert_eq!(list[0].remove_ids, ["d"]);
+        let mut recipients = HashMap::new();
+        assert!(merges(&groups, &selected, &recipients, 0).is_none());
+        selected.remove("a");
+        selected.remove("b");
+        assert!(merges(&groups, &selected, &recipients, 0).is_none());
+        recipients.insert("a".into(), "c".into());
+        assert!(merges(&groups, &selected, &recipients, 0).is_none());
+        recipients.insert("a".into(), "b".into());
+        let list = merges(&groups, &selected, &recipients, 3).unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].keep_id, "b");
+        assert_eq!(list[0].remove_ids, ["c"]);
+        assert_eq!(list[0].days, 3);
+        assert_eq!(list[1].keep_id, "e");
+        assert_eq!(list[1].remove_ids, ["d"]);
     }
 }

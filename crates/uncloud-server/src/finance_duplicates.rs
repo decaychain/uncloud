@@ -13,7 +13,7 @@ use crate::models::{CategorySource, FinanceTransaction, MergedImport};
 pub struct DuplicateGroup {
     /// Oldest entry first.
     pub transactions: Vec<FinanceTransaction>,
-    /// All entries have the same date and text.
+    /// Same date and text, with enough statement history to preselect.
     pub exact: bool,
 }
 
@@ -43,11 +43,18 @@ fn imports(t: &FinanceTransaction) -> impl Iterator<Item = (Option<ObjectId>, Op
 /// One statement lists every payment once, so two of its rows are two payments
 /// however much they look alike.
 fn from_one_statement(a: &FinanceTransaction, b: &FinanceTransaction) -> bool {
-    imports(a).any(|(run_a, ref_a)| {
-        imports(b).any(|(run_b, ref_b)| {
-            (run_a.is_some() && run_a == run_b) || (ref_a.is_some() && ref_a == ref_b)
+    a.statement_ids
+        .iter()
+        .any(|id| b.statement_ids.contains(id))
+        || imports(a).any(|(run_a, ref_a)| {
+            imports(b).any(|(run_b, ref_b)| {
+                (run_a.is_some() && run_a == run_b) || (ref_a.is_some() && ref_a == ref_b)
+            })
         })
-    })
+}
+
+pub fn compatible(a: &FinanceTransaction, b: &FinanceTransaction, days: i64) -> bool {
+    days_between(a, b) <= days && !from_one_statement(a, b)
 }
 
 /// Groups entries of the same account and amount that are at most `max_days`
@@ -89,10 +96,9 @@ pub fn find_duplicates(
             let (a, b) = (cluster_of[i], cluster_of[j]);
             let compatible = a != b
                 && clusters[a].iter().all(|&x| {
-                    clusters[b].iter().all(|&y| {
-                        days_between(&rows[x], &rows[y]) <= max_days
-                            && !from_one_statement(&rows[x], &rows[y])
-                    })
+                    clusters[b]
+                        .iter()
+                        .all(|&y| compatible(&rows[x], &rows[y], max_days))
                 });
             if compatible {
                 let moved = std::mem::take(&mut clusters[b]);
@@ -110,10 +116,17 @@ pub fn find_duplicates(
             let same_day = transactions
                 .iter()
                 .all(|t| days_between(t, &transactions[0]) == 0);
+            // Older imports did not record skipped rows. Two imported entries
+            // could have coexisted in a statement we no longer have.
+            let mut imported = transactions.iter().filter(|t| {
+                t.source_ref.is_some() || t.import_run_id.is_some() || !t.merged_imports.is_empty()
+            });
+            let incomplete_history =
+                imported.clone().count() > 1 && imported.any(|t| t.statement_ids.is_empty());
             transactions.sort_by_key(|t| (t.created_at, t.id));
             groups.push(DuplicateGroup {
                 transactions,
-                exact: same_text && same_day,
+                exact: same_text && same_day && !incomplete_history,
             });
         }
     }
@@ -141,6 +154,11 @@ pub fn merge_into(kept: &mut FinanceTransaction, removed: &FinanceTransaction) {
             Some(own) => format!("{own}\n{notes}"),
             None => notes.to_string(),
         });
+    }
+    for id in &removed.statement_ids {
+        if !kept.statement_ids.contains(id) {
+            kept.statement_ids.push(id.clone());
+        }
     }
     for tag in &removed.tags {
         if !kept.tags.contains(tag) {
@@ -203,6 +221,7 @@ mod tests {
                 import_run_id: import.map(|(run, _)| run),
                 source_snapshot_id: None,
                 merged_imports: vec![],
+                statement_ids: import.map(|(run, _)| run.to_hex()).into_iter().collect(),
                 created_at: Utc.timestamp_opt(self.rows.len() as i64, 0).unwrap(),
                 updated_at: Utc::now(),
             });
@@ -243,6 +262,17 @@ mod tests {
     }
 
     #[test]
+    fn legacy_imports_with_unknown_overlap_require_manual_review() {
+        let mut book = Book::new();
+        book.add(3, "Ticket", Some((ObjectId::new(), "aa")));
+        book.add(3, "Ticket", Some((ObjectId::new(), "bb")));
+        book.rows[0].statement_ids.clear();
+        let groups = find_duplicates(book.rows, 0);
+        assert_eq!(groups.len(), 1);
+        assert!(!groups[0].exact);
+    }
+
+    #[test]
     fn equal_payments_that_were_recorded_twice_form_pairs() {
         let mut book = Book::new();
         let (first, second) = (ObjectId::new(), ObjectId::new());
@@ -251,9 +281,11 @@ mod tests {
         let b2 = book.add(3, " bus ", Some((second, "cc")));
         let a2 = book.add(3, "TICKET", Some((second, "dd")));
         assert_eq!(book.found(0), [[a1, a2], [b1, b2]]);
-        assert!(find_duplicates(book.rows.clone(), 0)
-            .iter()
-            .all(|g| g.exact));
+        assert!(
+            find_duplicates(book.rows.clone(), 0)
+                .iter()
+                .all(|g| g.exact)
+        );
     }
 
     #[test]
