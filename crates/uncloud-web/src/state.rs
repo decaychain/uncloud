@@ -1,3 +1,6 @@
+use std::cell::Cell;
+use std::rc::Rc;
+
 use chrono::{DateTime, Local};
 use keepass::db::Database;
 use serde::{Deserialize, Serialize};
@@ -5,44 +8,241 @@ use uncloud_common::{TrackResponse, UserResponse};
 
 // ── Vault session (KeePass) ───────────────────────────────────────────────
 
-/// Decrypted KeePass database held in memory between renders. Wrapped in a
-/// struct so we can store it in a Signal without imposing Serialize on it.
+/// A decrypted KeePass database with what is needed to save it again.
 #[derive(Clone)]
 pub struct VaultState {
     pub db: Database,
-    /// Source file id in Uncloud storage. None for newly-created vaults that
-    /// haven't been saved yet.
-    pub file_id: Option<String>,
+    pub file_id: String,
     pub file_name: String,
-    /// Set when there are unsaved entry/group edits.
-    pub dirty: bool,
+    pub master_password: String,
+    /// SHA-256 of the stored file these contents came from, so a save can tell
+    /// whether another device replaced it in the meantime.
+    pub checksum: String,
+    pub converted_from: Option<String>,
+    revision: u64,
+    saved_revision: u64,
+    /// Revision and checksum of uploads without a confirmed result. The server
+    /// may have stored one of them although the answer never arrived.
+    unconfirmed: Vec<(u64, String)>,
 }
 
-/// App-level state for the password vault. Lives at the app root so it
-/// survives route navigation — biometric unlock + a 5-minute idle TTL
-/// only make sense if the unlocked vault outlives a quick detour to
-/// another page.
+impl VaultState {
+    pub fn new(
+        db: Database,
+        file_id: String,
+        file_name: String,
+        master_password: String,
+        checksum: String,
+    ) -> Self {
+        Self {
+            db,
+            file_id,
+            file_name,
+            master_password,
+            checksum,
+            converted_from: None,
+            revision: 0,
+            saved_revision: 0,
+            unconfirmed: Vec::new(),
+        }
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.revision != self.saved_revision
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn mark_changed(&mut self) {
+        self.revision += 1;
+    }
+
+    /// Record a finished save. Edits made while it ran keep the vault dirty.
+    pub fn mark_saved(&mut self, revision: u64, checksum: String) {
+        self.saved_revision = revision;
+        self.checksum = checksum;
+        self.converted_from = None;
+        self.unconfirmed.clear();
+    }
+
+    pub fn upload_started(&mut self, revision: u64, checksum: String) {
+        self.unconfirmed.push((revision, checksum));
+    }
+
+    pub fn has_unconfirmed(&self) -> bool {
+        !self.unconfirmed.is_empty()
+    }
+
+    /// If the stored file is one of this vault's own unconfirmed uploads, go
+    /// on from there instead of taking it for somebody else's change.
+    pub fn adopt_upload(&mut self, stored: &str) -> bool {
+        let Some((revision, checksum)) = self
+            .unconfirmed
+            .iter()
+            .find(|(_, checksum)| checksum.eq_ignore_ascii_case(stored))
+            .cloned()
+        else {
+            return false;
+        };
+        self.mark_saved(revision, checksum);
+        true
+    }
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum VaultSaveError {
+    /// The stored file is no longer the one that was opened.
+    Conflict,
+    Failed(String),
+}
+
+/// App-level state for the password vault. Lives at the app root so an
+/// unlocked vault outlives a quick detour to another page.
 #[derive(Clone, Default)]
 pub struct VaultSession {
-    pub state: Option<VaultState>,
-    pub master_password: String,
-    pub last_active_at: Option<DateTime<Local>>,
+    pub vault: Option<VaultState>,
+    /// The vault is hidden until the master password is entered again. Only a
+    /// vault whose changes could not be saved stays in memory like this.
+    pub locked: bool,
+    /// Sign-out can cancel an active save even when another task started it.
+    pub active_save: Option<futures::future::AbortHandle>,
+    pub save_error: Option<VaultSaveError>,
+    /// The signed-in user the vault belongs to.
+    pub owner: Option<String>,
+    // Not part of the reactive state: every key press updates it.
+    last_active_at: Rc<Cell<Option<DateTime<Local>>>>,
 }
 
 impl VaultSession {
-    pub fn bump(&mut self) {
-        self.last_active_at = Some(Local::now());
+    pub fn open(&mut self, vault: VaultState, owner: Option<String>) {
+        *self = Self {
+            vault: Some(vault),
+            owner,
+            ..Self::default()
+        };
+        self.bump();
     }
 
-    pub fn is_stale(&self, ttl: chrono::Duration) -> bool {
-        match self.last_active_at {
-            Some(t) => Local::now() - t > ttl,
-            None => false,
+    pub fn is_open(&self) -> bool {
+        self.vault.is_some() && !self.locked
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.vault.as_ref().is_some_and(VaultState::is_dirty)
+    }
+
+    /// Hide the vault, and forget it unless that would lose changes.
+    pub fn lock(&mut self) {
+        if self.is_dirty() {
+            self.locked = true;
+        } else {
+            self.clear();
         }
+    }
+
+    pub fn unlock(&mut self) {
+        self.locked = false;
+        self.bump();
     }
 
     pub fn clear(&mut self) {
         *self = Self::default();
+    }
+
+    pub fn bump(&self) {
+        self.last_active_at.set(Some(Local::now()));
+    }
+
+    pub fn is_stale(&self, ttl: chrono::Duration) -> bool {
+        self.is_open()
+            && self
+                .last_active_at
+                .get()
+                .is_some_and(|at| Local::now() - at > ttl)
+    }
+}
+
+#[cfg(test)]
+mod vault_session_tests {
+    use super::*;
+
+    fn session() -> VaultSession {
+        let mut session = VaultSession::default();
+        session.open(
+            VaultState::new(
+                Database::new(),
+                "id".into(),
+                "a.kdbx".into(),
+                "pw".into(),
+                "old".into(),
+            ),
+            Some("user".into()),
+        );
+        session
+    }
+
+    #[test]
+    fn locking_forgets_a_saved_vault_but_keeps_unsaved_changes() {
+        let mut saved = session();
+        saved.lock();
+        assert!(saved.vault.is_none());
+
+        let mut dirty = session();
+        dirty.vault.as_mut().unwrap().mark_changed();
+        dirty.lock();
+        assert!(!dirty.is_open());
+        assert!(dirty.is_dirty());
+        dirty.unlock();
+        assert!(dirty.is_open());
+    }
+
+    #[test]
+    fn edits_made_during_a_save_stay_unsaved() {
+        let mut session = session();
+        let vault = session.vault.as_mut().unwrap();
+        vault.mark_changed();
+        let saving = vault.revision();
+        vault.mark_changed();
+        vault.mark_saved(saving, "new".into());
+        assert!(vault.is_dirty());
+        assert_eq!(vault.checksum, "new");
+        vault.mark_saved(vault.revision(), "newer".into());
+        assert!(!vault.is_dirty());
+    }
+
+    #[test]
+    fn an_unconfirmed_upload_is_recognised_but_a_foreign_change_is_not() {
+        let mut session = session();
+        let vault = session.vault.as_mut().unwrap();
+        vault.mark_changed();
+        vault.upload_started(vault.revision(), "first".into());
+        assert!(!vault.adopt_upload("foreign"));
+        assert_eq!(vault.checksum, "old");
+
+        vault.mark_changed();
+        assert!(vault.adopt_upload("first"));
+        assert_eq!(vault.checksum, "first");
+        assert!(vault.is_dirty(), "the later edit is not stored yet");
+        assert!(!vault.has_unconfirmed());
+
+        vault.upload_started(vault.revision(), "second".into());
+        assert!(vault.adopt_upload("second"));
+        assert!(!vault.is_dirty());
+    }
+
+    #[test]
+    fn only_an_open_idle_vault_is_stale() {
+        let mut session = session();
+        let ttl = chrono::Duration::minutes(5);
+        assert!(!session.is_stale(ttl));
+        session
+            .last_active_at
+            .set(Some(Local::now() - chrono::Duration::minutes(6)));
+        assert!(session.is_stale(ttl));
+        session.clear();
+        assert!(!session.is_stale(ttl));
     }
 }
 

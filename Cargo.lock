@@ -111,7 +111,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if",
- "getrandom 0.3.4",
  "getrandom 0.4.4",
  "once_cell",
  "serde",
@@ -157,9 +156,9 @@ checksum = "e9d4ee0d472d1cd2e28c97dfa124b3d8d992e10eb0a035f33f5d12e3a177ba3b"
 
 [[package]]
 name = "ammonia"
-version = "4.2.6"
+version = "4.2.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "89ff51a816ac1c26ca15222a619c97b5a88a6b5ffc6884d3c4fdd72bb210b7be"
+checksum = "46e8e86c5554732f3adf61fa85d9e5acd628c3399fce7211147b32a724532156"
 dependencies = [
  "cssparser 0.38.0",
  "html5ever 0.40.1",
@@ -1610,17 +1609,6 @@ checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 
 [[package]]
 name = "chacha20"
-version = "0.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3613f74bd2eac03dad61bd53dbe620703d4371614fe0bc3b9f04dd36fe4e818"
-dependencies = [
- "cfg-if",
- "cipher 0.4.4",
- "cpufeatures 0.2.17",
-]
-
-[[package]]
-name = "chacha20"
 version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
@@ -2291,7 +2279,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d045de693cb712d0b22c6a64be5b953f67b3ce00ab5ad3dd5d8b441886ab8e1a"
 dependencies = [
  "quote",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -5584,29 +5572,32 @@ dependencies = [
 
 [[package]]
 name = "keepass"
-version = "0.0.0-placeholder-version"
-source = "git+https://github.com/decaychain/keepass-rs#7528c9db93cc0294a1f36af7ff5956c5ad37c88b"
+version = "0.18.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e303e46dcd05900df6faee121650bfcdaf993aa8dbcd7eda87096cdcd4b45bbb"
 dependencies = [
- "aes 0.8.4",
- "base64 0.22.1",
+ "aes 0.9.4",
+ "base64 0.23.1",
  "block-modes",
  "byteorder",
- "cbc 0.1.2",
- "chacha20 0.9.1",
+ "cbc 0.2.1",
+ "chacha20",
  "chrono",
- "cipher 0.4.4",
+ "cipher 0.5.3",
  "flate2",
  "getrandom 0.4.4",
  "hex",
  "hex-literal",
- "hmac 0.12.1",
+ "hmac 0.13.0",
+ "hybrid-array",
+ "indexmap 2.15.0",
  "js-sys",
- "quick-xml 0.39.4",
+ "quick-xml 0.42.0",
  "rust-argon2",
- "salsa20 0.10.2",
+ "salsa20 0.11.0",
  "secrecy",
  "serde",
- "sha2 0.10.9",
+ "sha2 0.11.3",
  "thiserror 2.0.21",
  "twofish",
  "uuid",
@@ -8125,7 +8116,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools 0.14.0",
+ "itertools 0.15.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -8231,21 +8222,12 @@ dependencies = [
 
 [[package]]
 name = "quick-xml"
-version = "0.39.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cdcc8dd4e2f670d309a5f0e83fe36dfdc05af317008fea29144da1a2ac858e5e"
-dependencies = [
- "memchr",
- "serde",
-]
-
-[[package]]
-name = "quick-xml"
 version = "0.42.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b"
 dependencies = [
  "memchr",
+ "serde",
 ]
 
 [[package]]
@@ -8400,7 +8382,7 @@ version = "0.10.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c3c39e495a89562f371647a166266ac5e2e5e1734a9961edbf41222eab2697d7"
 dependencies = [
- "chacha20 0.10.2",
+ "chacha20",
  "getrandom 0.4.4",
  "rand_core 0.10.1",
 ]
@@ -10284,7 +10266,7 @@ dependencies = [
  "aead 0.6.1",
  "aes 0.9.4",
  "aes-gcm 0.11.1",
- "chacha20 0.10.2",
+ "chacha20",
  "cipher 0.5.3",
  "ctutils",
  "des",
@@ -11101,7 +11083,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -11681,11 +11663,11 @@ dependencies = [
 
 [[package]]
 name = "twofish"
-version = "0.7.1"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a78e83a30223c757c3947cd144a31014ff04298d8719ae10d03c31c0448c8013"
+checksum = "0218ef702a91e18ba84dd516edf8df33a9f9fb4431d6ada13e6f9502c3bcb6fc"
 dependencies = [
- "cipher 0.4.4",
+ "cipher 0.5.3",
 ]
 
 [[package]]
@@ -11929,22 +11911,26 @@ dependencies = [
 name = "uncloud-web"
 version = "0.1.1"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "console_error_panic_hook",
  "dioxus",
  "futures",
+ "getrandom 0.4.4",
  "gloo-net 0.8.0",
  "gloo-storage",
  "gloo-timers 0.4.1",
+ "hex",
  "js-sys",
  "keepass",
  "pulldown-cmark",
+ "rust-argon2",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "totp-rs",
  "uncloud-common",
  "urlencoding",
- "uuid",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",

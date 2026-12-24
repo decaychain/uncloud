@@ -65,13 +65,16 @@ Authenticated routes are mounted under both `/api` and `/api/v1`:
 - `POST /mail/accounts/{id}/test-imap`
 - `POST /mail/accounts/{id}/test-smtp`
 - `POST /mail/accounts/{id}/diagnostics`
-- `POST /mail/accounts/{id}/send`
+- `POST /mail/accounts/{id}/send` (omit `attachment_ids` to send all draft
+  attachments, pass `[]` to send none, or list the IDs to send)
 - `POST /mail/accounts/{id}/sync`
 - `GET /mail/accounts/{id}/drafts`
 - `POST /mail/accounts/{id}/drafts`
 - `PUT /mail/drafts/{id}`
 - `DELETE /mail/drafts/{id}`
 - `POST /mail/drafts/{id}/attachments`
+- `POST /mail/drafts/{id}/source-attachments` (copies the attachments of the
+  message the draft forwards)
 - `DELETE /mail/drafts/{draft_id}/attachments/{attachment_id}`
 - `GET /mail/accounts/{account_id}/folders`
 - `POST /mail/accounts/{account_id}/folders/refresh`
@@ -191,6 +194,12 @@ the account's SMTP settings.
 - Mail notices and errors use a consistent bottom-right toast overlay. Errors
   stay visible until dismissed; non-error notices auto-dismiss after a short
   timeout and always remain manually dismissible.
+- Replies go to the message's Reply-To, and replies to own sent mail go to its
+  recipients. The identity's signature is inserted above the quote. A forward
+  takes the attachments along.
+- A compose window saves its draft one request at a time and also after it was
+  closed or the page was left (`components/mail_compose.rs`). The logic without
+  UI is in `mail_text.rs`.
 - Mongo indexes for account, identity, folder, message, and attachment metadata.
 - Server-wide `features.mail` toggle plus per-user opt-out through
   `PUT /api/v1/auth/me/features` and `disabled_features`.
@@ -217,11 +226,11 @@ the account's SMTP settings.
   The destination copy is discovered by the next sync because IMAP move changes
   the destination UID and the foundation does not yet consume UIDPLUS response
   codes.
-- Search, threading, permanent delete, signatures, and provider-side Drafts
+- Search, threading, permanent delete, list previews, and provider-side Drafts
   upload are not fully implemented. Compose currently supports rich body
   editing, plain-text/HTML alternative send, reply/reply-all/forward prefilling,
   local drafts, reply-chain headers, and outgoing attachments, but still needs
-  UI polish, signature insertion, IMAP Drafts upload, and provider-specific
+  UI polish, IMAP Drafts upload, and provider-specific
   sent-copy policy.
 - Sent-copy detection is intentionally conservative. If checking the Sent folder
   fails, Uncloud reports the failure and does not append, to avoid creating a
@@ -387,14 +396,14 @@ Remaining credential work:
   server-side sanitization before draft persistence and SMTP send.
 - Outgoing draft attachments are stored locally, rendered in compose, removed on
   discard/send cleanup, and sent as `multipart/mixed`.
-- Identity signatures are stored but not inserted into compose automatically
-  yet.
+- Identity signatures are inserted when composing starts, and swapped when the
+  identity changes while nothing has been written yet.
 - Decide whether to upload drafts to the provider Drafts folder or keep local
   drafts as the first-version behavior.
 - Add a user/provider setting for sent-copy policy once we know how common
   providers behave.
 - Polish rich compose behavior: active toolbar states, keyboard shortcuts,
-  paste cleanup, signatures, and mobile editing ergonomics.
+  paste cleanup, and mobile editing ergonomics.
 
 ### 7. UI
 

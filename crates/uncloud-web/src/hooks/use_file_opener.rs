@@ -44,7 +44,7 @@ pub fn use_file_opener(
     let mut vault_open_target = use_context::<Signal<VaultOpenTarget>>();
     let nav = use_navigator();
     move |file: FileResponse, carousel: Vec<FileResponse>| {
-        if file.name.ends_with(".kdbx") {
+        if crate::vault::is_vault_file(&file.name) {
             vault_open_target.set(VaultOpenTarget {
                 file_id: Some(file.id.clone()),
                 file_name: Some(file.name.clone()),

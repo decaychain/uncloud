@@ -11,10 +11,13 @@ function normalizedHtml(editor) {
   return html === "<p></p>" ? "" : html;
 }
 
-function dispatchState(id, editor) {
+// `initial` marks the editor's own rendering of the given content, which is
+// not something the user wrote.
+function dispatchState(id, editor, initial = false) {
   window.dispatchEvent(new CustomEvent("uncloud:mail-editor-change", {
     detail: {
       id,
+      initial,
       html: normalizedHtml(editor),
       text: editor.getText({ blockSeparator: "\n\n" }).trim(),
     },
@@ -65,12 +68,22 @@ function mount(id, content) {
       },
     },
     onUpdate: ({ editor }) => dispatchState(id, editor),
-    onSelectionUpdate: ({ editor }) => dispatchState(id, editor),
-    onCreate: ({ editor }) => dispatchState(id, editor),
+    onCreate: ({ editor }) => dispatchState(id, editor, true),
   });
 
   editors.set(id, editor);
   return true;
+}
+
+function linkTarget(input) {
+  if (/^(https?|mailto):/i.test(input)) {
+    return input;
+  }
+  if (/^[^\s/@]+@[^\s/@]+$/.test(input)) {
+    return `mailto:${input}`;
+  }
+  // Without a scheme the recipient's mail app has nothing to open.
+  return /^[a-z][a-z0-9+.-]*:(?!\d)/i.test(input) ? null : `https://${input}`;
 }
 
 function setLink(editor) {
@@ -84,7 +97,12 @@ function setLink(editor) {
     editor.chain().focus().extendMarkRange("link").unsetLink().run();
     return;
   }
-  editor.chain().focus().extendMarkRange("link").setLink({ href: value }).run();
+  const href = linkTarget(value);
+  if (!href) {
+    window.alert("Links can start with https://, http:// or mailto:.");
+    return;
+  }
+  editor.chain().focus().extendMarkRange("link").setLink({ href }).run();
 }
 
 function command(id, action) {

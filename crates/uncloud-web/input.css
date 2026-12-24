@@ -10,6 +10,24 @@
   animation: uc-blink 0.5s ease-in-out 3;
 }
 
+/* The heights leave room for the top bar, the page header and the padding, so
+   only the panes scroll. */
+.uc-mail-pane {
+  height: calc(100dvh - 11.75rem - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+  min-height: 24rem;
+}
+
+@media (min-width: 1024px) {
+  .uc-mail-panes {
+    height: calc(100dvh - 11.5rem);
+  }
+
+  .uc-mail-pane {
+    height: auto;
+    min-height: 0;
+  }
+}
+
 .uc-mail-editor-shell {
   min-height: 18rem;
 }

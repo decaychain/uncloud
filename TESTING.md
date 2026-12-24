@@ -22,6 +22,27 @@ cargo test -p uncloud-server
 
 Docker must be accessible without `sudo` (user should be in the `docker` group).
 
+```bash
+# Logic of the web frontend; its own target directory keeps it from
+# rebuilding what `dx` builds
+CARGO_TARGET_DIR=target/uc-webtest cargo test -p uncloud-web
+```
+
+Browser tests (Playwright) live in `tests/playwright/`. `./tests/playwright/run.sh`
+starts a temporary server and runs all of them; `BASE_URL`, `MONGO_URI` and
+`MONGO_DB` point `npx playwright test` at a server that is already running. Use a
+throwaway database, because the tests register a user and make it an admin.
+
+The mail browser tests are skipped unless they are given a mail server, and the
+Uncloud server they talk to needs `secrets.master_key` in its config:
+
+```bash
+docker run --rm -p 3143:3143 -p 3025:3025 \
+  -e GREENMAIL_OPTS='-Dgreenmail.setup.test.all -Dgreenmail.hostname=0.0.0.0 -Dgreenmail.users.login=email' \
+  greenmail/standalone:2.1.5
+MAIL_IMAP_PORT=3143 MAIL_SMTP_PORT=3025 npx playwright test mail
+```
+
 ## Test Structure
 
 ```
@@ -47,6 +68,8 @@ crates/uncloud-server/
     storage_migration.rs  ← Offline `migrate` subcommand: idempotency, hash verification, version archives, cleanup
     storage_s3.rs         ← S3Storage backend against a MinIO container
     storage_sftp.rs       ← SftpStorage backend (password + private-key auth, TOFU host-key pinning)
+    finance_*.rs          ← CSV import, categories, rules, balance checks and settlements
+    mail.rs               ← Mail sync, reading and forwarding against a GreenMail container
     backup.rs             ← Backup dump → restore round-trip (marked `#[ignore]` — needs Mongo)
 ```
 
@@ -108,6 +131,7 @@ crates/uncloud-server/
 | `chunked_content_update_without_content_length_arrives_intact` | same for content replacement |
 | `disconnect_during_simple_upload_leaves_no_temp_and_no_file` | client abandons the request after 6 MiB; temp removed |
 | `disconnect_during_content_update_keeps_existing_content` | same for content replacement; current content and version list unchanged |
+| `disconnect_after_a_complete_body_never_leaves_a_half_replaced_file` | client disconnects at 40 points around the replacement; content, checksum and version list always agree |
 | `large_upload_does_not_grow_resident_memory` (`#[ignore]`, Linux) | 256 MiB upload must grow peak RSS by less than 48 MiB |
 
 The ignored memory test writes 256 MiB to the temp dir; run it with:

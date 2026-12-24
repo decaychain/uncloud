@@ -1326,7 +1326,9 @@ fn validate_remote_file_path(path: &str) -> Result<String, String> {
     let path = path.trim();
     let is_file_download = path.starts_with("/files/") && path.ends_with("/download");
     let is_version_download = path.starts_with("/files/") && path.contains("/versions/");
-    if (!is_file_download && !is_version_download)
+    let is_mail_attachment = path.starts_with("/mail/attachments/")
+        && (path.ends_with("/open") || path.ends_with("/download"));
+    if (!is_file_download && !is_version_download && !is_mail_attachment)
         || path.contains("://")
         || path.contains("..")
         || path.contains('\\')

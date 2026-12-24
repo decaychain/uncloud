@@ -324,7 +324,8 @@ fn FeatureDisabled(feature: &'static str) -> Element {
 
 #[component]
 fn Navbar() -> Element {
-    let auth_state = use_context::<Signal<AuthState>>();
+    let mut auth_state = use_context::<Signal<AuthState>>();
+    let vault_session = use_context::<Signal<crate::state::VaultSession>>();
     let nav = use_navigator();
     let route = use_route::<Route>();
 
@@ -343,7 +344,10 @@ fn Navbar() -> Element {
 
     let on_logout = move |_| {
         spawn(async move {
+            // Saving needs the session that is about to end.
+            crate::hooks::use_vault::lock_for_sign_out(vault_session).await;
             let _ = crate::hooks::use_auth::logout().await;
+            auth_state.write().user = None;
             nav.push("/login");
         });
     };

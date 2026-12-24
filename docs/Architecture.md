@@ -140,6 +140,11 @@ Uncloud/
         app.rs                 ← App root, provides AuthState + ThemeState + PlayerState contexts
         router.rs              ← Dioxus Router (Home, Dashboard, Folder, Shares, Gallery,
                                  Music, Trash, Passwords, Tasks, Shopping, Settings)
+        finance_summary.rs     ← Category names and sums per currency
+        local_time.rs          ← Dates in the user's time zone
+        mail_text.rs           ← Mail logic without UI (addresses, replies, list merging)
+        money.rs               ← Reading and writing amounts
+        vault.rs               ← KeePass vault logic without UI (open, edit, TOTP, generator)
         state.rs               ← AuthState, ThemeState, Section, FileBrowserState, ViewMode,
                                  PlayerState
         components/
@@ -194,9 +199,10 @@ Uncloud/
           duplicates.rs        ← Duplicates view (mirror folders / subsets / stray hash sets, with bulk delete)
           version_history.rs   ← Version history panel for a file
           shopping.rs          ← Shopping page: lists, items, categories, shops, share list
-          mail.rs              ← Experimental read-only IMAP/SMTP mail client shell
+          mail.rs              ← Experimental IMAP/SMTP mail client page
+          mail_compose.rs      ← Compose window and its draft saver
                                  with account/folder navigation and folder settings
-          passwords.rs         ← KeePass-format password vaults (browse, open, recents)
+          passwords.rs         ← KeePass-format password vaults (picker, browser, entry editor)
           auth/
             login.rs
             register.rs
@@ -204,6 +210,7 @@ Uncloud/
           api.rs               ← API base URL helpers (seed_api_base for desktop)
           tauri.rs             ← Tauri JS bridge (invoke, get_config, autostart)
           biometric.rs         ← Biometric unlock bridge (desktop / Android)
+          clipboard.rs         ← Copy text, also on plain http where navigator.clipboard is missing
           device_auth.rs       ← Session refresh bridge (Android Keystore, desktop via the engine)
           native_session.rs    ← Signs the native sync engine in after a web view login
           use_auth.rs          ← login/logout/register, TOTP, change-password, server-info
@@ -211,6 +218,7 @@ Uncloud/
           use_file_opener.rs   ← native open-with handoff (desktop / Android)
           use_drag_cleanup.rs  ← document-level pointerup safety net for drag operations
           use_events.rs        ← SSE subscription hook (FnMut handler)
+          use_vault.rs         ← open, save and lock the password vault; idle lock
           use_music.rs         ← music track/artist/album API calls (with LibraryScope)
           use_music_categories.rs ← music category CRUD
           use_player.rs        ← audio player state management
@@ -352,7 +360,7 @@ Multiple `Storage` records can coexist (each file's `storage_id` decides where i
 - **Size-dependent checks run after the body.** The size is not known up front (clients may send chunked transfer encoding with no `Content-Length`), so the quota check in `simple_upload` runs once the body has been staged, before `commit`. The response is the same 403; the difference is that the rejected bytes sat in a temp file rather than in RAM.
 - **Destination resolved late.** Clients send `file` before `parent_id`, so neither the final path nor the folder's pinned storage is known while the body streams. `simple_upload` stages on the storage implied by the fields seen so far (the default storage when `file` comes first). If the folder turns out to be pinned elsewhere, `commit` copies the temp across with `read_temp` + `write_stream` and removes it; otherwise it is a `finalize_temp` rename. A client that sends `parent_id` first skips the copy.
 - **No orphaned temps.** The temp is owned by a guard that calls `abort_temp` when dropped unfinalized. That covers every early return (quota, name conflict, missing folder, DB error before `commit`) and the handler future being cancelled when the client disconnects mid-body. Cleanup runs on a spawned task, so it can complete just after the error response is sent.
-- **Content replacement.** `update_file_content` stages the new bytes first, then archives the current blob as a version, then finalizes over the existing path. A failed or abandoned upload leaves the current content and version history untouched. `LocalStorage::finalize_temp` syncs the temp before the rename (matching the durability `write` gave these endpoints before) and replaces the destination atomically; `SftpStorage::finalize_temp` falls back to remove-then-rename because SFTP rename refuses to overwrite.
+- **Content replacement.** `update_file_content` stages the new bytes first, then archives the current blob as a version, then finalizes over the existing path. A failed or abandoned upload leaves the current content and version history untouched. Once the whole body has arrived, the replacement runs in its own task (`finish_after_disconnect`, also used by S3 writes, version restore and the MCP `write_file` tool), so a client that disconnects cannot stop it between the blob and the metadata write. S3 multipart completion keeps concatenation, commit and cleanup in that task. Retries and aborts in the same process wait for completion. A failed commit leaves the original parts available for retry. `LocalStorage::finalize_temp` syncs the temp before the rename (matching the durability `write` gave these endpoints before) and replaces the destination atomically; `SftpStorage::finalize_temp` falls back to remove-then-rename because SFTP rename refuses to overwrite.
 
 Other write paths do not go through staging yet. `copy_file`, recursive folder copy, the MCP `write_file` tool and saving a mail attachment to Files each hold one whole file in memory. `upload_chunk` and an S3 multipart part hold one chunk. `complete_upload` hashes by reading the finalized file back (bounded memory, but a second full pass, and a full download on S3/SFTP). The S3-compatible `PutObject` already streams to a temp file.
 
@@ -432,7 +440,7 @@ All authenticated routes are mounted under both `/api/...` and `/api/v1/...`. Th
 | `/api/files/{id}/download` | GET | Download file (range support) |
 | `/api/files/{id}/copy` | POST | Copy file |
 | `/api/files/{id}/thumb` | GET | Get thumbnail |
-| `/api/files/{id}/content` | POST | Replace file content |
+| `/api/files/{id}/content` | POST | Replace file content (`?expected_checksum=` refuses with 409 if it changed) |
 | `/api/files/{id}/versions` | GET | List versions |
 | `/api/files/{fid}/versions/{vid}` | GET | Download version |
 | `/api/files/{fid}/versions/{vid}/restore` | POST | Restore version |

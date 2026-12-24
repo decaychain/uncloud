@@ -237,3 +237,49 @@ pub fn delete_raw(url: &str) -> RequestBuilder {
 pub fn patch_raw(url: &str) -> RequestBuilder {
     apply_auth(Request::patch(url).credentials(RequestCredentials::Include))
 }
+
+/// The message of a failed request, without the JSON around it.
+pub async fn error_text(response: gloo_net::http::Response) -> String {
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+    error_message(status, &body)
+}
+
+fn error_message(status: u16, body: &str) -> String {
+    let message = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|json| json.get("error")?.as_str().map(str::to_string))
+        // A proxy answers with a whole HTML page.
+        .or_else(|| (!body.trim_start().starts_with('<')).then(|| body.trim().to_string()))
+        .unwrap_or_default();
+    let message = ["Bad request: ", "Validation error: ", "Conflict: "]
+        .iter()
+        .find_map(|prefix| message.strip_prefix(prefix))
+        .unwrap_or(&message);
+    if message.is_empty() {
+        format!("The server answered with an error (HTTP {status}).")
+    } else {
+        message.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::error_message;
+
+    #[test]
+    fn error_messages_are_unwrapped() {
+        for (body, expected) in [
+            (r#"{"error":"Bad request: Name is required"}"#, "Name is required"),
+            (r#"{"error":"Not found: Folder"}"#, "Not found: Folder"),
+            ("plain text", "plain text"),
+            (
+                "<html><h1>502 Bad Gateway</h1></html>",
+                "The server answered with an error (HTTP 502).",
+            ),
+            ("", "The server answered with an error (HTTP 502)."),
+        ] {
+            assert_eq!(error_message(502, body), expected);
+        }
+    }
+}

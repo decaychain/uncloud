@@ -1,4 +1,5 @@
 use crate::components::icons::{IconCheck, IconX};
+use crate::hooks::clipboard;
 use dioxus::prelude::*;
 
 #[component]
@@ -15,6 +16,7 @@ pub fn ShareDialog(
     let mut share_url = use_signal(|| None::<String>);
     let mut loading = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
+    let mut copied = use_signal(|| None::<bool>);
 
     let on_create = move |_| {
         let resource_id = resource_id.clone();
@@ -52,11 +54,11 @@ pub fn ShareDialog(
 
     let on_copy = move |_| {
         if let Some(url) = share_url() {
-            if let Some(window) = web_sys::window() {
-                let navigator = window.navigator();
-                let clipboard = navigator.clipboard();
-                let _ = clipboard.write_text(&url);
-            }
+            spawn(async move {
+                copied.set(Some(clipboard::copy_text(&url).await));
+                gloo_timers::future::TimeoutFuture::new(2000).await;
+                copied.set(None);
+            });
         }
     };
 
@@ -89,7 +91,11 @@ pub fn ShareDialog(
                             button {
                                 class: "btn btn-secondary join-item",
                                 onclick: on_copy,
-                                "Copy"
+                                match copied() {
+                                    None => "Copy",
+                                    Some(true) => "Copied",
+                                    Some(false) => "Failed",
+                                }
                             }
                         }
                     }

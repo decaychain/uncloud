@@ -98,7 +98,8 @@ pub fn App() -> Element {
     use_context_provider(|| Signal::new(PlaylistDirtyTick::default()));
     use_context_provider(|| Signal::new(crate::state::MusicCategoryDirtyTick::default()));
     use_context_provider(|| Signal::new(MailAccountDirtyTick::default()));
-    use_context_provider(|| Signal::new(crate::state::VaultSession::default()));
+    let vault_session = use_context_provider(|| Signal::new(crate::state::VaultSession::default()));
+    crate::hooks::use_vault::use_vault_guard(vault_session, auth_state);
 
     // Hydrate the live rescan panel when the logged-in user is an admin.
     // A rescan may already be running (restarted session, different browser,

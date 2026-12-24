@@ -1,8 +1,13 @@
 mod app;
 mod components;
+mod finance_summary;
 mod hooks;
+mod local_time;
+mod mail_text;
+mod money;
 mod router;
 mod state;
+mod vault;
 
 fn main() {
     console_error_panic_hook::set_once();

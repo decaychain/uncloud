@@ -194,6 +194,80 @@ async fn multipart_parts_may_arrive_in_any_order_and_twice() {
 }
 
 #[tokio::test]
+async fn disconnected_completion_consumes_the_upload_and_cannot_be_replayed() {
+    use tokio::time::{timeout, Duration};
+
+    let t = S3App::new().await;
+    let key = "disconnect.bin";
+    let upload = t.start_multipart(key).await;
+    let bytes = vec![42; 48_000];
+    let part = t.part(key, &upload, 1, &bytes).await;
+    assert_eq!(t.temp_files(), 1);
+
+    // Drop the SDK request as soon as the server creates the joined temp.
+    // The part is still present, so the commit has not completed cleanup.
+    timeout(Duration::from_secs(10), async {
+        tokio::select! {
+            _ = t.complete(key, &upload, vec![part.clone()]) => panic!("missed the commit"),
+            _ = async { while t.temp_files() < 2 { tokio::task::yield_now().await; } } => {}
+        }
+    })
+    .await
+    .expect("completion never reached concatenation");
+
+    timeout(Duration::from_secs(10), async {
+        while t.temp_files() != 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("completion left temporary parts behind");
+    assert_eq!(t.get(key).await, bytes);
+    t.put(key, b"later").await;
+    assert!(!t.complete(key, &upload, vec![part]).await);
+    assert_eq!(t.get(key).await, b"later");
+}
+
+#[tokio::test]
+async fn failed_multipart_commit_keeps_the_parts_for_retry() {
+    use mongodb::bson::{doc, Document};
+    let t = S3App::new().await;
+    let key = "quota.bin";
+    let upload = t.start_multipart(key).await;
+    let part = t.part(key, &upload, 1, b"data").await;
+    let users = t.app.db.collection::<Document>("users");
+    for limit in [1_i64, 100] {
+        users
+            .update_one(
+                doc! { "username": BUCKET },
+                doc! { "$set": { "quota_bytes": limit } },
+            )
+            .await
+            .unwrap();
+        let completed = t.complete(key, &upload, vec![part.clone()]).await;
+        assert_eq!(completed, limit == 100);
+        assert_eq!(t.temp_files(), usize::from(!completed));
+    }
+    assert_eq!(t.get(key).await, b"data");
+}
+
+#[tokio::test]
+async fn concurrent_completions_only_commit_once() {
+    let t = S3App::new().await;
+    let key = "retry.bin";
+    t.put(key, b"original").await;
+    let upload = t.start_multipart(key).await;
+    let part = t.part(key, &upload, 1, b"replacement").await;
+    let (a, b) = tokio::join!(
+        t.complete(key, &upload, vec![part.clone()]),
+        t.complete(key, &upload, vec![part]),
+    );
+    assert_ne!(a, b);
+    assert_eq!(t.get(key).await, b"replacement");
+    assert_eq!(t.temp_files(), 0);
+}
+
+#[tokio::test]
 async fn aborted_multipart_upload_leaves_nothing() {
     let t = S3App::new().await;
     let upload = t.start_multipart("x.bin").await;

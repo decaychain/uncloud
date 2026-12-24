@@ -90,6 +90,8 @@ pub struct UpdateMailAccountRequest {
     pub smtp: Option<MailServerSettings>,
     pub sort_order: Option<i32>,
     pub sync_enabled: Option<bool>,
+    /// Zero goes back to the server's default. `Some(None)` cannot: it is sent
+    /// as `null`, which reads as "leave alone".
     pub sync_interval_secs: Option<Option<u64>>,
 }
 
@@ -123,7 +125,10 @@ pub struct CreateMailIdentityRequest {
 pub struct UpdateMailIdentityRequest {
     pub display_name: Option<String>,
     pub email_address: Option<String>,
+    /// An empty string clears it. `Some(None)` cannot: it is sent as `null`,
+    /// which reads as "leave alone".
     pub reply_to: Option<Option<String>>,
+    /// An empty string clears it.
     pub signature: Option<Option<String>>,
     pub is_default: Option<bool>,
 }
@@ -191,6 +196,9 @@ pub struct MailMessageSummaryResponse {
     pub references: Vec<String>,
     pub subject: Option<String>,
     pub from: Vec<MailAddressDto>,
+    /// Where answers go. Empty for messages cached before this was stored.
+    #[serde(default)]
+    pub reply_to: Vec<MailAddressDto>,
     pub to: Vec<MailAddressDto>,
     pub cc: Vec<MailAddressDto>,
     pub date: Option<String>,
@@ -306,8 +314,9 @@ pub struct SendMailMessageRequest {
     pub in_reply_to: Option<String>,
     #[serde(default)]
     pub references: Vec<String>,
-    #[serde(default)]
-    pub attachment_ids: Vec<String>,
+    /// Omit to use all draft attachments. An explicit empty list sends none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment_ids: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

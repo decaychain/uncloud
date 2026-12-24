@@ -42,8 +42,8 @@ pub struct UpdateAccountRequest {
     pub account_type: Option<String>,
     pub opening_balance_minor: Option<i64>,
     pub archived: Option<bool>,
-    /// Two-level Option so PATCH can either leave IBAN alone (`None`),
-    /// clear it (`Some(None)`), or set a new value (`Some(Some(_))`).
+    /// An empty string clears it. `Some(None)` cannot: it is sent as `null`,
+    /// which reads as "leave alone".
     pub iban: Option<Option<String>>,
 }
 
@@ -109,7 +109,9 @@ pub struct UpdateTransactionRequest {
     pub date: Option<String>,
     pub amount_minor: Option<i64>,
     pub description: Option<String>,
+    /// An empty string clears it, see `UpdateAccountRequest::iban`.
     pub category_id: Option<Option<String>>,
+    /// An empty string clears it.
     pub notes: Option<Option<String>>,
 }
 
@@ -131,6 +133,10 @@ pub struct ListTransactionsQuery {
 pub struct CategorySummaryItem {
     /// `None` for legs without a category (treat as "Uncategorized").
     pub category_id: Option<String>,
+    /// There is one item per category and currency. Sums across currencies
+    /// mean nothing.
+    #[serde(default)]
+    pub currency: String,
     pub income_minor: i64,
     /// Always negative or zero (sum of all negative leg amounts in the
     /// matching window).

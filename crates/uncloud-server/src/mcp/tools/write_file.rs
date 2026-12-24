@@ -60,6 +60,13 @@ pub async fn call(
     state: &Arc<AppState>,
     user: &AuthUser,
 ) -> Result<Value, ToolError> {
+    let (args, state, user) = (args.clone(), state.clone(), user.clone());
+    crate::routes::files::finish_after_disconnect(async move { write(&args, &state, &user).await })
+        .await
+        .map_err(|e| ToolError::exec(format!("write failed: {e}")))?
+}
+
+async fn write(args: &Value, state: &Arc<AppState>, user: &AuthUser) -> Result<Value, ToolError> {
     let path_str = args
         .get("path")
         .and_then(|v| v.as_str())
@@ -122,6 +129,21 @@ pub async fn call(
             path_str
         )));
     }
+
+    let (existing, _guard) = if let Some(previous) = existing {
+        let guard = crate::routes::files::lock_content(previous.id).await;
+        let current = files_coll
+            .find_one(doc! {
+                "_id": previous.id, "owner_id": owner_id,
+                "storage_path": &previous.storage_path, "deleted_at": Bson::Null,
+            })
+            .await
+            .map_err(|e| ToolError::exec(format!("file lookup failed: {e}")))?
+            .ok_or_else(|| ToolError::exec("File moved or deleted"))?;
+        (Some(current), Some(guard))
+    } else {
+        (None, None)
+    };
 
     // Quota check against the user.
     {

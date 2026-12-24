@@ -1,5 +1,6 @@
 pub mod activity;
 pub mod auth;
+pub mod confirm_dialog;
 pub mod context_menu;
 pub mod dashboard;
 pub mod download_toast;
@@ -16,6 +17,7 @@ pub mod icons;
 pub mod layout;
 pub mod lightbox;
 pub mod mail;
+pub mod mail_compose;
 pub mod music;
 pub mod oauth_consent;
 pub mod passwords;

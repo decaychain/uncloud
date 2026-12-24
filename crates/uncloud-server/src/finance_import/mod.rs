@@ -5,6 +5,8 @@
 //! and emits `ParsedRow`s. The route handler then UPSERTs those into
 //! `finance_transactions` keyed by `(account_id, source_ref)`.
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use encoding_rs::{Encoding, UTF_8};
 use sha2::{Digest, Sha256};
@@ -15,6 +17,7 @@ pub mod sparkasse_camt_v8;
 
 #[derive(Debug, Clone)]
 pub struct ParsedRow {
+    pub line: u32,
     pub date: DateTime<Utc>,
     pub amount_minor: i64,
     pub currency: String,
@@ -67,6 +70,10 @@ pub fn parse_csv(
     let skip_rows = schema.skip_header_rows as usize + if schema.has_headers { 1 } else { 0 };
 
     let mut out = Vec::new();
+    // Two equal rows in one file are two payments, such as two tickets bought
+    // on the same day. The first keeps the plain hash, which earlier imports
+    // stored.
+    let mut equal_rows: HashMap<String, u32> = HashMap::new();
     for (idx, rec) in reader.records().enumerate() {
         if idx < skip_rows {
             continue;
@@ -75,7 +82,16 @@ pub fn parse_csv(
         let line = (idx as u32) + 1;
         match rec {
             Ok(rec) => match parse_record(&rec, line, schema) {
-                Ok(row) => out.push(Ok(row)),
+                Ok(mut row) => {
+                    if row.source_ref == row_hash(&rec) {
+                        let count = equal_rows.entry(row.source_ref.clone()).or_insert(0);
+                        *count += 1;
+                        if *count > 1 {
+                            row.source_ref = format!("{}-{count}", row.source_ref);
+                        }
+                    }
+                    out.push(Ok(row));
+                }
                 Err(e) => out.push(Err(e)),
             },
             Err(e) => out.push(Err(ParseError::Row {
@@ -182,6 +198,7 @@ fn parse_record(
     };
 
     Ok(ParsedRow {
+        line,
         date,
         amount_minor,
         currency,
@@ -255,20 +272,33 @@ pub fn parse_amount_minor(s: &str, sep: DecimalSeparator) -> Option<i64> {
         DecimalSeparator::Comma => (',', '.'),
     };
     // `thousands` is the *opposite* separator and gets stripped out.
-    let mut parts = rest.splitn(2, decimal);
-    let int_part = parts.next()?.replace(thousands, "");
-    let frac_part = parts.next()?;
-    if frac_part.len() != 2 {
-        return None;
-    }
+    let (units, frac_part) = match rest.split_once(decimal) {
+        Some((units, frac)) if (1..=2).contains(&frac.len()) => (units, frac),
+        Some(_) => return None,
+        // Without cents, `12.50` read with a decimal comma would become 1250.
+        // Only complete groups of three count as thousands here.
+        None => {
+            let mut groups = rest.split(thousands);
+            let first = groups.next()?;
+            let grouped = rest.contains(thousands);
+            if (grouped && !(1..=3).contains(&first.len())) || groups.any(|g| g.len() != 3) {
+                return None;
+            }
+            (rest, "0")
+        }
+    };
+    let int_part = units.replace(thousands, "");
     if !int_part.chars().all(|c| c.is_ascii_digit())
         || !frac_part.chars().all(|c| c.is_ascii_digit())
     {
         return None;
     }
     let int: i64 = int_part.parse().ok()?;
-    let frac: i64 = frac_part.parse().ok()?;
-    Some(sign * (int * 100 + frac))
+    let mut frac: i64 = frac_part.parse().ok()?;
+    if frac_part.len() == 1 {
+        frac *= 10;
+    }
+    Some(sign * int.checked_mul(100)?.checked_add(frac)?)
 }
 
 /// True for currency symbols banks embed in amount cells. Covers ASCII `$`,
@@ -443,6 +473,21 @@ mod tests {
             parse_amount_minor("-9,99", DecimalSeparator::Comma),
             Some(-999)
         );
+    }
+
+    #[test]
+    fn amount_without_full_cents_is_read_but_never_guessed() {
+        let comma = |s| parse_amount_minor(s, DecimalSeparator::Comma);
+        assert_eq!(comma("12"), Some(1200));
+        assert_eq!(comma("-12,5"), Some(-1250));
+        assert_eq!(comma("1.234"), Some(123400));
+        // Most likely the wrong decimal separator in the schema.
+        assert_eq!(comma("12.50"), None);
+        assert_eq!(comma("1234.567"), None);
+        assert_eq!(comma("12,505"), None);
+        assert_eq!(comma("--5"), None);
+        assert_eq!(comma("99999999999999999999"), None);
+        assert_eq!(comma("999999999999999999"), None);
     }
 
     #[test]

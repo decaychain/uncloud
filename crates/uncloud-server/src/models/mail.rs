@@ -146,6 +146,8 @@ pub struct MailMessage {
     #[serde(default)]
     pub from: Vec<MailAddress>,
     #[serde(default)]
+    pub reply_to: Vec<MailAddress>,
+    #[serde(default)]
     pub to: Vec<MailAddress>,
     #[serde(default)]
     pub cc: Vec<MailAddress>,

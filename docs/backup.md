@@ -121,6 +121,8 @@ there is no storage cost to organising things for human-friendly restore.
     finance_import_runs.jsonl
     finance_balance_snapshots.jsonl
     finance_rules.jsonl
+    finance_settlements.jsonl
+    finance_settlement_entries.jsonl
 /files/<owner_username>/<virtual path>      # logical tree as users see it
 /versions/<file_id>/<version_id>             # if include_versions (default on)
 /trash/<file_id>                             # if include_trash (default off)
@@ -216,7 +218,7 @@ shopping_items, shopping_list_items, shopping_categories, shops,
 task_projects, task_sections, tasks, task_comments, task_labels,
 finance_accounts, finance_categories, finance_transactions,
 finance_import_schemas, finance_import_runs, finance_balance_snapshots,
-finance_rules
+finance_rules, finance_settlements, finance_settlement_entries
 ```
 
 **Skip**:
