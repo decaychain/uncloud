@@ -22,7 +22,7 @@ use sha2::{Digest, Sha256};
 
 use crate::AppState;
 use crate::error::{AppError, Result};
-use crate::finance_duplicates::{compatible, find_duplicates, merge_into};
+use crate::finance_duplicates::{compatible, find_duplicates, hand_over, merge_into};
 use crate::finance_import::{self, ParseError, ParsedRow, sparkasse_camt_v8};
 use crate::finance_rules::{self, RuleEngine};
 use crate::middleware::AuthUser;
@@ -1395,6 +1395,8 @@ async fn merge_transaction_group(
                 "notes": bson::to_bson(&kept.notes).map_err(to_bson)?,
                 "tags": bson::to_bson(&kept.tags).map_err(to_bson)?,
                 "raw_bank_category": bson::to_bson(&kept.raw_bank_category).map_err(to_bson)?,
+                "source_ref": bson::to_bson(&kept.source_ref).map_err(to_bson)?,
+                "import_run_id": bson::to_bson(&kept.import_run_id).map_err(to_bson)?,
                 "statement_ids": &kept.statement_ids,
                 "merged_imports": bson::to_bson(&kept.merged_imports).map_err(to_bson)?,
                 "updated_at": bson::DateTime::now(),
@@ -2169,14 +2171,14 @@ pub async fn import_csv(
     let txns = state.db.collection::<FinanceTransaction>(TRANSACTIONS);
     // A row may already exist under an earlier run or on a merged survivor.
     // Record co-occurrence before inserting new rows, even for an all-skipped
-    // file. The digest makes repeat imports idempotent.
-    let sha256 = hex::encode(Sha256::digest(&csv_bytes));
+    // file.
     let references: Vec<_> = parsed
         .iter()
         .flatten()
         .filter(|row| row.currency == account.currency)
         .map(|row| row.source_ref.as_str())
         .collect();
+    let statement_id = statement_id(&references);
     for refs in references.chunks(5000) {
         txns.update_many(
             doc! { "owner_id": user.id, "account_id": account.id,
@@ -2184,7 +2186,7 @@ pub async fn import_csv(
                 { "source_ref": { "$in": refs } },
                 { "merged_imports.source_ref": { "$in": refs } }
             ] },
-            doc! { "$addToSet": { "statement_ids": &sha256 } },
+            doc! { "$addToSet": { "statement_ids": &statement_id } },
         )
         .await?;
     }
@@ -2247,7 +2249,16 @@ pub async fn import_csv(
         let rule_match = rule_engine
             .match_first(&row.description)
             .map(|idx| (rules[idx].id, rules[idx].category_id));
-        match insert_imported_row(&txns, user.id, &account, row, run_id, &sha256, rule_match).await
+        match insert_imported_row(
+            &txns,
+            user.id,
+            &account,
+            row,
+            run_id,
+            &statement_id,
+            rule_match,
+        )
+        .await
         {
             Ok(InsertOutcome::Inserted) => imported += 1,
             Ok(InsertOutcome::Skipped) => skipped += 1,
@@ -2273,7 +2284,7 @@ pub async fn import_csv(
             kind: ImportSourceKind::Upload,
             filename: csv_filename.unwrap_or_else(|| "import.csv".to_string()),
             size_bytes: csv_bytes.len() as u64,
-            sha256,
+            sha256: hex::encode(Sha256::digest(&csv_bytes)),
             uncloud_file_id: None,
         },
         status: ImportRunStatus::Applied,
@@ -2316,6 +2327,18 @@ pub async fn import_csv(
 enum InsertOutcome {
     Inserted,
     Skipped,
+}
+
+/// Stands for the rows as they were read, not for the file: importing a file
+/// again with a corrected schema records its payments twice, and those have to
+/// be found as duplicates.
+fn statement_id(references: &[&str]) -> String {
+    let mut digest = Sha256::new();
+    for reference in references {
+        digest.update(reference.as_bytes());
+        digest.update(b"\n");
+    }
+    hex::encode(digest.finalize())
 }
 
 async fn insert_imported_row(
@@ -2525,6 +2548,32 @@ pub async fn revert_import_run(
     }
 
     let txns = state.db.collection::<FinanceTransaction>(TRANSACTIONS);
+    let merged: Vec<FinanceTransaction> = txns
+        .find(doc! {
+            "owner_id": user.id,
+            "merged_imports.0": { "$exists": true },
+            "$or": [
+                { "import_run_id": run_oid },
+                { "merged_imports.import_run_id": run_oid },
+            ],
+        })
+        .await?
+        .try_collect()
+        .await?;
+    let to_bson = |e: bson::ser::Error| AppError::Internal(e.to_string());
+    for mut entry in merged {
+        if hand_over(&mut entry, run_oid) {
+            txns.update_one(
+                doc! { "_id": entry.id },
+                doc! { "$set": {
+                    "source_ref": bson::to_bson(&entry.source_ref).map_err(to_bson)?,
+                    "import_run_id": bson::to_bson(&entry.import_run_id).map_err(to_bson)?,
+                    "merged_imports": bson::to_bson(&entry.merged_imports).map_err(to_bson)?,
+                } },
+            )
+            .await?;
+        }
+    }
     txns.delete_many(doc! {
         "owner_id": user.id,
         "import_run_id": run_oid,

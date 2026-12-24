@@ -168,14 +168,57 @@ pub fn merge_into(kept: &mut FinanceTransaction, removed: &FinanceTransaction) {
     if kept.raw_bank_category.is_none() {
         kept.raw_bank_category = removed.raw_bank_category.clone();
     }
-    if removed.source_ref.is_some() || removed.import_run_id.is_some() {
-        kept.merged_imports.push(MergedImport {
-            source_ref: removed.source_ref.clone(),
-            import_run_id: removed.import_run_id,
-        });
-    }
+    let by_hand = entered_by_hand(kept) || entered_by_hand(removed);
+    kept.merged_imports.extend(own_import(removed));
     kept.merged_imports
         .extend(removed.merged_imports.iter().cloned());
+    if by_hand {
+        // Reverting the import must not take away what the user entered.
+        kept.merged_imports.extend(own_import(kept));
+        kept.source_ref = None;
+        kept.import_run_id = None;
+    }
+}
+
+fn entered_by_hand(t: &FinanceTransaction) -> bool {
+    t.source_ref.is_none() && t.import_run_id.is_none()
+}
+
+fn own_import(t: &FinanceTransaction) -> Option<MergedImport> {
+    (!entered_by_hand(t)).then(|| MergedImport {
+        source_ref: t.source_ref.clone(),
+        import_run_id: t.import_run_id,
+    })
+}
+
+/// Takes back import `run`. An entry that was merged with a row of another
+/// import belongs to that one from now on; returns whether there was one. The
+/// reference stays known, so that importing the file again skips the row.
+pub fn hand_over(t: &mut FinanceTransaction, run: ObjectId) -> bool {
+    for import in &mut t.merged_imports {
+        if import.import_run_id == Some(run) {
+            import.import_run_id = None;
+        }
+    }
+    if t.import_run_id != Some(run) {
+        return true;
+    }
+    let Some(next) = t
+        .merged_imports
+        .iter()
+        .position(|import| import.import_run_id.is_some())
+    else {
+        return false;
+    };
+    let next = t.merged_imports.remove(next);
+    let previous = t.source_ref.take();
+    t.merged_imports.push(MergedImport {
+        source_ref: previous,
+        import_run_id: None,
+    });
+    t.source_ref = next.source_ref;
+    t.import_run_id = next.import_run_id;
+    true
 }
 
 #[cfg(test)]
@@ -319,5 +362,39 @@ mod tests {
         assert_eq!(kept.merged_imports[0].source_ref.as_deref(), Some("aa"));
         // The kept entry now stands for a row of the same statement.
         assert!(book.found(0).is_empty());
+    }
+
+    #[test]
+    fn a_hand_entered_payment_does_not_belong_to_the_import_it_was_merged_into() {
+        let mut book = Book::new();
+        let run = ObjectId::new();
+        book.add(3, "Canteen", Some((run, "aa")));
+        book.add(3, "Lunch", None);
+        let removed = book.rows.remove(1);
+        let kept = &mut book.rows[0];
+        merge_into(kept, &removed);
+        assert_eq!(
+            (kept.import_run_id, kept.source_ref.as_deref()),
+            (None, None)
+        );
+        assert_eq!(kept.merged_imports.len(), 1);
+        assert!(hand_over(kept, run));
+        assert_eq!(kept.merged_imports[0].source_ref.as_deref(), Some("aa"));
+    }
+
+    #[test]
+    fn an_entry_goes_once_all_of_its_imports_are_reverted() {
+        let mut book = Book::new();
+        let (first, second) = (ObjectId::new(), ObjectId::new());
+        book.add(3, "Canteen", Some((first, "aa")));
+        book.add(3, "Canteen", Some((second, "bb")));
+        let removed = book.rows.remove(1);
+        let kept = &mut book.rows[0];
+        merge_into(kept, &removed);
+        assert!(hand_over(kept, first));
+        assert_eq!(kept.import_run_id, Some(second));
+        assert_eq!(kept.source_ref.as_deref(), Some("bb"));
+        assert_eq!(kept.merged_imports[0].source_ref.as_deref(), Some("aa"));
+        assert!(!hand_over(kept, second));
     }
 }

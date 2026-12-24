@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use dioxus::prelude::*;
 use uncloud_common::{
     AccountResponse, DuplicateTransactionGroup, DuplicateTransactionsResponse,
-    FinanceCategoryResponse, TransactionMerge, TransactionResponse,
+    FinanceCategoryResponse, TransactionMerge, TransactionResponse, DUPLICATE_PAGE_SIZE,
 };
 
 use crate::finance_summary::category_label;
@@ -98,8 +98,9 @@ pub fn DuplicatesModal(
             }
             match result {
                 Ok(answer) if start > 0 && answer.groups.is_empty() => {
-                    // Another tab may have removed the last page.
-                    offset.set(0);
+                    // The last page is gone, here or in another tab.
+                    let last = (answer.total as usize).saturating_sub(1) / DUPLICATE_PAGE_SIZE;
+                    offset.set(last * DUPLICATE_PAGE_SIZE);
                 }
                 Ok(answer) => {
                     selected.set(preselected(&answer.groups));
@@ -133,7 +134,8 @@ pub fn DuplicatesModal(
         spawn(async move {
             let result = use_finance::merge_transactions(list).await;
             removing.set(false);
-            start_search(0);
+            let page = *offset.peek();
+            start_search(page);
             match result {
                 Ok(count) => {
                     removed.set(Some(count));
@@ -188,14 +190,14 @@ pub fn DuplicatesModal(
                                 div { class: "flex flex-wrap gap-2 items-center text-sm",
                                     button {
                                         class: "btn btn-sm", disabled: removing() || offset() == 0,
-                                        onclick: move |_| start_search(offset().saturating_sub(uncloud_common::DUPLICATE_PAGE_SIZE)),
+                                        onclick: move |_| start_search(offset().saturating_sub(DUPLICATE_PAGE_SIZE)),
                                         "Previous"
                                     }
                                     span { "Groups {offset() + 1}–{offset() + answer.groups.len()} of {answer.total}" }
                                     button {
                                         class: "btn btn-sm",
                                         disabled: removing() || (offset() + answer.groups.len()) as u64 >= answer.total,
-                                        onclick: move |_| start_search(offset() + uncloud_common::DUPLICATE_PAGE_SIZE),
+                                        onclick: move |_| start_search(offset() + DUPLICATE_PAGE_SIZE),
                                         "Next"
                                     }
                                 }

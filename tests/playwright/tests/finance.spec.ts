@@ -182,6 +182,25 @@ test.describe("Finance", () => {
     await expect(modal.getByLabel("Remove Tea 101", { exact: true })).not.toBeChecked();
   });
 
+  test("removing on a later page stays there until it is empty", async ({ page, request }) => {
+    const account = await newAccount(request);
+    for (let i = 1; i <= 102; ++i) {
+      await newTransaction(request, account, { amount_minor: -i, description: `Tea ${i}` });
+      await newTransaction(request, account, { amount_minor: -i, description: `Coffee ${i}` });
+    }
+    await page.goto("/finance");
+    await page.getByRole("button", { name: "Find duplicates" }).click();
+    const modal = dialog(page);
+    await modal.getByRole("button", { name: "Next" }).click();
+    await modal.getByLabel("Remove Tea 2", { exact: true }).check();
+    await modal.getByRole("button", { name: "Remove 1 entry" }).click();
+    await expect(modal).toContainText("Groups 101–101 of 101");
+    await modal.getByLabel("Remove Tea 1", { exact: true }).check();
+    await modal.getByRole("button", { name: "Remove 1 entry" }).click();
+    await expect(modal.getByTestId("duplicate-group")).toHaveCount(100);
+    await expect(modal).toContainText("1 entry removed.");
+  });
+
   test("deleting far down the list keeps the loaded rows", async ({ page, request }) => {
     const account = await newAccount(request);
     for (let i = 0; i < 60; i++) {

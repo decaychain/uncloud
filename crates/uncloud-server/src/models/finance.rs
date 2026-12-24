@@ -78,7 +78,8 @@ pub struct TransactionLeg {
     pub note: Option<String>,
 }
 
-/// An imported row that was merged into another entry as a duplicate.
+/// An imported row that was merged into another entry as a duplicate. The run
+/// is missing once that import has been reverted.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MergedImport {
     #[serde(default)]
@@ -122,7 +123,7 @@ pub struct FinanceTransaction {
     /// or the next export of the same period would bring them back.
     #[serde(default)]
     pub merged_imports: Vec<MergedImport>,
-    /// CSV digests, including later statements that skipped this row.
+    /// Statements that listed this row, including later ones that skipped it.
     /// Independent of the creating run used by import reversal.
     #[serde(default)]
     pub statement_ids: Vec<String>,
@@ -171,8 +172,9 @@ pub struct ImportRunError {
 
 /// One CSV import attempt. Created at commit time (single-phase for v1
 /// — preview/apply two-phase is deferred). Reverting deletes all
-/// transactions whose `import_run_id` matches this run; the run row
-/// stays as an audit trail.
+/// transactions whose `import_run_id` matches this run, unless they were
+/// merged with an entry from another source; the run row stays as an
+/// audit trail.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImportRun {
     #[serde(rename = "_id")]

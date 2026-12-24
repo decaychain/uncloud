@@ -38,16 +38,17 @@ async fn entry(app: &TestApp, account: &str, amount: i64, text: &str) -> String 
 
 async fn import(app: &TestApp, account: &str, rows: &str) -> Value {
     let schemas = get(app, "import-schemas").await;
+    import_with(app, account, schemas[0]["id"].as_str().unwrap(), rows).await
+}
+
+async fn import_with(app: &TestApp, account: &str, schema: &str, rows: &str) -> Value {
     let csv = format!("h;;;;;;;;;;;;;;;;\n{rows}");
     app.server
         .post(&format!("{F}/import"))
         .multipart(
             MultipartForm::new()
                 .add_part("account_id", Part::text(account.to_string()))
-                .add_part(
-                    "schema_id",
-                    Part::text(schemas[0]["id"].as_str().unwrap().to_string()),
-                )
+                .add_part("schema_id", Part::text(schema.to_string()))
                 .add_part("csv", Part::bytes(csv.into_bytes()).file_name("a.csv")),
         )
         .await
@@ -286,5 +287,113 @@ async fn older_groups_are_reachable_without_removing_recent_entries() {
     assert_eq!(last["groups"].as_array().unwrap().len(), 1);
     assert_eq!(last["groups"][0]["transactions"][0]["amount_minor"], -1);
     assert_eq!(get(&app, "transactions").await["total"], 202);
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn a_file_imported_again_with_a_corrected_schema_has_duplicates() {
+    let app = TestApp::new().await;
+    app.register_and_login("alice").await;
+    let a = account(&app, "Account").await;
+    let schemas = get(&app, "import-schemas").await;
+    let builtin = schemas[0]["id"].as_str().unwrap();
+    let mut schema: Value = app
+        .server
+        .post(&format!("{F}/import-schemas/{builtin}/clone"))
+        .await
+        .json();
+    let corrected = schema["id"].as_str().unwrap().to_string();
+    schema["encoding"] = json!("utf-8");
+    app.server
+        .put(&format!("{F}/import-schemas/{corrected}"))
+        .json(&schema)
+        .await
+        .assert_status_ok();
+
+    // The built-in schema reads the umlaut wrongly.
+    let rows = format!("{}{}", bank_row("Bücher"), bank_row("Books"));
+    assert_eq!(import(&app, &a, &rows).await["imported"], 2);
+    let again = import_with(&app, &a, &corrected, &rows).await;
+    assert_eq!(again["imported"], 1);
+    assert_eq!(again["skipped"], 1);
+
+    let found = get(&app, "transactions/duplicates").await;
+    assert_eq!(found["total"], 1);
+    let texts: Vec<&str> = found["groups"][0]["transactions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["description"].as_str().unwrap())
+        .collect();
+    assert_eq!(texts, ["Shop / BÃ¼cher", "Shop / Bücher"]);
+    app.cleanup().await;
+}
+
+async fn revert(app: &TestApp, import: &Value) {
+    let run = import["run_id"].as_str().unwrap();
+    app.server
+        .post(&format!("{F}/imports/{run}/revert"))
+        .await
+        .assert_status_ok();
+}
+
+#[tokio::test]
+async fn reverting_an_import_keeps_what_was_also_entered_by_hand() {
+    let app = TestApp::new().await;
+    app.register_and_login("alice").await;
+    let a = account(&app, "Account").await;
+    let rows = format!(
+        "{}{}",
+        bank_row("ticket"),
+        bank_row("other").replace("-9,99", "-5,00")
+    );
+    let run = import(&app, &a, &rows).await;
+    let manual = entry(&app, &a, -999, "Train").await;
+    let found = get(&app, "transactions/duplicates").await;
+    let imported = found["groups"][0]["transactions"][0]["id"]
+        .as_str()
+        .unwrap();
+    assert_ne!(imported, manual);
+    merge(&app, &found, imported, &[&manual])
+        .await
+        .assert_status_ok();
+
+    revert(&app, &run).await;
+    let left = get(&app, "transactions").await;
+    assert_eq!(left["total"], 1);
+    assert_eq!(left["items"][0]["id"], imported);
+    let again = import(&app, &a, &rows).await;
+    assert_eq!(
+        (&again["imported"], &again["skipped"]),
+        (&json!(1), &json!(1))
+    );
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn an_entry_of_two_imports_goes_when_both_are_reverted() {
+    let app = TestApp::new().await;
+    app.register_and_login("alice").await;
+    let a = account(&app, "Account").await;
+    let first = import(&app, &a, &bank_row("ticket")).await;
+    let second = import(&app, &a, &bank_row("ticket 0099")).await;
+    let found = get(&app, "transactions/duplicates").await;
+    let rows = found["groups"][0]["transactions"].as_array().unwrap();
+    merge(
+        &app,
+        &found,
+        rows[0]["id"].as_str().unwrap(),
+        &[rows[1]["id"].as_str().unwrap()],
+    )
+    .await
+    .assert_status_ok();
+
+    revert(&app, &first).await;
+    assert_eq!(get(&app, "transactions").await["total"], 1);
+    for text in ["ticket", "ticket 0099"] {
+        assert_eq!(import(&app, &a, &bank_row(text)).await["skipped"], 1);
+    }
+    revert(&app, &second).await;
+    assert_eq!(get(&app, "transactions").await["total"], 0);
     app.cleanup().await;
 }
