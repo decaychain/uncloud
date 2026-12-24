@@ -22,6 +22,7 @@ use sha2::{Digest, Sha256};
 
 use crate::AppState;
 use crate::error::{AppError, Result};
+use crate::finance_duplicates::{compatible, find_duplicates, hand_over, merge_into};
 use crate::finance_import::{self, ParseError, ParsedRow, sparkasse_camt_v8};
 use crate::finance_rules::{self, RuleEngine};
 use crate::middleware::AuthUser;
@@ -29,19 +30,21 @@ use crate::models::{
     AmountSignConvention, BalanceSnapshot, CategorySource, CurrencySource, DecimalSeparator,
     FinanceAccount, FinanceCategory, FinanceRule, FinanceSettlement, FinanceTransaction, ImportRun,
     ImportRunError as ModelImportRunError, ImportRunStatus, ImportRunSummary, ImportSchema,
-    ImportSource, ImportSourceKind, RulePatternKind, SettlementDirection, SettlementEntry,
-    SettlementEntryKind, SettlementStatus, TransactionLeg,
+    ImportSource, ImportSourceKind, ImportedPayment, RulePatternKind, SettlementDirection,
+    SettlementEntry, SettlementEntryKind, SettlementStatus, StatementRow, TransactionLeg,
 };
 use uncloud_common::{
     AccountBalanceResponse, AccountResponse, ApplyRulesResponse, BalanceSnapshotResponse,
     CategorySummaryItem, CategorySummaryResponse, CreateAccountRequest,
     CreateFinanceCategoryRequest, CreateFinanceSettlementRequest, CreateSettlementEntryRequest,
-    CreateTransactionRequest, FinanceCategoryResponse, FinanceRuleRequest, FinanceRuleResponse,
+    CreateTransactionRequest, DuplicateTransactionGroup, DuplicateTransactionsResponse,
+    FinanceCategoryResponse, FinanceRuleRequest, FinanceRuleResponse,
     FinanceSettlementDetailResponse, FinanceSettlementListResponse, FinanceSettlementResponse,
     ImportCsvResponse, ImportRowError, ImportRunResponse, ImportRunSourceDto, ImportRunSummaryDto,
-    ImportSchemaRequest, ImportSchemaResponse, ListTransactionsQuery, ReconcilePreviewResponse,
-    ReconcileRequest, ReorderRulesRequest, SettlementEntryResponse, TestRuleMatch, TestRuleRequest,
-    TestRuleResponse, TransactionListResponse, TransactionResponse, UpdateAccountRequest,
+    ImportSchemaRequest, ImportSchemaResponse, ListTransactionsQuery, MergeTransactionsRequest,
+    MergeTransactionsResponse, ReconcilePreviewResponse, ReconcileRequest, ReorderRulesRequest,
+    SettlementEntryResponse, TestRuleMatch, TestRuleRequest, TestRuleResponse,
+    TransactionListResponse, TransactionResponse, UpdateAccountRequest,
     UpdateFinanceCategoryRequest, UpdateFinanceSettlementRequest, UpdateTransactionRequest,
 };
 
@@ -55,6 +58,14 @@ const SETTLEMENTS: &str = "finance_settlements";
 const SETTLEMENT_ENTRIES: &str = "finance_settlement_entries";
 const RULES: &str = "finance_rules";
 const RECONCILIATION_CATEGORY: &str = "Reconciliation";
+
+// All writers that can change a reviewed transaction or its settlement links
+// share this lock. As with file writes, this assumes a single server process.
+async fn lock_finance(owner: ObjectId) -> tokio::sync::MutexGuard<'static, ()> {
+    use tokio::sync::Mutex;
+    static LOCKS: [Mutex<()>; 256] = [const { Mutex::const_new(()) }; 256];
+    LOCKS[owner.bytes()[11] as usize].lock().await
+}
 
 const ALLOWED_CURRENCY_LEN: usize = 3;
 
@@ -799,6 +810,7 @@ pub async fn delete_category(
     Path(id): Path<String>,
 ) -> Result<StatusCode> {
     require_finance(&state, &user)?;
+    let _guard = lock_finance(user.id).await;
     let id = parse_oid(&id, "category id")?;
     let coll = state.db.collection::<FinanceCategory>(CATEGORIES);
     let _existing = coll
@@ -1059,6 +1071,10 @@ pub async fn create_transaction(
         legs: vec![leg],
         import_run_id: None,
         source_snapshot_id: None,
+        source_date: None,
+        source_amount_minor: None,
+        merged_imports: vec![],
+        statement_rows: vec![],
         created_at: now,
         updated_at: now,
     };
@@ -1077,6 +1093,7 @@ pub async fn update_transaction(
     Json(req): Json<UpdateTransactionRequest>,
 ) -> Result<Json<TransactionResponse>> {
     require_finance(&state, &user)?;
+    let _guard = lock_finance(user.id).await;
     let id = parse_oid(&id, "transaction id")?;
     let coll = state.db.collection::<FinanceTransaction>(TRANSACTIONS);
     let existing = coll
@@ -1103,6 +1120,20 @@ pub async fn update_transaction(
     }
 
     let mut set = doc! { "updated_at": bson::DateTime::from_chrono(Utc::now()) };
+    if existing.source_ref.is_some() && (new_date.is_some() || req.amount_minor.is_some()) {
+        // Keep the first known values across subsequent edits. Recorded bank
+        // values in statement_rows always take precedence over this fallback.
+        if existing.source_date.is_none() {
+            set.insert(
+                "source_date",
+                bson::to_bson(&existing.date.date_naive())
+                    .map_err(|e| AppError::Internal(e.to_string()))?,
+            );
+        }
+        if existing.source_amount_minor.is_none() {
+            set.insert("source_amount_minor", existing.amount_minor);
+        }
+    }
     if let Some(date) = new_date {
         set.insert("date", bson::DateTime::from_chrono(date));
     }
@@ -1173,6 +1204,7 @@ pub async fn delete_transaction(
     Path(id): Path<String>,
 ) -> Result<StatusCode> {
     require_finance(&state, &user)?;
+    let _guard = lock_finance(user.id).await;
     let id = parse_oid(&id, "transaction id")?;
     let coll = state.db.collection::<FinanceTransaction>(TRANSACTIONS);
     let deleted = coll
@@ -1188,6 +1220,234 @@ pub async fn delete_transaction(
             .await?;
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Card payments are often booked a few days after they were made.
+const MAX_DUPLICATE_DAYS: i64 = 7;
+
+#[derive(Debug, Deserialize)]
+pub struct DuplicatesQuery {
+    pub account_id: Option<String>,
+    /// How far apart the dates of two entries may be. Default: the same day.
+    #[serde(default)]
+    pub days: i64,
+    #[serde(default)]
+    pub offset: usize,
+}
+
+// Include hidden provenance and the search window. Timestamps alone have
+// millisecond precision and miss imports which only add statement membership.
+fn preview_revision(t: &FinanceTransaction, days: i64) -> Result<String> {
+    let mut digest = Sha256::new();
+    digest.update(days.to_be_bytes());
+    digest.update(bson::to_vec(t).map_err(|e| AppError::Internal(e.to_string()))?);
+    Ok(hex::encode(digest.finalize()))
+}
+
+pub async fn find_duplicate_transactions(
+    State(state): State<Arc<AppState>>,
+    user: AuthUser,
+    Query(q): Query<DuplicatesQuery>,
+) -> Result<Json<DuplicateTransactionsResponse>> {
+    require_finance(&state, &user)?;
+    if !(0..=MAX_DUPLICATE_DAYS).contains(&q.days) {
+        return Err(AppError::BadRequest(format!(
+            "days must be between 0 and {MAX_DUPLICATE_DAYS}"
+        )));
+    }
+    let mut filter = doc! { "owner_id": user.id, "source_snapshot_id": Bson::Null };
+    if let Some(account) = q.account_id.as_deref() {
+        filter.insert("account_id", parse_oid(account, "account_id")?);
+    }
+    let transactions: Vec<FinanceTransaction> = state
+        .db
+        .collection::<FinanceTransaction>(TRANSACTIONS)
+        .find(filter)
+        .await?
+        .try_collect()
+        .await?;
+    let groups = find_duplicates(transactions, q.days);
+    Ok(Json(DuplicateTransactionsResponse {
+        total: groups.len() as u64,
+        groups: groups
+            .iter()
+            .skip(q.offset)
+            .take(uncloud_common::DUPLICATE_PAGE_SIZE)
+            .map(|group| {
+                Ok(DuplicateTransactionGroup {
+                    revisions: group
+                        .transactions
+                        .iter()
+                        .map(|t| Ok((t.id.to_hex(), preview_revision(t, q.days)?)))
+                        .collect::<Result<_>>()?,
+                    transactions: group
+                        .transactions
+                        .iter()
+                        .map(transaction_to_response)
+                        .collect(),
+                    exact: group.exact,
+                })
+            })
+            .collect::<Result<_>>()?,
+    }))
+}
+
+pub async fn merge_transactions(
+    State(state): State<Arc<AppState>>,
+    user: AuthUser,
+    Json(req): Json<MergeTransactionsRequest>,
+) -> Result<Json<MergeTransactionsResponse>> {
+    require_finance(&state, &user)?;
+
+    let mut wanted = Vec::with_capacity(req.merges.len());
+    let mut ids = HashSet::new();
+    for merge in &req.merges {
+        let keep = parse_oid(&merge.keep_id, "keep_id")?;
+        let remove = merge
+            .remove_ids
+            .iter()
+            .map(|id| parse_oid(id, "remove_ids"))
+            .collect::<Result<Vec<_>>>()?;
+        for id in std::iter::once(&keep).chain(&remove) {
+            if !ids.insert(*id) {
+                return Err(AppError::BadRequest(
+                    "An entry is listed more than once".into(),
+                ));
+            }
+        }
+        if remove.is_empty() || !(0..=MAX_DUPLICATE_DAYS).contains(&merge.days) {
+            return Err(AppError::BadRequest("Invalid duplicate selection".into()));
+        }
+        wanted.push((keep, remove, merge));
+    }
+
+    let guard = lock_finance(user.id).await;
+    let mut found: HashMap<ObjectId, FinanceTransaction> = state
+        .db
+        .collection::<FinanceTransaction>(TRANSACTIONS)
+        .find(doc! {
+            "_id": { "$in": ids.into_iter().collect::<Vec<_>>() },
+            "owner_id": user.id,
+        })
+        .await?
+        .map_ok(|t| (t.id, t))
+        .try_collect()
+        .await?;
+    // Everything is checked before the first change.
+    let mut take = |id: ObjectId| {
+        found.remove(&id).ok_or_else(|| {
+            AppError::Conflict("Some of these entries no longer exist. Check again.".into())
+        })
+    };
+    let mut merges = Vec::with_capacity(wanted.len());
+    for (keep, remove, preview) in wanted {
+        let kept = take(keep)?;
+        let removed = remove
+            .into_iter()
+            .map(&mut take)
+            .collect::<Result<Vec<_>>>()?;
+        let rows: Vec<_> = std::iter::once(&kept).chain(&removed).collect();
+        for (i, row) in rows.iter().enumerate() {
+            let revision = preview.revisions.get(&row.id.to_hex()).ok_or_else(|| {
+                AppError::BadRequest("Missing reviewed transaction revision".into())
+            })?;
+            if revision != &preview_revision(row, preview.days)?
+                || rows[..i]
+                    .iter()
+                    .any(|other| !compatible(row, other, preview.days))
+            {
+                return Err(AppError::Conflict(
+                    "These entries changed. Review duplicates again.".into(),
+                ));
+            }
+        }
+        let from_check = |t: &FinanceTransaction| t.source_snapshot_id.is_some();
+        if from_check(&kept)
+            || removed.iter().any(|t| {
+                from_check(t)
+                    || t.account_id != kept.account_id
+                    || t.amount_minor != kept.amount_minor
+            })
+        {
+            return Err(AppError::BadRequest(
+                "Only entries of the same account with the same amount can be merged".into(),
+            ));
+        }
+        merges.push((kept, removed));
+    }
+
+    let owner_id = user.id;
+    let removed = super::files::finish_after_disconnect(async move {
+        let _guard = guard;
+        let mut count = 0;
+        for (kept, removed) in merges {
+            count += merge_transaction_group(&state, owner_id, kept, removed).await?;
+        }
+        Result::Ok(count)
+    })
+    .await
+    .map_err(|e| AppError::Internal(e.to_string()))??;
+    Ok(Json(MergeTransactionsResponse { removed }))
+}
+
+/// Deletes last, so that a failure on the way loses nothing.
+async fn merge_transaction_group(
+    state: &AppState,
+    owner_id: ObjectId,
+    mut kept: FinanceTransaction,
+    removed: Vec<FinanceTransaction>,
+) -> Result<u64> {
+    let removed_ids: Vec<ObjectId> = removed.iter().map(|t| t.id).collect();
+    for transaction in &removed {
+        merge_into(&mut kept, transaction);
+    }
+    let to_bson = |e: bson::ser::Error| AppError::Internal(e.to_string());
+    let transactions = state.db.collection::<FinanceTransaction>(TRANSACTIONS);
+    let updated = transactions
+        .update_one(
+            doc! { "_id": kept.id, "owner_id": owner_id },
+            doc! { "$set": {
+                "legs": bson::to_bson(&kept.legs).map_err(to_bson)?,
+                "notes": bson::to_bson(&kept.notes).map_err(to_bson)?,
+                "tags": bson::to_bson(&kept.tags).map_err(to_bson)?,
+                "raw_bank_category": bson::to_bson(&kept.raw_bank_category).map_err(to_bson)?,
+                "source_ref": bson::to_bson(&kept.source_ref).map_err(to_bson)?,
+                "source_date": bson::to_bson(&kept.source_date).map_err(to_bson)?,
+                "source_amount_minor": bson::to_bson(&kept.source_amount_minor).map_err(to_bson)?,
+                "import_run_id": bson::to_bson(&kept.import_run_id).map_err(to_bson)?,
+                "statement_rows": bson::to_bson(&kept.statement_rows).map_err(to_bson)?,
+                "merged_imports": bson::to_bson(&kept.merged_imports).map_err(to_bson)?,
+                "updated_at": bson::DateTime::now(),
+            } },
+        )
+        .await?;
+    if updated.matched_count != 1 {
+        return Err(AppError::Conflict(
+            "The selected entry no longer exists.".into(),
+        ));
+    }
+    for (collection, field) in [
+        (SETTLEMENTS, "source_transaction_id"),
+        (SETTLEMENT_ENTRIES, "linked_transaction_id"),
+    ] {
+        state
+            .db
+            .collection::<bson::Document>(collection)
+            .update_many(
+                doc! { "owner_id": owner_id, field: { "$in": &removed_ids } },
+                doc! { "$set": { field: kept.id } },
+            )
+            .await?;
+    }
+    let deleted = transactions
+        .delete_many(doc! { "_id": { "$in": &removed_ids }, "owner_id": owner_id })
+        .await?;
+    if deleted.deleted_count != removed_ids.len() as u64 {
+        return Err(AppError::Conflict(
+            "Some entries no longer exist. Check again.".into(),
+        ));
+    }
+    Ok(deleted.deleted_count)
 }
 
 // ── Settlements / IOUs ──────────────────────────────────────────────────
@@ -1283,6 +1543,7 @@ pub async fn create_settlement(
     Json(req): Json<CreateFinanceSettlementRequest>,
 ) -> Result<(StatusCode, Json<FinanceSettlementResponse>)> {
     require_finance(&state, &user)?;
+    let _guard = lock_finance(user.id).await;
     let counterparty = req.counterparty.trim().to_string();
     if counterparty.is_empty() {
         return Err(AppError::BadRequest("Counterparty is required".into()));
@@ -1346,6 +1607,7 @@ pub async fn update_settlement(
     Json(req): Json<UpdateFinanceSettlementRequest>,
 ) -> Result<Json<FinanceSettlementResponse>> {
     require_finance(&state, &user)?;
+    let _guard = lock_finance(user.id).await;
     let oid = parse_oid(&id, "settlement id")?;
     let coll = state.db.collection::<FinanceSettlement>(SETTLEMENTS);
     let mut settlement = coll
@@ -1422,6 +1684,7 @@ pub async fn delete_settlement(
     Path(id): Path<String>,
 ) -> Result<StatusCode> {
     require_finance(&state, &user)?;
+    let _guard = lock_finance(user.id).await;
     let oid = parse_oid(&id, "settlement id")?;
     let result = state
         .db
@@ -1446,6 +1709,7 @@ pub async fn create_settlement_entry(
     Json(req): Json<CreateSettlementEntryRequest>,
 ) -> Result<(StatusCode, Json<FinanceSettlementDetailResponse>)> {
     require_finance(&state, &user)?;
+    let _guard = lock_finance(user.id).await;
     let oid = parse_oid(&id, "settlement id")?;
     let coll = state.db.collection::<FinanceSettlement>(SETTLEMENTS);
     let mut settlement = coll
@@ -1519,6 +1783,7 @@ pub async fn delete_settlement_entry(
     Path((id, entry_id)): Path<(String, String)>,
 ) -> Result<Json<FinanceSettlementDetailResponse>> {
     require_finance(&state, &user)?;
+    let _guard = lock_finance(user.id).await;
     let oid = parse_oid(&id, "settlement id")?;
     let entry_oid = parse_oid(&entry_id, "settlement entry id")?;
     let coll = state.db.collection::<FinanceSettlement>(SETTLEMENTS);
@@ -1912,6 +2177,7 @@ pub async fn import_csv(
     // shallow scan rather than collecting all rows into memory.
     let first_ok = parsed.iter().find_map(|r| r.as_ref().ok());
 
+    let _guard = lock_finance(user.id).await;
     let (account, auto_created) =
         resolve_import_account(&state, &user, account_id_str.as_deref(), &schema, first_ok).await?;
     require_active(&account)?;
@@ -1921,6 +2187,35 @@ pub async fn import_csv(
 
     let run_id = ObjectId::new();
     let txns = state.db.collection::<FinanceTransaction>(TRANSACTIONS);
+    let file_sha256 = hex::encode(Sha256::digest(&csv_bytes));
+    let known = known_payments(&txns, user.id, account.id, &parsed).await?;
+    let runs = state.db.collection::<ImportRun>(IMPORT_RUNS);
+    let now = Utc::now();
+    let mut run = ImportRun {
+        id: run_id,
+        owner_id: user.id,
+        account_id: account.id,
+        schema_id: schema.id,
+        source: ImportSource {
+            kind: ImportSourceKind::Upload,
+            filename: csv_filename.unwrap_or_else(|| "import.csv".to_string()),
+            size_bytes: csv_bytes.len() as u64,
+            sha256: file_sha256.clone(),
+            uncloud_file_id: None,
+        },
+        status: ImportRunStatus::Pending,
+        summary: ImportRunSummary {
+            created: 0,
+            skipped_duplicate: 0,
+            errored: 0,
+        },
+        errors: vec![],
+        created_at: now,
+        reverted_at: None,
+    };
+    runs.insert_one(&run).await?;
+
+    let mut seen_refs = HashMap::new();
     let mut imported = 0u32;
     let mut skipped = 0u32;
     let mut errors = 0u32;
@@ -1963,62 +2258,90 @@ pub async fn import_csv(
             continue;
         }
 
-        let rule_match = rule_engine
-            .match_first(&row.description)
-            .map(|idx| (rules[idx].id, rules[idx].category_id));
-        match insert_imported_row(&txns, user.id, &account, row, run_id, rule_match).await {
-            Ok(InsertOutcome::Inserted) => imported += 1,
-            Ok(InsertOutcome::Skipped) => skipped += 1,
-            Err(e) => {
-                errors += 1;
-                if error_details.len() < 50 {
-                    error_details.push(ImportRowError {
-                        line: (idx as u32) + 2,
-                        message: e.to_string(),
-                    });
-                }
+        let line = row.line;
+        let reference = row.source_ref.clone();
+        let values = (row.date.date_naive(), row.amount_minor);
+        let existing = known.get(&reference);
+        let changed = existing.is_some_and(|known| known.changed);
+        // The same raw row can have a different sign or date under another schema.
+        let previous = seen_refs
+            .get(&reference)
+            .copied()
+            .or_else(|| existing.map(|known| known.values));
+        if previous.is_some_and(|prior| prior != values) {
+            errors += 1;
+            if error_details.len() < 50 {
+                let message = if changed {
+                    "This reference belongs to an entry with a different date or amount that was changed after its import. Check the original entry and the date, sign and reference columns before retrying."
+                } else {
+                    "This reference has a different date or amount. Check the date, sign and reference columns. Correct the schema or revert the incorrect import before retrying."
+                };
+                error_details.push(ImportRowError {
+                    line,
+                    message: message.into(),
+                });
             }
+            continue;
         }
+        if seen_refs.contains_key(&reference) {
+            skipped += 1;
+            continue;
+        }
+        let position = StatementRow {
+            payment: Some(ImportedPayment {
+                source_ref: reference.clone(),
+                date: values.0,
+                amount_minor: values.1,
+            }),
+            file_sha256: file_sha256.clone(),
+            line,
+            import_run_id: Some(run_id),
+        };
+        if let Some(KnownPayment { id, .. }) = existing {
+            let sighting =
+                bson::to_bson(&position).map_err(|e| AppError::Internal(e.to_string()))?;
+            let result = txns
+                .update_one(
+                    doc! { "_id": id, "owner_id": user.id, "account_id": account.id },
+                    doc! { "$addToSet": { "statement_rows": sighting } },
+                )
+                .await?;
+            if result.matched_count != 1 {
+                return Err(AppError::Conflict("Transaction no longer exists".into()));
+            }
+            skipped += 1;
+        } else {
+            let rule_match = rule_engine
+                .match_first(&row.description)
+                .map(|idx| (rules[idx].id, rules[idx].category_id));
+            insert_imported_row(&txns, user.id, &account, row, run_id, position, rule_match)
+                .await?;
+            imported += 1;
+        }
+        seen_refs.insert(reference, values);
     }
 
-    let mut hasher = Sha256::new();
-    hasher.update(&csv_bytes);
-    let sha256 = hex::encode(hasher.finalize());
-
-    let now = Utc::now();
-    let run = ImportRun {
-        id: run_id,
-        owner_id: user.id,
-        account_id: account.id,
-        schema_id: schema.id,
-        source: ImportSource {
-            kind: ImportSourceKind::Upload,
-            filename: csv_filename.unwrap_or_else(|| "import.csv".to_string()),
-            size_bytes: csv_bytes.len() as u64,
-            sha256,
-            uncloud_file_id: None,
-        },
-        status: ImportRunStatus::Applied,
-        summary: ImportRunSummary {
-            created: imported,
-            skipped_duplicate: skipped,
-            errored: errors,
-        },
-        errors: error_details
-            .iter()
-            .map(|e| ModelImportRunError {
-                line: e.line,
-                message: e.message.clone(),
-            })
-            .collect(),
-        created_at: now,
-        reverted_at: None,
+    run.status = ImportRunStatus::Applied;
+    run.summary = ImportRunSummary {
+        created: imported,
+        skipped_duplicate: skipped,
+        errored: errors,
     };
-    state
-        .db
-        .collection::<ImportRun>(IMPORT_RUNS)
-        .insert_one(&run)
-        .await?;
+    run.errors = error_details
+        .iter()
+        .map(|e| ModelImportRunError {
+            line: e.line,
+            message: e.message.clone(),
+        })
+        .collect();
+    if runs
+        .replace_one(doc! { "_id": run_id }, &run)
+        .await?
+        .matched_count
+        != 1
+    {
+        return Err(AppError::Conflict("Import run no longer exists".into()));
+    }
 
     Ok(Json(ImportCsvResponse {
         run_id: run_id.to_hex(),
@@ -2035,9 +2358,79 @@ pub async fn import_csv(
     }))
 }
 
-enum InsertOutcome {
-    Inserted,
-    Skipped,
+type PaymentValues = (chrono::NaiveDate, i64);
+
+struct KnownPayment {
+    id: ObjectId,
+    values: PaymentValues,
+    /// Edited or merged since an import that did not record the bank's values
+    /// yet, so `values` may be the user's.
+    changed: bool,
+}
+
+/// Resolve both primary and merged references under the owner write lock.
+/// Use preserved values for older entries, falling back to the ledger.
+async fn known_payments(
+    txns: &mongodb::Collection<FinanceTransaction>,
+    owner: ObjectId,
+    account: ObjectId,
+    parsed: &[std::result::Result<ParsedRow, ParseError>],
+) -> Result<HashMap<String, KnownPayment>> {
+    let refs: Vec<_> = parsed
+        .iter()
+        .flatten()
+        .map(|row| row.source_ref.as_str())
+        .collect();
+    let mut known = HashMap::new();
+    for chunk in refs.chunks(5000) {
+        let mut existing = txns
+            .find(doc! {
+                "owner_id": owner, "account_id": account,
+                "$or": [
+                    { "source_ref": { "$in": chunk } },
+                    { "merged_imports.source_ref": { "$in": chunk } },
+                ],
+            })
+            .await?;
+        while let Some(t) = existing.try_next().await? {
+            let ledger_date = t.date.date_naive();
+            let merged = t.merged_imports.into_iter().filter_map(|m| {
+                let date = m.date.unwrap_or(ledger_date);
+                m.source_ref
+                    .map(|reference| (reference, (date, m.amount_minor.unwrap_or(t.amount_minor))))
+            });
+            let primary = t.source_ref.map(|r| {
+                (
+                    r,
+                    (
+                        t.source_date.unwrap_or(ledger_date),
+                        t.source_amount_minor.unwrap_or(t.amount_minor),
+                    ),
+                )
+            });
+            for (reference, values) in merged.chain(primary) {
+                known.insert(
+                    reference,
+                    KnownPayment {
+                        id: t.id,
+                        values,
+                        changed: t.updated_at != t.created_at,
+                    },
+                );
+            }
+            for payment in t.statement_rows.into_iter().filter_map(|r| r.payment) {
+                known.insert(
+                    payment.source_ref,
+                    KnownPayment {
+                        id: t.id,
+                        values: (payment.date, payment.amount_minor),
+                        changed: false,
+                    },
+                );
+            }
+        }
+    }
+    Ok(known)
 }
 
 async fn insert_imported_row(
@@ -2046,8 +2439,9 @@ async fn insert_imported_row(
     account: &FinanceAccount,
     row: ParsedRow,
     run_id: ObjectId,
+    position: StatementRow,
     rule_match: Option<(ObjectId, ObjectId)>,
-) -> std::result::Result<InsertOutcome, AppError> {
+) -> Result<()> {
     let now = Utc::now();
     let (cat_id, cat_source, rule_id) = match rule_match {
         Some((rid, cid)) => (Some(cid), CategorySource::Rule, Some(rid)),
@@ -2075,20 +2469,15 @@ async fn insert_imported_row(
         legs: vec![leg],
         import_run_id: Some(run_id),
         source_snapshot_id: None,
+        source_date: None,
+        source_amount_minor: None,
+        merged_imports: vec![],
+        statement_rows: vec![position],
         created_at: now,
         updated_at: now,
     };
-
-    match txns.insert_one(&txn).await {
-        Ok(_) => Ok(InsertOutcome::Inserted),
-        Err(e) => {
-            if is_duplicate_key_error(&e) {
-                Ok(InsertOutcome::Skipped)
-            } else {
-                Err(AppError::from(e))
-            }
-        }
-    }
+    txns.insert_one(&txn).await?;
+    Ok(())
 }
 
 fn is_duplicate_key_error(err: &mongodb::error::Error) -> bool {
@@ -2187,6 +2576,7 @@ fn run_to_response(r: &ImportRun) -> ImportRunResponse {
             uncloud_file_id: r.source.uncloud_file_id.map(|id| id.to_hex()),
         },
         status: match r.status {
+            ImportRunStatus::Pending => "pending".into(),
             ImportRunStatus::Applied => "applied".into(),
             ImportRunStatus::Reverted => "reverted".into(),
         },
@@ -2231,6 +2621,7 @@ pub async fn revert_import_run(
     Path(id): Path<String>,
 ) -> Result<Json<ImportRunResponse>> {
     require_finance(&state, &user)?;
+    let _guard = lock_finance(user.id).await;
     let run_oid = parse_oid(&id, "run id")?;
     let runs = state.db.collection::<ImportRun>(IMPORT_RUNS);
     let mut run = runs
@@ -2243,8 +2634,58 @@ pub async fn revert_import_run(
     }
 
     let txns = state.db.collection::<FinanceTransaction>(TRANSACTIONS);
+    // A sighting can outlive a failed import. Only a confirmed run in this
+    // account may take ownership, even if an old record has a dangling id.
+    let applied: HashSet<ObjectId> = runs
+        .distinct(
+            "_id",
+            doc! {
+                "_id": { "$ne": run_oid },
+                "owner_id": user.id,
+                "account_id": run.account_id,
+                "status": bson::to_bson(&ImportRunStatus::Applied)
+                    .map_err(|e| AppError::Internal(e.to_string()))?,
+            },
+        )
+        .await?
+        .into_iter()
+        .filter_map(|id| id.as_object_id())
+        .collect();
+    let other_import = doc! { "$elemMatch": { "import_run_id": {
+        "$in": applied.iter().copied().collect::<Vec<_>>(),
+    } } };
+    let shared: Vec<FinanceTransaction> = txns
+        .find(doc! {
+            "owner_id": user.id,
+            "account_id": run.account_id,
+            "import_run_id": run_oid,
+            "$or": [
+                { "merged_imports": &other_import },
+                { "statement_rows": &other_import },
+            ],
+        })
+        .await?
+        .try_collect()
+        .await?;
+    let to_bson = |e: bson::ser::Error| AppError::Internal(e.to_string());
+    for mut entry in shared {
+        if hand_over(&mut entry, &applied) {
+            txns.update_one(
+                doc! { "_id": entry.id },
+                doc! { "$set": {
+                    "source_ref": bson::to_bson(&entry.source_ref).map_err(to_bson)?,
+                    "source_date": bson::to_bson(&entry.source_date).map_err(to_bson)?,
+                    "source_amount_minor": bson::to_bson(&entry.source_amount_minor).map_err(to_bson)?,
+                    "import_run_id": bson::to_bson(&entry.import_run_id).map_err(to_bson)?,
+                    "merged_imports": bson::to_bson(&entry.merged_imports).map_err(to_bson)?,
+                } },
+            )
+            .await?;
+        }
+    }
     txns.delete_many(doc! {
         "owner_id": user.id,
+        "account_id": run.account_id,
         "import_run_id": run_oid,
     })
     .await?;
@@ -2360,6 +2801,7 @@ pub async fn reconcile_apply(
     Json(req): Json<ReconcileRequest>,
 ) -> Result<(StatusCode, Json<BalanceSnapshotResponse>)> {
     require_finance(&state, &user)?;
+    let _guard = lock_finance(user.id).await;
     let account_oid = parse_oid(&id, "account id")?;
     let account = find_account(&state, user.id, account_oid).await?;
     require_active(&account)?;
@@ -2407,6 +2849,10 @@ pub async fn reconcile_apply(
         legs: vec![leg],
         import_run_id: None,
         source_snapshot_id: Some(snapshot_id),
+        source_date: None,
+        source_amount_minor: None,
+        merged_imports: vec![],
+        statement_rows: vec![],
         created_at: now,
         updated_at: now,
     };
@@ -2502,6 +2948,7 @@ pub async fn recompute_snapshot(
     Path(id): Path<String>,
 ) -> Result<Json<BalanceSnapshotResponse>> {
     require_finance(&state, &user)?;
+    let _guard = lock_finance(user.id).await;
     let snap_oid = parse_oid(&id, "snapshot id")?;
     let snapshots = state.db.collection::<BalanceSnapshot>(BALANCE_SNAPSHOTS);
     let snapshot = snapshots
@@ -2818,6 +3265,7 @@ pub async fn apply_rules(
     user: AuthUser,
 ) -> Result<Json<ApplyRulesResponse>> {
     require_finance(&state, &user)?;
+    let _guard = lock_finance(user.id).await;
     let rules = load_user_rules(&state, user.id).await?;
     let (engine, _errs) = RuleEngine::build(&rules);
 

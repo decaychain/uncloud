@@ -11,6 +11,7 @@ pub mod file_open_viewer;
 pub mod file_properties;
 pub mod file_viewer;
 pub mod finance;
+pub mod finance_duplicates;
 pub mod folder_share_dialog;
 pub mod gallery;
 pub mod icons;

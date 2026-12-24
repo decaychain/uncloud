@@ -20,6 +20,7 @@ use uncloud_common::{
 use wasm_bindgen::JsCast;
 
 use crate::components::confirm_dialog::ConfirmDialog;
+use crate::components::finance_duplicates::DuplicatesModal;
 use crate::components::icons::{IconChevronLeft, IconGripVertical, IconMoreVertical, IconPlus};
 use crate::components::scroll_sentinel::ScrollSentinel;
 use crate::finance_summary::{
@@ -2200,6 +2201,7 @@ fn TransactionsTab() -> Element {
     let mut error: Signal<Option<String>> = use_signal(|| None);
     let mut refresh = use_signal(|| 0u32);
     let mut show_create = use_signal(|| false);
+    let mut show_duplicates = use_signal(|| false);
     let mut edit_target: Signal<Option<TransactionResponse>> = use_signal(|| None);
     let mut rule_from_tx: Signal<Option<TransactionResponse>> = use_signal(|| None);
     let mut delete_target: Signal<Option<TransactionResponse>> = use_signal(|| None);
@@ -2486,12 +2488,20 @@ fn TransactionsTab() -> Element {
         div { class: "mb-4 space-y-3",
             div { class: "flex items-center justify-between gap-3",
                 h2 { class: "text-xl font-semibold", "Transactions" }
-                button {
-                    class: "btn btn-primary btn-sm shrink-0",
-                    disabled: !has_active_account,
-                    onclick: move |_| show_create.set(true),
-                    IconPlus {}
-                    span { "Add transaction" }
+                div { class: "flex flex-wrap justify-end gap-2",
+                    button {
+                        class: "btn btn-ghost btn-sm",
+                        disabled: !accounts_loaded() || no_accounts,
+                        onclick: move |_| show_duplicates.set(true),
+                        "Find duplicates"
+                    }
+                    button {
+                        class: "btn btn-primary btn-sm",
+                        disabled: !has_active_account,
+                        onclick: move |_| show_create.set(true),
+                        IconPlus {}
+                        span { "Add transaction" }
+                    }
                 }
             }
             div { class: "rounded-lg border border-base-300 bg-base-100 p-3 shadow-sm",
@@ -2789,6 +2799,15 @@ fn TransactionsTab() -> Element {
                     });
                 },
                 on_close: move |_| delete_target.set(None),
+            }
+        }
+        if show_duplicates() {
+            DuplicatesModal {
+                accounts: accounts_for_select.clone(),
+                categories: categories(),
+                account: filter().account,
+                on_close: move |_| show_duplicates.set(false),
+                on_removed: move |_| refresh += 1,
             }
         }
         if show_create() {
@@ -3369,9 +3388,11 @@ fn ImportCsvModal(
                 h3 { class: "font-bold text-lg mb-3", "Import transactions from CSV" }
 
                 if let Some(r) = result() {
-                    div { class: "alert alert-success mb-3",
+                    div { class: if r.errors > 0 { "alert alert-warning mb-3" } else { "alert alert-success mb-3" },
                         div {
-                            div { class: "font-medium", "Import complete" }
+                            div { class: "font-medium",
+                                if r.errors > 0 { "Import finished with row errors" } else { "Import complete" }
+                            }
                             div { class: "text-sm opacity-80",
                                 "Imported: {r.imported} · Skipped (duplicates): {r.skipped} · Errors: {r.errors}"
                             }
@@ -4110,39 +4131,47 @@ fn ImportsTab() -> Element {
                         {runs().iter().map(|r| {
                             let when = local_time::date_time(&r.created_at);
                             let question = format!(
-                                "All {} transactions imported from \"{}\" will be deleted.",
-                                r.summary.created, r.source.filename,
+                                "Reverting \"{}\" deletes transactions that belong only to this import. You’ll keep entries that you also added by hand or that another active import contains.",
+                                r.source.filename,
                             );
                             let account_name = account_lookup().get(&r.account_id).cloned().unwrap_or_else(|| "—".into());
                             let schema_name = schemas().get(&r.schema_id).cloned().unwrap_or_else(|| "—".into());
                             let status = r.status.clone();
                             let run_id = r.id.clone();
-                            let is_applied = status == "applied";
+                            let pending = status == "pending";
                             let busy = reverting().as_deref() == Some(run_id.as_str());
                             rsx! {
                                 tr { key: "{r.id}",
                                     td { class: "sm:whitespace-nowrap",
                                             "{when}"
-                                            div { class: "sm:hidden text-xs opacity-70", "{r.summary.created} created" }
+                                            if !pending { div { class: "sm:hidden text-xs opacity-70", "{r.summary.created} created" } }
                                         }
                                     td { class: "max-w-[8rem] md:max-w-xs truncate", title: "{r.source.filename}", "{r.source.filename}" }
                                     td { class: "hidden md:table-cell", "{account_name}" }
                                     td { class: "hidden md:table-cell opacity-70", "{schema_name}" }
-                                    td { class: "hidden sm:table-cell text-right", "{r.summary.created}" }
-                                    td { class: "hidden md:table-cell text-right opacity-70", "{r.summary.skipped_duplicate}" }
-                                    td {
-                                        class: if r.summary.errored > 0 { "hidden md:table-cell text-right text-error" } else { "hidden md:table-cell text-right opacity-70" },
-                                        "{r.summary.errored}"
+                                    if pending {
+                                        td { class: "hidden sm:table-cell text-right", "—" }
+                                        td { class: "hidden md:table-cell text-right", "—" }
+                                        td { class: "hidden md:table-cell text-right", "—" }
+                                    } else {
+                                        td { class: "hidden sm:table-cell text-right", "{r.summary.created}" }
+                                        td { class: "hidden md:table-cell text-right opacity-70", "{r.summary.skipped_duplicate}" }
+                                        td {
+                                            class: if r.summary.errored > 0 { "hidden md:table-cell text-right text-error" } else { "hidden md:table-cell text-right opacity-70" },
+                                            "{r.summary.errored}"
+                                        }
                                     }
                                     td {
-                                        if is_applied {
+                                        if pending {
+                                            span { class: "badge badge-warning badge-sm", "pending" }
+                                        } else if status == "applied" {
                                             span { class: "badge badge-success badge-sm", "applied" }
                                         } else {
                                             span { class: "badge badge-ghost badge-sm", "reverted" }
                                         }
                                     }
                                     td { class: "text-right whitespace-nowrap",
-                                        if is_applied {
+                                        if pending || status == "applied" {
                                             button {
                                                 class: "btn btn-ghost btn-xs text-error",
                                                 disabled: busy,
@@ -4180,7 +4209,7 @@ fn ImportsTab() -> Element {
         if show_import() {
             ImportCsvModal {
                 accounts: accounts(),
-                on_close: move |_| show_import.set(false),
+                on_close: move |_| { show_import.set(false); refresh += 1; },
                 on_imported: move |_| { show_import.set(false); refresh += 1; },
             }
         }

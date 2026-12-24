@@ -110,6 +110,97 @@ test.describe("Finance", () => {
     expect([saved.category_id, saved.notes]).toEqual([null, null]);
   });
 
+  test("duplicates are found, reviewed and merged", async ({ page, request }) => {
+    const account = await newAccount(request);
+    const category = await create(request, "categories", { name: "Food" });
+    await newTransaction(request, account, { date: "2026-05-04", description: "Rent" });
+    await newTransaction(request, account, { date: "2026-05-04", description: "rent", category_id: category.id });
+    await newTransaction(request, account, { date: "2026-05-04", description: "Cinema", amount_minor: -900 });
+    await newTransaction(request, account, { date: "2026-05-06", description: "CARD 77 CINEMA", amount_minor: -900 });
+    await page.goto("/finance");
+    await page.getByRole("button", { name: "Find duplicates" }).click();
+
+    const groups = dialog(page).getByTestId("duplicate-group");
+    await expect(groups).toHaveCount(1);
+    await expect(groups.getByLabel("Remove rent", { exact: true })).toBeChecked();
+    // The last remaining entry cannot be removed as well.
+    await expect(groups.getByLabel("Remove Rent", { exact: true })).toBeDisabled();
+
+    await dialog(page).getByText("Also compare dates").click();
+    await expect(groups).toHaveCount(2);
+    const cinema = groups.filter({ hasText: "Cinema" });
+    await expect(cinema.getByRole("checkbox", { checked: true })).toHaveCount(0);
+    await cinema.getByLabel("Remove Cinema").check();
+    await dialog(page).getByRole("button", { name: "Remove 2 entries" }).click();
+    await expect(dialog(page)).toContainText("2 entries removed.");
+    await expect(dialog(page)).toContainText("No duplicates found.");
+    await dialog(page).getByRole("button", { name: "Close" }).click();
+
+    await expect(page.getByText("2 of 2")).toBeVisible();
+    await expect(row(page, "Rent")).toContainText("Food");
+    await expect(row(page, "CARD 77 CINEMA")).toBeVisible();
+  });
+
+  test("partial duplicate removal requires a recipient and moves notes only there", async ({ page, request }) => {
+    const account = await newAccount(request);
+    const groceries = await newTransaction(request, account, { description: "Groceries" });
+    const dinner = await newTransaction(request, account, { description: "Dinner" });
+    await newTransaction(request, account, { description: "CARD Diner", notes: "Receipt 77" });
+    await page.goto("/finance");
+    await page.getByRole("button", { name: "Find duplicates" }).click();
+    const modal = dialog(page);
+    await modal.getByLabel("Remove CARD Diner").check();
+    const remove = modal.getByRole("button", { name: "Remove 1 entry" });
+    await expect(remove).toBeDisabled();
+    await modal.getByLabel("Move details to Dinner").check();
+    await expect(remove).toBeEnabled();
+    await remove.click();
+    await expect(modal).toContainText("1 entry removed.");
+    const entries = await list(request, "transactions");
+    expect(entries).toHaveLength(2);
+    expect(entries.find(t => t.id === groceries.id).notes).toBeNull();
+    expect(entries.find(t => t.id === dinner.id).notes).toBe("Receipt 77");
+  });
+
+  test("duplicate pages can be skipped without deleting or carrying selections", async ({ page, request }) => {
+    const account = await newAccount(request);
+    for (let i = 1; i <= 101; ++i) {
+      await newTransaction(request, account, { amount_minor: -i, description: `Tea ${i}` });
+      await newTransaction(request, account, { amount_minor: -i, description: `Coffee ${i}` });
+    }
+    await page.goto("/finance");
+    await page.getByRole("button", { name: "Find duplicates" }).click();
+    const modal = dialog(page);
+    await expect(modal.getByTestId("duplicate-group")).toHaveCount(100);
+    await modal.getByLabel("Remove Tea 101", { exact: true }).check();
+    await modal.getByRole("button", { name: "Next" }).click();
+    await expect(modal.getByTestId("duplicate-group")).toHaveCount(1);
+    await expect(modal.getByLabel("Remove Tea 1", { exact: true })).toBeVisible();
+    await expect(modal.getByRole("button", { name: "Remove 0 entries" })).toBeDisabled();
+    await modal.getByRole("button", { name: "Previous" }).click();
+    await expect(modal.getByTestId("duplicate-group")).toHaveCount(100);
+    await expect(modal.getByLabel("Remove Tea 101", { exact: true })).not.toBeChecked();
+  });
+
+  test("removing on a later page stays there until it is empty", async ({ page, request }) => {
+    const account = await newAccount(request);
+    for (let i = 1; i <= 102; ++i) {
+      await newTransaction(request, account, { amount_minor: -i, description: `Tea ${i}` });
+      await newTransaction(request, account, { amount_minor: -i, description: `Coffee ${i}` });
+    }
+    await page.goto("/finance");
+    await page.getByRole("button", { name: "Find duplicates" }).click();
+    const modal = dialog(page);
+    await modal.getByRole("button", { name: "Next" }).click();
+    await modal.getByLabel("Remove Tea 2", { exact: true }).check();
+    await modal.getByRole("button", { name: "Remove 1 entry" }).click();
+    await expect(modal).toContainText("Groups 101–101 of 101");
+    await modal.getByLabel("Remove Tea 1", { exact: true }).check();
+    await modal.getByRole("button", { name: "Remove 1 entry" }).click();
+    await expect(modal.getByTestId("duplicate-group")).toHaveCount(100);
+    await expect(modal).toContainText("1 entry removed.");
+  });
+
   test("deleting far down the list keeps the loaded rows", async ({ page, request }) => {
     const account = await newAccount(request);
     for (let i = 0; i < 60; i++) {
@@ -189,10 +280,50 @@ test.describe("Finance", () => {
 
     const run = row(page, "bank.csv").first();
     await run.getByRole("button", { name: "Revert" }).click();
-    await expect(dialog(page)).toContainText('All 2 transactions imported from "bank.csv"');
+    await expect(dialog(page)).toContainText('Reverting "bank.csv" deletes transactions that belong only to this import.');
+    await expect(dialog(page)).toContainText("You’ll keep entries that you also added by hand or that another active import contains.");
     await dialog(page).getByRole("button", { name: "Revert" }).click();
     await expect(run).toContainText("reverted");
     expect(await list(request, "transactions")).toEqual([]);
+  });
+
+  test("a corrected sign is reported as a row conflict until the wrong import is reverted", async ({ page, request }) => {
+    const account = await newAccount(request);
+    const builtin = (await list(request, "import-schemas")).find(s => s.is_builtin);
+    const clone = await create(request, `import-schemas/${builtin.id}/clone`, {});
+    const schema = `${API}/import-schemas/${clone.id}`;
+    const filename = `wrong-sign-${account.id}.csv`;
+    const buffer = Buffer.from("h;;;;;;;;;;;;;;;;\nDE1;05.03.26;05.03.26;KARTE;Ticket;;;;;;;Shop;DE2;X;-9,99;EUR;gebucht\n");
+    try {
+      expect((await request.put(schema, { data: { ...clone, amount_sign_convention: "positive_debit" } })).ok()).toBeTruthy();
+      const first = await request.post(`${API}/import`, {
+        multipart: {
+          account_id: account.id, schema_id: clone.id,
+          csv: { name: filename, mimeType: "text/csv", buffer },
+        },
+      });
+      expect((await first.json()).imported).toBe(1);
+      const upload = async () => {
+        await page.getByRole("button", { name: "Import CSV" }).click();
+        await field(dialog(page), "Account").selectOption(account.id);
+        await field(dialog(page), "Schema").selectOption(builtin.id);
+        await field(dialog(page), "CSV file").setInputFiles({ name: "correct.csv", mimeType: "text/csv", buffer });
+        await dialog(page).getByRole("button", { name: "Import", exact: true }).click();
+      };
+      await page.goto("/finance/imports");
+      await upload();
+      await expect(dialog(page)).toContainText("Import finished with row errors");
+      await expect(dialog(page)).toContainText("line 2: This reference has a different date or amount");
+      await dialog(page).getByRole("button", { name: "Done" }).click();
+      await row(page, filename).getByRole("button", { name: "Revert" }).click();
+      await dialog(page).getByRole("button", { name: "Revert" }).click();
+      await expect(row(page, filename)).toContainText("reverted");
+      await upload();
+      await expect(dialog(page)).toContainText("Imported: 1 · Skipped (duplicates): 0 · Errors: 0");
+      expect((await list(request, "transactions")).map(t => t.amount_minor)).toEqual([-999]);
+    } finally {
+      await request.delete(schema);
+    }
   });
 
   test("a balance check has to be previewed again after a change", async ({ page, request }) => {

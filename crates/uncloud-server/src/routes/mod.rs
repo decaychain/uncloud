@@ -477,6 +477,14 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             get(finance::transaction_category_summary),
         )
         .route(
+            "/finance/transactions/duplicates",
+            get(finance::find_duplicate_transactions),
+        )
+        .route(
+            "/finance/transactions/merge",
+            post(finance::merge_transactions),
+        )
+        .route(
             "/finance/transactions/{id}",
             put(finance::update_transaction).delete(finance::delete_transaction),
         )

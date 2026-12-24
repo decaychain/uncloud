@@ -157,6 +157,49 @@ pub struct TransactionListResponse {
     pub total: u64,
 }
 
+pub const DUPLICATE_PAGE_SIZE: usize = 100;
+
+/// Entries of one account with the same amount that probably record the same
+/// payment.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DuplicateTransactionGroup {
+    /// Oldest entry first.
+    pub transactions: Vec<TransactionResponse>,
+    /// Same date and text, with enough statement history to preselect.
+    pub exact: bool,
+    /// Opaque preview revisions keyed by transaction id.
+    pub revisions: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DuplicateTransactionsResponse {
+    pub groups: Vec<DuplicateTransactionGroup>,
+    /// Number of groups found. `groups` holds the newest ones when there are
+    /// too many for one answer.
+    pub total: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MergeTransactionsRequest {
+    pub merges: Vec<TransactionMerge>,
+}
+
+/// `remove_ids` are deleted. Their category, notes and settlement links move
+/// to `keep_id` where that has none.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TransactionMerge {
+    pub keep_id: String,
+    pub remove_ids: Vec<String>,
+    /// Date window and revisions from the duplicate search.
+    pub days: i64,
+    pub revisions: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MergeTransactionsResponse {
+    pub removed: u64,
+}
+
 // ── Settlements / IOUs ──────────────────────────────────────────────────
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -313,7 +356,7 @@ pub struct ImportRunResponse {
     pub account_id: String,
     pub schema_id: String,
     pub source: ImportRunSourceDto,
-    /// "applied" or "reverted".
+    /// "pending", "applied" or "reverted".
     pub status: String,
     pub summary: ImportRunSummaryDto,
     pub errors: Vec<ImportRowError>,

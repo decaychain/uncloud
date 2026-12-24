@@ -25,6 +25,9 @@ pub struct ParsedRow {
     pub raw_bank_category: Option<String>,
     /// Unique-per-account dedup key.
     pub source_ref: String,
+    /// The key covers the whole row, so an equal key means the same bank row.
+    /// A bank reference can turn up on several payments.
+    pub whole_row_ref: bool,
     /// IBAN/account-number from the row (only populated when the schema
     /// sets `iban_column`). Used by the auto-account-create flow.
     pub iban: Option<String>,
@@ -83,7 +86,7 @@ pub fn parse_csv(
         match rec {
             Ok(rec) => match parse_record(&rec, line, schema) {
                 Ok(mut row) => {
-                    if row.source_ref == row_hash(&rec) {
+                    if row.whole_row_ref {
                         let count = equal_rows.entry(row.source_ref.clone()).or_insert(0);
                         *count += 1;
                         if *count > 1 {
@@ -184,16 +187,15 @@ fn parse_record(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    let source_ref = match schema.bank_ref_column {
-        Some(c) => {
-            let raw = rec.get(c as usize).map(str::trim).filter(|s| !s.is_empty());
-            match raw {
-                Some(r) => stable_hash(&[r.as_bytes()]),
-                // Fall back to row hash when the bank-ref cell is empty
-                // — typical for in-house transfers without a reference.
-                None => row_hash(rec),
-            }
-        }
+    let bank_ref = schema
+        .bank_ref_column
+        .and_then(|c| rec.get(c as usize))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let source_ref = match bank_ref {
+        Some(r) => stable_hash(&[r.as_bytes()]),
+        // Also when the bank-ref cell is empty — typical for in-house
+        // transfers without a reference.
         None => row_hash(rec),
     };
 
@@ -205,6 +207,7 @@ fn parse_record(
         description,
         raw_bank_category,
         source_ref,
+        whole_row_ref: bank_ref.is_none(),
         iban,
     })
 }

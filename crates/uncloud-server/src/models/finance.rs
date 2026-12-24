@@ -78,6 +78,41 @@ pub struct TransactionLeg {
     pub note: Option<String>,
 }
 
+/// Original bank values, independent of edits to the ledger or a merge
+/// into a payment booked on a different day.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportedPayment {
+    pub source_ref: String,
+    pub date: chrono::NaiveDate,
+    pub amount_minor: i64,
+}
+
+/// A record in the original file, independent of how a schema parsed it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatementRow {
+    #[serde(default)]
+    pub payment: Option<ImportedPayment>,
+    pub file_sha256: String,
+    pub line: u32,
+    /// The import that listed the row, which need not have created the entry.
+    #[serde(default)]
+    pub import_run_id: Option<ObjectId>,
+}
+
+/// A merged bank row retains its original run for same-statement checks.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MergedImport {
+    #[serde(default)]
+    pub source_ref: Option<String>,
+    /// The surviving entry can have another date.
+    #[serde(default)]
+    pub date: Option<chrono::NaiveDate>,
+    #[serde(default)]
+    pub amount_minor: Option<i64>,
+    #[serde(default)]
+    pub import_run_id: Option<ObjectId>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FinanceTransaction {
     #[serde(rename = "_id")]
@@ -109,6 +144,20 @@ pub struct FinanceTransaction {
     /// snapshot via `POST /finance/snapshots/{id}/recompute`.
     #[serde(default)]
     pub source_snapshot_id: Option<ObjectId>,
+    /// Fallback for imports without statement history. Preserve the values
+    /// before a ledger edit or when promoting a merged reference.
+    #[serde(default)]
+    pub source_date: Option<chrono::NaiveDate>,
+    #[serde(default)]
+    pub source_amount_minor: Option<i64>,
+    /// Imported duplicates this entry replaced. The importer skips their rows,
+    /// or the next export of the same period would bring them back.
+    #[serde(default)]
+    pub merged_imports: Vec<MergedImport>,
+    /// All sightings, including skipped rows and merged bank entries. One per
+    /// import: if several rows share a reference, only the first counts.
+    #[serde(default)]
+    pub statement_rows: Vec<StatementRow>,
     #[serde(with = "chrono_datetime_as_bson_datetime")]
     pub created_at: DateTime<Utc>,
     #[serde(with = "chrono_datetime_as_bson_datetime")]
@@ -118,6 +167,7 @@ pub struct FinanceTransaction {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ImportRunStatus {
+    Pending,
     Applied,
     Reverted,
 }
@@ -152,10 +202,10 @@ pub struct ImportRunError {
     pub message: String,
 }
 
-/// One CSV import attempt. Created at commit time (single-phase for v1
-/// — preview/apply two-phase is deferred). Reverting deletes all
-/// transactions whose `import_run_id` matches this run; the run row
-/// stays as an audit trail.
+/// One CSV import attempt. Recorded before the first transaction write so
+/// an interrupted import can still be reverted. Reverting deletes all
+/// transactions whose `import_run_id` matches this run, unless they
+/// also have another source; the run row stays as an audit trail.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImportRun {
     #[serde(rename = "_id")]
