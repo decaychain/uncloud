@@ -83,6 +83,9 @@ pub struct TransactionLeg {
 pub struct StatementRow {
     pub file_sha256: String,
     pub line: u32,
+    /// The import that listed the row, which need not have created the entry.
+    #[serde(default)]
+    pub import_run_id: Option<ObjectId>,
 }
 
 /// A merged bank row retains its original run for same-statement checks.
@@ -92,9 +95,6 @@ pub struct MergedImport {
     pub source_ref: Option<String>,
     #[serde(default)]
     pub import_run_id: Option<ObjectId>,
-    /// A reverted run no longer owns the entry, even if its id is known.
-    #[serde(default)]
-    pub reverted: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -132,10 +132,8 @@ pub struct FinanceTransaction {
     /// or the next export of the same period would bring them back.
     #[serde(default)]
     pub merged_imports: Vec<MergedImport>,
-    /// Historical statement digests recorded before individual rows were tracked.
-    #[serde(default)]
-    pub statement_ids: Vec<String>,
-    /// All sightings, including skipped rows and merged bank entries.
+    /// All sightings, including skipped rows and merged bank entries. One per
+    /// import: if several rows share a reference, only the first counts.
     #[serde(default)]
     pub statement_rows: Vec<StatementRow>,
     #[serde(with = "chrono_datetime_as_bson_datetime")]
@@ -183,9 +181,8 @@ pub struct ImportRunError {
 
 /// One CSV import attempt. Created at commit time (single-phase for v1
 /// — preview/apply two-phase is deferred). Reverting deletes all
-/// transactions whose `import_run_id` matches this run, unless they were
-/// merged with an entry from another source; the run row stays as an
-/// audit trail.
+/// transactions whose `import_run_id` matches this run, unless they
+/// also have another source; the run row stays as an audit trail.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImportRun {
     #[serde(rename = "_id")]

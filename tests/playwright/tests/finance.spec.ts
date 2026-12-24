@@ -281,7 +281,7 @@ test.describe("Finance", () => {
     const run = row(page, "bank.csv").first();
     await run.getByRole("button", { name: "Revert" }).click();
     await expect(dialog(page)).toContainText('Reverting "bank.csv" deletes transactions that belong only to this import.');
-    await expect(dialog(page)).toContainText("You’ll keep entries you also added by hand or merged with another active import.");
+    await expect(dialog(page)).toContainText("You’ll keep entries that you also added by hand or that another active import contains.");
     await dialog(page).getByRole("button", { name: "Revert" }).click();
     await expect(run).toContainText("reverted");
     expect(await list(request, "transactions")).toEqual([]);

@@ -371,7 +371,7 @@ async fn reverting_an_import_keeps_what_was_also_entered_by_hand() {
 }
 
 #[tokio::test]
-async fn an_entry_of_two_imports_goes_when_both_are_reverted() {
+async fn an_entry_of_several_imports_goes_when_all_are_reverted() {
     let app = TestApp::new().await;
     app.register_and_login("alice").await;
     let a = account(&app, "Account").await;
@@ -390,10 +390,16 @@ async fn an_entry_of_two_imports_goes_when_both_are_reverted() {
 
     revert(&app, &first).await;
     assert_eq!(get(&app, "transactions").await["total"], 1);
+    let mut again = Vec::new();
     for text in ["ticket", "ticket 0099"] {
-        assert_eq!(import(&app, &a, &bank_row(text)).await["skipped"], 1);
+        let run = import(&app, &a, &bank_row(text)).await;
+        assert_eq!(run["skipped"], 1);
+        again.push(run);
     }
     revert(&app, &second).await;
+    revert(&app, &again[0]).await;
+    assert_eq!(get(&app, "transactions").await["total"], 1);
+    revert(&app, &again[1]).await;
     assert_eq!(get(&app, "transactions").await["total"], 0);
     app.cleanup().await;
 }
@@ -451,10 +457,7 @@ async fn reverting_a_legacy_import_preserves_same_statement_protection() {
     use mongodb::bson::{doc, Document};
     app.db
         .collection::<Document>("finance_transactions")
-        .update_many(
-            doc! {},
-            doc! {"$unset":{"statement_ids":"","statement_rows":""}},
-        )
+        .update_many(doc! {}, doc! {"$unset":{"statement_rows":""}})
         .await
         .unwrap();
     for _ in 0..2 {
@@ -483,4 +486,92 @@ async fn reverting_a_legacy_import_preserves_same_statement_protection() {
     let after = get(&app, "transactions/duplicates").await;
     app.cleanup().await;
     assert_eq!(after["total"], 0, "{after}");
+}
+
+async fn schema_with(app: &TestApp, field: &str, value: Value) -> String {
+    let schemas = get(app, "import-schemas").await;
+    let builtin = schemas[0]["id"].as_str().unwrap();
+    let mut schema: Value = app
+        .server
+        .post(&format!("{F}/import-schemas/{builtin}/clone"))
+        .await
+        .json();
+    let id = schema["id"].as_str().unwrap().to_string();
+    schema[field] = value;
+    app.server
+        .put(&format!("{F}/import-schemas/{id}"))
+        .json(&schema)
+        .await
+        .assert_status_ok();
+    id
+}
+
+async fn descriptions(app: &TestApp) -> Vec<String> {
+    let mut found: Vec<String> = get(app, "transactions").await["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["description"].as_str().unwrap().to_string())
+        .collect();
+    found.sort();
+    found
+}
+
+#[tokio::test]
+async fn rows_that_shared_a_reference_have_duplicates_after_a_corrected_import() {
+    let app = TestApp::new().await;
+    app.register_and_login("alice").await;
+    let a = account(&app, "Account").await;
+    let schemas = get(&app, "import-schemas").await;
+    let builtin = schemas[0]["id"].as_str().unwrap();
+    // The mandate stays the same for every payment to the gym.
+    let by_mandate = schema_with(&app, "bank_ref_column", json!(6)).await;
+    let row = |day: &str, amount: &str| {
+        format!(
+            "DE1;{day}.03.26;{day}.03.26;LASTSCHRIFT;gym;;M7;;;;;Shop;DE2;X;-{amount};EUR;Umsatz gebucht\n"
+        )
+    };
+    let rows = format!("{}{}", row("05", "9,99"), row("12", "12,50"));
+    let first = import_with(&app, &a, &by_mandate, &rows).await;
+    assert_eq!(
+        (&first["imported"], &first["skipped"]),
+        (&json!(1), &json!(1))
+    );
+    let second = import_with(&app, &a, builtin, &rows).await;
+    assert_eq!(second["imported"], 2);
+    assert_eq!(get(&app, "transactions/duplicates").await["total"], 1);
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn reverting_an_import_keeps_what_another_one_lists() {
+    let app = TestApp::new().await;
+    app.register_and_login("alice").await;
+    let a = account(&app, "Account").await;
+    let rows = |texts: &[&str]| texts.iter().map(|t| bank_row(t)).collect::<String>();
+    let first = import(&app, &a, &rows(&["breakfast", "ticket"])).await;
+    let second = import(&app, &a, &rows(&["ticket", "lunch"])).await;
+    let third = import(&app, &a, &rows(&["ticket"])).await;
+
+    revert(&app, &third).await;
+    assert_eq!(get(&app, "transactions").await["total"], 3);
+    revert(&app, &first).await;
+    assert_eq!(descriptions(&app).await, ["Shop / lunch", "Shop / ticket"]);
+    revert(&app, &second).await;
+    assert_eq!(get(&app, "transactions").await["total"], 0);
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn reverting_a_misread_import_leaves_the_corrected_one() {
+    let app = TestApp::new().await;
+    app.register_and_login("alice").await;
+    let a = account(&app, "Account").await;
+    let corrected = schema_with(&app, "encoding", json!("utf-8")).await;
+    let rows = format!("{}{}", bank_row("Bücher"), bank_row("Books"));
+    let first = import(&app, &a, &rows).await;
+    import_with(&app, &a, &corrected, &rows).await;
+    revert(&app, &first).await;
+    assert_eq!(descriptions(&app).await, ["Shop / Books", "Shop / Bücher"]);
+    app.cleanup().await;
 }

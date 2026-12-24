@@ -1072,7 +1072,6 @@ pub async fn create_transaction(
         import_run_id: None,
         source_snapshot_id: None,
         merged_imports: vec![],
-        statement_ids: vec![],
         statement_rows: vec![],
         created_at: now,
         updated_at: now,
@@ -1398,7 +1397,6 @@ async fn merge_transaction_group(
                 "raw_bank_category": bson::to_bson(&kept.raw_bank_category).map_err(to_bson)?,
                 "source_ref": bson::to_bson(&kept.source_ref).map_err(to_bson)?,
                 "import_run_id": bson::to_bson(&kept.import_run_id).map_err(to_bson)?,
-                "statement_ids": &kept.statement_ids,
                 "statement_rows": bson::to_bson(&kept.statement_rows).map_err(to_bson)?,
                 "merged_imports": bson::to_bson(&kept.merged_imports).map_err(to_bson)?,
                 "updated_at": bson::DateTime::now(),
@@ -2194,6 +2192,10 @@ pub async fn import_csv(
             }
         }
     }
+    // With a reference column that is not unique, several rows collapse into
+    // one entry. It stands for the first of them; recording the others would
+    // keep it apart from its own duplicates.
+    let mut seen_refs: HashSet<String> = HashSet::new();
     let mut imported = 0u32;
     let mut skipped = 0u32;
     let mut errors = 0u32;
@@ -2236,9 +2238,15 @@ pub async fn import_csv(
             continue;
         }
 
+        if seen_refs.contains(&row.source_ref) {
+            skipped += 1;
+            continue;
+        }
+        let reference = row.source_ref.clone();
         let position = StatementRow {
             file_sha256: file_sha256.clone(),
             line: row.line,
+            import_run_id: Some(run_id),
         };
         let outcome = if let Some(id) = merged_refs.get(&row.source_ref) {
             let sighting =
@@ -2264,6 +2272,9 @@ pub async fn import_csv(
                 .map(|idx| (rules[idx].id, rules[idx].category_id));
             insert_imported_row(&txns, user.id, &account, row, run_id, position, rule_match).await
         };
+        if outcome.is_ok() {
+            seen_refs.insert(reference);
+        }
         match outcome {
             Ok(InsertOutcome::Inserted) => imported += 1,
             Ok(InsertOutcome::Skipped) => skipped += 1,
@@ -2371,7 +2382,6 @@ async fn insert_imported_row(
         import_run_id: Some(run_id),
         source_snapshot_id: None,
         merged_imports: vec![],
-        statement_ids: vec![],
         statement_rows: vec![],
         created_at: now,
         updated_at: now,
@@ -2550,21 +2560,36 @@ pub async fn revert_import_run(
     }
 
     let txns = state.db.collection::<FinanceTransaction>(TRANSACTIONS);
-    let merged: Vec<FinanceTransaction> = txns
+    let mut reverted: HashSet<ObjectId> = runs
         .find(doc! {
             "owner_id": user.id,
-            "merged_imports.0": { "$exists": true },
+            "status": bson::to_bson(&ImportRunStatus::Reverted)
+                .map_err(|e| AppError::Internal(e.to_string()))?,
+        })
+        .await?
+        .map_ok(|run| run.id)
+        .try_collect()
+        .await?;
+    reverted.insert(run_oid);
+    let other_import = doc! { "$elemMatch": { "import_run_id": {
+        "$type": "objectId",
+        "$nin": reverted.iter().copied().collect::<Vec<_>>(),
+    } } };
+    let shared: Vec<FinanceTransaction> = txns
+        .find(doc! {
+            "owner_id": user.id,
+            "import_run_id": run_oid,
             "$or": [
-                { "import_run_id": run_oid },
-                { "merged_imports.import_run_id": run_oid },
+                { "merged_imports": &other_import },
+                { "statement_rows": &other_import },
             ],
         })
         .await?
         .try_collect()
         .await?;
     let to_bson = |e: bson::ser::Error| AppError::Internal(e.to_string());
-    for mut entry in merged {
-        if hand_over(&mut entry, run_oid) {
+    for mut entry in shared {
+        if hand_over(&mut entry, &reverted) {
             txns.update_one(
                 doc! { "_id": entry.id },
                 doc! { "$set": {
@@ -2742,7 +2767,6 @@ pub async fn reconcile_apply(
         import_run_id: None,
         source_snapshot_id: Some(snapshot_id),
         merged_imports: vec![],
-        statement_ids: vec![],
         statement_rows: vec![],
         created_at: now,
         updated_at: now,

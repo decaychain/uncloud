@@ -4,7 +4,7 @@
 //! were entered by hand and imported later, and rows whose text the bank
 //! changed between two exports.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use bson::oid::ObjectId;
 
@@ -49,15 +49,11 @@ fn from_one_statement(a: &FinanceTransaction, b: &FinanceTransaction) -> bool {
         b.statement_rows
             .iter()
             .any(|right| left.file_sha256 == right.file_sha256 && left.line != right.line)
-    }) || a
-        .statement_ids
-        .iter()
-        .any(|id| b.statement_ids.contains(id))
-        || imports(a).any(|(run_a, ref_a)| {
-            imports(b).any(|(run_b, ref_b)| {
-                (run_a.is_some() && run_a == run_b) || (ref_a.is_some() && ref_a == ref_b)
-            })
+    }) || imports(a).any(|(run_a, ref_a)| {
+        imports(b).any(|(run_b, ref_b)| {
+            (run_a.is_some() && run_a == run_b) || (ref_a.is_some() && ref_a == ref_b)
         })
+    })
 }
 
 pub fn compatible(a: &FinanceTransaction, b: &FinanceTransaction, days: i64) -> bool {
@@ -128,8 +124,8 @@ pub fn find_duplicates(
             let mut imported = transactions.iter().filter(|t| {
                 t.source_ref.is_some() || t.import_run_id.is_some() || !t.merged_imports.is_empty()
             });
-            let incomplete_history = imported.clone().count() > 1
-                && imported.any(|t| t.statement_ids.is_empty() && t.statement_rows.is_empty());
+            let incomplete_history =
+                imported.clone().count() > 1 && imported.any(|t| t.statement_rows.is_empty());
             transactions.sort_by_key(|t| (t.created_at, t.id));
             groups.push(DuplicateGroup {
                 transactions,
@@ -167,11 +163,6 @@ pub fn merge_into(kept: &mut FinanceTransaction, removed: &FinanceTransaction) {
             kept.statement_rows.push(row.clone());
         }
     }
-    for id in &removed.statement_ids {
-        if !kept.statement_ids.contains(id) {
-            kept.statement_ids.push(id.clone());
-        }
-    }
     for tag in &removed.tags {
         if !kept.tags.contains(tag) {
             kept.tags.push(tag.clone());
@@ -200,36 +191,34 @@ fn own_import(t: &FinanceTransaction) -> Option<MergedImport> {
     (!entered_by_hand(t)).then(|| MergedImport {
         source_ref: t.source_ref.clone(),
         import_run_id: t.import_run_id,
-        reverted: false,
     })
 }
 
-/// Takes back import `run`. An entry that was merged with a row of another
-/// import belongs to that one from now on; returns whether there was one. The
-/// reference stays known, so that importing the file again skips the row.
-pub fn hand_over(t: &mut FinanceTransaction, run: ObjectId) -> bool {
-    for import in &mut t.merged_imports {
-        if import.import_run_id == Some(run) {
-            import.reverted = true;
-        }
-    }
-    if t.import_run_id != Some(run) {
-        return true;
-    }
-    let Some(next) = t
+/// Passes an entry of a reverted import on to another import that lists it or
+/// that it was merged with; returns whether there is one. The previous import
+/// stays known, for the same-statement check and so that importing the file
+/// again skips the row.
+pub fn hand_over(t: &mut FinanceTransaction, reverted: &HashSet<ObjectId>) -> bool {
+    let active = |run: Option<ObjectId>| run.is_some_and(|run| !reverted.contains(&run));
+    let next = if let Some(at) = t
         .merged_imports
         .iter()
-        .position(|import| !import.reverted && import.import_run_id.is_some())
-    else {
+        .position(|import| active(import.import_run_id))
+    {
+        t.merged_imports.remove(at)
+    } else if let Some(row) = t
+        .statement_rows
+        .iter()
+        .find(|row| active(row.import_run_id))
+    {
+        MergedImport {
+            source_ref: t.source_ref.clone(),
+            import_run_id: row.import_run_id,
+        }
+    } else {
         return false;
     };
-    let next = t.merged_imports.remove(next);
-    let previous = t.source_ref.take();
-    t.merged_imports.push(MergedImport {
-        source_ref: previous,
-        import_run_id: Some(run),
-        reverted: true,
-    });
+    t.merged_imports.extend(own_import(t));
     t.source_ref = next.source_ref;
     t.import_run_id = next.import_run_id;
     true
@@ -238,7 +227,7 @@ pub fn hand_over(t: &mut FinanceTransaction, run: ObjectId) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::TransactionLeg;
+    use crate::models::{StatementRow, TransactionLeg};
     use chrono::{TimeZone, Utc};
 
     struct Book {
@@ -278,8 +267,14 @@ mod tests {
                 import_run_id: import.map(|(run, _)| run),
                 source_snapshot_id: None,
                 merged_imports: vec![],
-                statement_rows: vec![],
-                statement_ids: import.map(|(run, _)| run.to_hex()).into_iter().collect(),
+                statement_rows: import
+                    .map(|(run, _)| StatementRow {
+                        file_sha256: run.to_hex(),
+                        line: self.rows.len() as u32,
+                        import_run_id: Some(run),
+                    })
+                    .into_iter()
+                    .collect(),
                 created_at: Utc.timestamp_opt(self.rows.len() as i64, 0).unwrap(),
                 updated_at: Utc::now(),
             });
@@ -324,7 +319,7 @@ mod tests {
         let mut book = Book::new();
         book.add(3, "Ticket", Some((ObjectId::new(), "aa")));
         book.add(3, "Ticket", Some((ObjectId::new(), "bb")));
-        book.rows[0].statement_ids.clear();
+        book.rows[0].statement_rows.clear();
         let groups = find_duplicates(book.rows, 0);
         assert_eq!(groups.len(), 1);
         assert!(!groups[0].exact);
@@ -393,7 +388,6 @@ mod tests {
             (None, None)
         );
         assert_eq!(kept.merged_imports.len(), 1);
-        assert!(hand_over(kept, run));
         assert_eq!(kept.merged_imports[0].source_ref.as_deref(), Some("aa"));
     }
 
@@ -406,12 +400,32 @@ mod tests {
         let removed = book.rows.remove(1);
         let kept = &mut book.rows[0];
         merge_into(kept, &removed);
-        assert!(hand_over(kept, first));
+        assert!(hand_over(kept, &HashSet::from([first])));
         assert_eq!(kept.import_run_id, Some(second));
         assert_eq!(kept.source_ref.as_deref(), Some("bb"));
         assert_eq!(kept.merged_imports[0].source_ref.as_deref(), Some("aa"));
-        assert!(kept.merged_imports[0].reverted);
         assert_eq!(kept.merged_imports[0].import_run_id, Some(first));
-        assert!(!hand_over(kept, second));
+        assert!(!hand_over(kept, &HashSet::from([first, second])));
+    }
+
+    #[test]
+    fn an_entry_passes_to_another_import_that_lists_it() {
+        let mut book = Book::new();
+        let (first, second) = (ObjectId::new(), ObjectId::new());
+        book.add(3, "Canteen", Some((first, "aa")));
+        let entry = &mut book.rows[0];
+        entry.statement_rows.push(StatementRow {
+            file_sha256: "later".into(),
+            line: 7,
+            import_run_id: Some(second),
+        });
+        assert!(!hand_over(
+            &mut entry.clone(),
+            &HashSet::from([first, second])
+        ));
+        assert!(hand_over(entry, &HashSet::from([first])));
+        assert_eq!(entry.import_run_id, Some(second));
+        assert_eq!(entry.source_ref.as_deref(), Some("aa"));
+        assert_eq!(entry.merged_imports[0].import_run_id, Some(first));
     }
 }
