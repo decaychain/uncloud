@@ -397,3 +397,90 @@ async fn an_entry_of_two_imports_goes_when_both_are_reverted() {
     assert_eq!(get(&app, "transactions").await["total"], 0);
     app.cleanup().await;
 }
+
+#[tokio::test]
+async fn different_date_columns_cannot_pair_separate_rows_of_the_same_file() {
+    let app = TestApp::new().await;
+    app.register_and_login("alice").await;
+    let a = account(&app, "Account").await;
+    let schemas = get(&app, "import-schemas").await;
+    let builtin = schemas[0]["id"].as_str().unwrap();
+    let mut schema: Value = app
+        .server
+        .post(&format!("{F}/import-schemas/{builtin}/clone"))
+        .await
+        .json();
+    let corrected = schema["id"].as_str().unwrap().to_string();
+    schema["date_column"] = json!(2);
+    app.server
+        .put(&format!("{F}/import-schemas/{corrected}"))
+        .json(&schema)
+        .await
+        .assert_status_ok();
+    // Each schema accepts just one row. Both describe the same amount
+    // and date, but the tickets have different counterparty accounts.
+    let rows = format!(
+        "{}{}",
+        bank_row("ticket").replace("05.03.26;05.03.26", "05.03.26;"),
+        bank_row("ticket")
+            .replace("05.03.26;05.03.26", ";05.03.26")
+            .replace("DE2", "DE3")
+    );
+    let first = import_with(&app, &a, builtin, &rows).await;
+    let second = import_with(&app, &a, &corrected, &rows).await;
+    assert_eq!(first["imported"], 1, "{first}");
+    assert_eq!(second["imported"], 1, "{second}");
+    let found = get(&app, "transactions/duplicates").await;
+    app.cleanup().await;
+    assert_eq!(found["total"], 0, "{found}");
+}
+
+#[tokio::test]
+async fn reverting_a_legacy_import_preserves_same_statement_protection() {
+    let app = TestApp::new().await;
+    app.register_and_login("alice").await;
+    let a = account(&app, "Account").await;
+    let rows = format!(
+        "{}{}",
+        bank_row("ticket"),
+        bank_row("ticket").replace("DE2", "DE3")
+    );
+    let run = import(&app, &a, &rows).await;
+    assert_eq!(run["imported"], 2);
+    // Simulate records created before either form of statement history.
+    use mongodb::bson::{doc, Document};
+    app.db
+        .collection::<Document>("finance_transactions")
+        .update_many(
+            doc! {},
+            doc! {"$unset":{"statement_ids":"","statement_rows":""}},
+        )
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let manual = entry(&app, &a, -999, "Shop / ticket").await;
+        let found = get(&app, "transactions/duplicates").await;
+        let imported = found["groups"][0]["transactions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["source_ref"].is_string())
+            .unwrap()["id"]
+            .as_str()
+            .unwrap();
+        merge(&app, &found, &manual, &[imported])
+            .await
+            .assert_status_ok();
+    }
+    assert_eq!(get(&app, "transactions/duplicates").await["total"], 0);
+    revert(&app, &run).await;
+    assert_eq!(get(&app, "transactions/duplicates").await["total"], 0);
+    // Separate reimports add new history without erasing the original run.
+    for row in [bank_row("ticket"), bank_row("ticket").replace("DE2", "DE3")] {
+        assert_eq!(import(&app, &a, &row).await["skipped"], 1);
+    }
+    assert_eq!(get(&app, "transactions").await["total"], 2);
+    let after = get(&app, "transactions/duplicates").await;
+    app.cleanup().await;
+    assert_eq!(after["total"], 0, "{after}");
+}

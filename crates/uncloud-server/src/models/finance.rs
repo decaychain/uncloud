@@ -78,14 +78,23 @@ pub struct TransactionLeg {
     pub note: Option<String>,
 }
 
-/// An imported row that was merged into another entry as a duplicate. The run
-/// is missing once that import has been reverted.
+/// A record in the original file, independent of how a schema parsed it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatementRow {
+    pub file_sha256: String,
+    pub line: u32,
+}
+
+/// A merged bank row retains its original run for same-statement checks.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MergedImport {
     #[serde(default)]
     pub source_ref: Option<String>,
     #[serde(default)]
     pub import_run_id: Option<ObjectId>,
+    /// A reverted run no longer owns the entry, even if its id is known.
+    #[serde(default)]
+    pub reverted: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -123,10 +132,12 @@ pub struct FinanceTransaction {
     /// or the next export of the same period would bring them back.
     #[serde(default)]
     pub merged_imports: Vec<MergedImport>,
-    /// Statements that listed this row, including later ones that skipped it.
-    /// Independent of the creating run used by import reversal.
+    /// Historical statement digests recorded before individual rows were tracked.
     #[serde(default)]
     pub statement_ids: Vec<String>,
+    /// All sightings, including skipped rows and merged bank entries.
+    #[serde(default)]
+    pub statement_rows: Vec<StatementRow>,
     #[serde(with = "chrono_datetime_as_bson_datetime")]
     pub created_at: DateTime<Utc>,
     #[serde(with = "chrono_datetime_as_bson_datetime")]

@@ -43,7 +43,14 @@ fn imports(t: &FinanceTransaction) -> impl Iterator<Item = (Option<ObjectId>, Op
 /// One statement lists every payment once, so two of its rows are two payments
 /// however much they look alike.
 fn from_one_statement(a: &FinanceTransaction, b: &FinanceTransaction) -> bool {
-    a.statement_ids
+    // A corrected schema can read the same row differently. Separate rows
+    // of the same file remain distinct even when each parse skipped the other.
+    a.statement_rows.iter().any(|left| {
+        b.statement_rows
+            .iter()
+            .any(|right| left.file_sha256 == right.file_sha256 && left.line != right.line)
+    }) || a
+        .statement_ids
         .iter()
         .any(|id| b.statement_ids.contains(id))
         || imports(a).any(|(run_a, ref_a)| {
@@ -121,8 +128,8 @@ pub fn find_duplicates(
             let mut imported = transactions.iter().filter(|t| {
                 t.source_ref.is_some() || t.import_run_id.is_some() || !t.merged_imports.is_empty()
             });
-            let incomplete_history =
-                imported.clone().count() > 1 && imported.any(|t| t.statement_ids.is_empty());
+            let incomplete_history = imported.clone().count() > 1
+                && imported.any(|t| t.statement_ids.is_empty() && t.statement_rows.is_empty());
             transactions.sort_by_key(|t| (t.created_at, t.id));
             groups.push(DuplicateGroup {
                 transactions,
@@ -154,6 +161,11 @@ pub fn merge_into(kept: &mut FinanceTransaction, removed: &FinanceTransaction) {
             Some(own) => format!("{own}\n{notes}"),
             None => notes.to_string(),
         });
+    }
+    for row in &removed.statement_rows {
+        if !kept.statement_rows.contains(row) {
+            kept.statement_rows.push(row.clone());
+        }
     }
     for id in &removed.statement_ids {
         if !kept.statement_ids.contains(id) {
@@ -188,6 +200,7 @@ fn own_import(t: &FinanceTransaction) -> Option<MergedImport> {
     (!entered_by_hand(t)).then(|| MergedImport {
         source_ref: t.source_ref.clone(),
         import_run_id: t.import_run_id,
+        reverted: false,
     })
 }
 
@@ -197,7 +210,7 @@ fn own_import(t: &FinanceTransaction) -> Option<MergedImport> {
 pub fn hand_over(t: &mut FinanceTransaction, run: ObjectId) -> bool {
     for import in &mut t.merged_imports {
         if import.import_run_id == Some(run) {
-            import.import_run_id = None;
+            import.reverted = true;
         }
     }
     if t.import_run_id != Some(run) {
@@ -206,7 +219,7 @@ pub fn hand_over(t: &mut FinanceTransaction, run: ObjectId) -> bool {
     let Some(next) = t
         .merged_imports
         .iter()
-        .position(|import| import.import_run_id.is_some())
+        .position(|import| !import.reverted && import.import_run_id.is_some())
     else {
         return false;
     };
@@ -214,7 +227,8 @@ pub fn hand_over(t: &mut FinanceTransaction, run: ObjectId) -> bool {
     let previous = t.source_ref.take();
     t.merged_imports.push(MergedImport {
         source_ref: previous,
-        import_run_id: None,
+        import_run_id: Some(run),
+        reverted: true,
     });
     t.source_ref = next.source_ref;
     t.import_run_id = next.import_run_id;
@@ -264,6 +278,7 @@ mod tests {
                 import_run_id: import.map(|(run, _)| run),
                 source_snapshot_id: None,
                 merged_imports: vec![],
+                statement_rows: vec![],
                 statement_ids: import.map(|(run, _)| run.to_hex()).into_iter().collect(),
                 created_at: Utc.timestamp_opt(self.rows.len() as i64, 0).unwrap(),
                 updated_at: Utc::now(),
@@ -395,6 +410,8 @@ mod tests {
         assert_eq!(kept.import_run_id, Some(second));
         assert_eq!(kept.source_ref.as_deref(), Some("bb"));
         assert_eq!(kept.merged_imports[0].source_ref.as_deref(), Some("aa"));
+        assert!(kept.merged_imports[0].reverted);
+        assert_eq!(kept.merged_imports[0].import_run_id, Some(first));
         assert!(!hand_over(kept, second));
     }
 }

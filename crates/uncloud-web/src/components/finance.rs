@@ -4129,8 +4129,8 @@ fn ImportsTab() -> Element {
                         {runs().iter().map(|r| {
                             let when = local_time::date_time(&r.created_at);
                             let question = format!(
-                                "All {} transactions imported from \"{}\" will be deleted.",
-                                r.summary.created, r.source.filename,
+                                "Reverting \"{}\" deletes transactions that belong only to this import. You’ll keep entries you also added by hand or merged with another active import.",
+                                r.source.filename,
                             );
                             let account_name = account_lookup().get(&r.account_id).cloned().unwrap_or_else(|| "—".into());
                             let schema_name = schemas().get(&r.schema_id).cloned().unwrap_or_else(|| "—".into());
