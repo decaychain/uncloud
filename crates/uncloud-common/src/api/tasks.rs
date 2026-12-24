@@ -251,6 +251,14 @@ pub struct CreateTaskRequest {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UpdateTaskRequest {
+    /// Optional preconditions for collaborative edits. Empty text also
+    /// matches an absent description or status note.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_status_note: Option<String>,
     /// An empty string takes the task out of its section.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub section_id: Option<String>,

@@ -8,6 +8,7 @@ use uncloud_common::{
     UpdateTaskStatusRequest,
 };
 
+use super::task_text::{TaskText, TextField};
 use super::{label_color_for, permission_in, ErrorBanner, LABEL_PALETTE};
 use crate::components::file_open_viewer::FileOpenViewer;
 use crate::hooks::use_events::use_events;
@@ -111,13 +112,6 @@ pub fn TaskDetail(
     let mut action_error: Signal<Option<String>> = use_signal(|| None);
     let mut can_edit = use_signal(|| false);
 
-    // Holds the saved text from when editing began. Leaving an untouched field
-    // must never undo a collaborator's edit. It is not the draft's text: that
-    // can still be one that failed to save, and leaving the field retries it.
-    let mut editing_title: Signal<Option<String>> = use_signal(|| None);
-    let mut title_draft = use_signal(String::new);
-    let mut desc_draft = use_signal(String::new);
-    let mut editing_desc: Signal<Option<String>> = use_signal(|| None);
     let mut new_comment = use_signal(String::new);
     let mut editing_comment_id: Signal<Option<String>> = use_signal(|| None);
     let mut comment_edit_draft = use_signal(String::new);
@@ -154,10 +148,6 @@ pub fn TaskDetail(
     let mut rec_yearly_month = use_signal(|| 1u8);
     let mut rec_yearly_day = use_signal(|| 1u8);
     let mut rec_custom_days = use_signal(|| 7u32);
-
-    // Status note editing
-    let mut status_note_val = use_signal(String::new);
-    let mut editing_note: Signal<Option<String>> = use_signal(|| None);
 
     // Delete confirmation
     let mut confirm_delete = use_signal(|| false);
@@ -259,25 +249,11 @@ pub fn TaskDetail(
                             );
                             can_edit.set(editable);
                             if !editable {
-                                editing_title.set(None);
-                                editing_desc.set(None);
-                                editing_note.set(None);
                                 editing_recurrence.set(false);
                             }
                             members.set(p.members);
                         }
                         Err(e) => action_error.set(Some(e)),
-                    }
-                    // This also runs for changes made elsewhere, which must not
-                    // replace what is being typed here.
-                    if editing_title.peek().is_none() {
-                        title_draft.set(t.title.clone());
-                    }
-                    if editing_desc.peek().is_none() {
-                        desc_draft.set(t.description.clone().unwrap_or_default());
-                    }
-                    if editing_note.peek().is_none() {
-                        status_note_val.set(t.status_note.clone().unwrap_or_default());
                     }
                     task.set(Some(t));
                 }
@@ -307,55 +283,6 @@ pub fn TaskDetail(
         });
     });
 
-    // Enter, Escape and leaving the field can all end the same edit, so only the
-    // first of them counts.
-    let save_title = use_callback(move |()| {
-        let Some(initial) = editing_title.write().take() else {
-            return;
-        };
-        let title = title_draft.peek().trim().to_string();
-        let current = task.peek().as_ref().map(|t| t.title.clone());
-        if !*can_edit.peek() || title.is_empty() || title == initial.trim() {
-            title_draft.set(current.unwrap_or_default());
-        } else if current.as_deref() != Some(title.as_str()) {
-            save.call(UpdateTaskRequest {
-                title: Some(title),
-                ..Default::default()
-            });
-        }
-    });
-
-    let save_desc = use_callback(move |()| {
-        let Some(initial) = editing_desc.write().take() else {
-            return;
-        };
-        let description = desc_draft.peek().clone();
-        let current = task.peek().as_ref().and_then(|t| t.description.clone());
-        if !*can_edit.peek() || description == initial {
-            desc_draft.set(current.unwrap_or_default());
-        } else if current.unwrap_or_default() != description {
-            save.call(UpdateTaskRequest {
-                description: Some(description),
-                ..Default::default()
-            });
-        }
-    });
-
-    let save_note = use_callback(move |()| {
-        let Some(initial) = editing_note.write().take() else {
-            return;
-        };
-        let note = status_note_val.peek().trim().to_string();
-        let current = task.peek().as_ref().and_then(|t| t.status_note.clone());
-        if !*can_edit.peek() || note == initial.trim() {
-            status_note_val.set(current.unwrap_or_default());
-        } else if current.unwrap_or_default() != note {
-            save.call(UpdateTaskRequest {
-                status_note: Some(note),
-                ..Default::default()
-            });
-        }
-    }); // Shared post-comment logic
     let do_post_comment = {
         let task_id = task_id.clone();
         move || {
@@ -470,35 +397,7 @@ pub fn TaskDetail(
                 class: "flex items-start justify-between px-4 pb-4 border-b border-base-300",
                 style: "padding-top: calc(1rem + env(safe-area-inset-top))",
                 div { class: "flex-1 mr-2",
-                    if editing_title.read().is_some() {
-                        input {
-                            class: "input input-bordered input-sm w-full text-lg font-bold",
-                            value: "{title_draft}",
-                            autofocus: true,
-                            oninput: move |e| title_draft.set(e.value()),
-                            onkeydown: move |e: KeyboardEvent| {
-                                if e.key() == Key::Enter {
-                                    save_title.call(());
-                                } else if e.key() == Key::Escape {
-                                    editing_title.set(None);
-                                    if let Some(t) = task.read().as_ref() {
-                                        title_draft.set(t.title.clone());
-                                    }
-                                }
-                            },
-                            onblur: move |_| save_title.call(()),
-                        }
-                    } else {
-                        h2 {
-                            class: "text-lg font-bold cursor-pointer hover:text-primary",
-                            onclick: move |_| {
-                                if can_edit() {
-                                    editing_title.set(task.peek().as_ref().map(|t| t.title.clone()));
-                                }
-                            },
-                            "{t.title}"
-                        }
-                    }
+                    TaskText { key: "{t.id}", field: TextField::Title, task, can_edit: can_edit(), on_updated }
                 }
                 button {
                     class: "btn btn-ghost btn-sm btn-circle",
@@ -655,21 +554,7 @@ pub fn TaskDetail(
                 // Status note
                 div {
                     label { class: "label", span { class: "label-text text-xs font-semibold uppercase", "Status Note" } }
-                    input {
-                        class: "input input-bordered input-sm w-full",
-                        r#type: "text",
-                        placeholder: "e.g. waiting for delivery...",
-                        value: "{status_note_val}",
-                        onfocus: move |_| {
-                            editing_note.set(
-                                task.peek()
-                                    .as_ref()
-                                    .map(|t| t.status_note.clone().unwrap_or_default()),
-                            );
-                        },
-                        oninput: move |e| status_note_val.set(e.value()),
-                        onblur: move |_| save_note.call(()),
-                    }
+                    TaskText { key: "{t.id}", field: TextField::Note, task, can_edit: can_edit(), on_updated }
                 }
 
                 // Due date
@@ -1151,41 +1036,7 @@ pub fn TaskDetail(
                 // Description
                 div {
                     label { class: "label", span { class: "label-text text-xs font-semibold uppercase", "Description" } }
-                    if editing_desc.read().is_some() {
-                        textarea {
-                            class: "textarea textarea-bordered w-full min-h-[6rem]",
-                            value: "{desc_draft}",
-                            autofocus: true,
-                            oninput: move |e| desc_draft.set(e.value()),
-                            onblur: move |_| save_desc.call(()),
-                            onkeydown: move |e: KeyboardEvent| {
-                                if e.key() == Key::Escape {
-                                    editing_desc.set(None);
-                                    if let Some(t) = task.read().as_ref() {
-                                        desc_draft.set(t.description.clone().unwrap_or_default());
-                                    }
-                                }
-                            },
-                        }
-                    } else {
-                        div {
-                            class: "min-h-[3rem] p-2 rounded cursor-pointer hover:bg-base-200 text-sm whitespace-pre-wrap",
-                            onclick: move |_| {
-                                if can_edit() {
-                                    editing_desc.set(
-                                        task.peek()
-                                            .as_ref()
-                                            .map(|t| t.description.clone().unwrap_or_default()),
-                                    );
-                                }
-                            },
-                            if t.description.as_ref().map_or(true, |d| d.is_empty()) {
-                                span { class: "text-base-content/40 italic", "Add a description..." }
-                            } else {
-                                "{t.description.as_deref().unwrap_or(\"\")}"
-                            }
-                        }
-                    }
+                    TaskText { key: "{t.id}", field: TextField::Description, task, can_edit: can_edit(), on_updated }
                 }
 
                 div { class: "divider my-0" }

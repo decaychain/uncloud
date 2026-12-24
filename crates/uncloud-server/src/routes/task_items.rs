@@ -808,10 +808,29 @@ pub async fn update_task(
 
     update_doc.insert("updated_at", bson::DateTime::from_chrono(now));
 
+    // Compare the edited fields in the write itself. An unrelated change
+    // (e.g. priority) should not invalidate a pending text edit.
+    let mut filter = doc! { "_id": task_id };
+    for (field, expected) in [
+        ("title", body.expected_title),
+        ("description", body.expected_description),
+        ("status_note", body.expected_status_note),
+    ] {
+        if let Some(text) = expected {
+            if text.is_empty() && field != "title" {
+                filter.insert(field, doc! { "$in": ["", null] });
+            } else {
+                filter.insert(field, text);
+            }
+        }
+    }
     let task_coll = state.db.collection::<Task>("tasks");
-    task_coll
-        .update_one(doc! { "_id": task_id }, doc! { "$set": update_doc })
+    let result = task_coll
+        .update_one(filter, doc! { "$set": update_doc })
         .await?;
+    if result.matched_count == 0 {
+        return Err(AppError::Conflict("Task text changed before saving".into()));
+    }
 
     // Re-fetch
     let updated = task_coll

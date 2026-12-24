@@ -144,6 +144,67 @@ test.describe("Tasks", () => {
     }
   });
 
+  for (const conflict of [false, true]) {
+    test(conflict ? "a failed retry requires a choice after a competing edit" : "failed drafts survive unrelated refreshes", async ({ page, request }) => {
+      const project = await newProject(request);
+      const task = await newTask(request, project, "Paint");
+      const path = `${API}/${task.id}`;
+      await request.put(path, { data: { status_note: "old" } });
+      await open(page, project, "List");
+      await page.getByText("Paint", { exact: true }).click();
+      const note = field(page, "Status Note");
+      await expect(note).toHaveValue("old");
+      await page.route(`**${path}`, route => route.fulfill({ status: 500, body: "{}" }), { times: 1 });
+      await note.fill("local");
+      await note.blur();
+      await expect(detail(page).locator(".alert-error")).toBeVisible();
+
+      if (conflict) await note.focus();
+      await request.put(path, { data: conflict ? { priority: "high", status_note: "remote" } : { priority: "high" } });
+      await expect(field(page, "Priority")).toHaveValue("high");
+      await expect(note).toHaveValue("local");
+      if (conflict) {
+        await note.blur();
+        await expect(detail(page).locator(".alert-error")).toContainText("remote");
+        expect((await readTask(request, task)).status_note).toBe("remote");
+        await detail(page).getByRole("button", { name: "Use my version" }).click();
+      } else {
+        await note.focus();
+        await note.blur();
+      }
+      await expect.poll(async () => (await readTask(request, task)).status_note).toBe("local");
+      await expect(detail(page).locator(".alert-error")).toHaveCount(0);
+    });
+  }
+
+  test("without live updates responses refresh untouched fields and stale writes conflict", async ({ page, request }) => {
+    const project = await newProject(request);
+    const task = await newTask(request, project, "Paint");
+    const path = `${API}/${task.id}`;
+    await request.put(path, { data: { status_note: "old" } });
+    await page.route("**/api/events*", route => route.abort());
+    await open(page, project, "List");
+    await page.getByText("Paint", { exact: true }).click();
+    const note = field(page, "Status Note");
+    await expect(note).toHaveValue("old");
+    await request.put(path, { data: { status_note: "remote" } });
+    await field(page, "Priority").selectOption("high");
+    await expect(note).toHaveValue("remote");
+    await note.focus();
+    await note.blur();
+    expect((await readTask(request, task)).status_note).toBe("remote");
+
+    await note.fill("mine");
+    await request.put(path, { data: { status_note: "newer" } });
+    const result = page.waitForResponse(r => r.url().endsWith(path) && r.request().method() === "PUT");
+    await note.blur();
+    expect((await result).status()).toBe(409);
+    await expect(detail(page).locator(".alert-error")).toContainText("newer");
+    await detail(page).getByRole("button", { name: "Discard draft" }).click();
+    await expect(note).toHaveValue("newer");
+    expect((await readTask(request, task)).status_note).toBe("newer");
+  });
+
   for (const view of ["List", "Board"] as const) {
     test(`${view} clear keeps tasks reopened while confirming`, async ({ page, request }) => {
       const project = await newProject(request);

@@ -5,6 +5,7 @@ pub mod list_view;
 pub mod project_settings;
 pub mod schedule_view;
 pub mod task_detail;
+mod task_text;
 
 use dioxus::prelude::*;
 use gloo_storage::{LocalStorage, Storage};

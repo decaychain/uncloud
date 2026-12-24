@@ -444,3 +444,33 @@ async fn clear_skips_reopened_tasks_and_their_children() {
         .await
         .assert_status(StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn text_edits_only_require_the_edited_field_to_match() {
+    let app = TestApp::new().await;
+    app.register_and_login("alice").await;
+    let project = project(&app, "House").await;
+    let tid = id(&task(&app, &project, json!({"title":"Paint"})).await);
+    update(&app, &tid, json!({"priority":"high"})).await;
+    let path = format!("/api/tasks/{tid}");
+    for (field, original) in [("title", "Paint"), ("description", ""), ("status_note", "")] {
+        let expected = format!("expected_{field}");
+        let changed = update(
+            &app,
+            &tid,
+            json!({(field):"remote",(expected.clone()):original}),
+        )
+        .await;
+        assert_eq!(changed[field], "remote");
+        app.server
+            .put(&path)
+            .json(&json!({(field):"local",(expected.clone()):original,"priority":"low"}))
+            .await
+            .assert_status(StatusCode::CONFLICT);
+        let saved = get(&app, &path).await;
+        assert_eq!(saved[field], "remote");
+        assert_eq!(saved["priority"], "high");
+        let resolved = update(&app, &tid, json!({(field):"local",(expected):"remote"})).await;
+        assert_eq!(resolved[field], "local");
+    }
+}
