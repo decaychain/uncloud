@@ -46,6 +46,19 @@ pub fn seed_api_base(url: String) {
     CACHED_BASE.with(|cell| *cell.borrow_mut() = Some(url));
 }
 
+/// Address of a page for somebody else to open. The desktop and Android shells
+/// run on their own `tauri://` origin, so there the link has to use the
+/// configured server.
+pub fn page_url(path: &str) -> String {
+    let base = match api_base() {
+        base if base.is_empty() => web_sys::window()
+            .and_then(|w| w.location().origin().ok())
+            .unwrap_or_default(),
+        base => base,
+    };
+    format!("{}{}", base.trim_end_matches('/'), path)
+}
+
 /// Returns the cached API base URL. Empty string means same-origin (browser mode).
 pub fn api_base() -> String {
     CACHED_BASE.with(|cell| cell.borrow().clone().unwrap_or_default())

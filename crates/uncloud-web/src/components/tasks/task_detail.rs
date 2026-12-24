@@ -3,11 +3,12 @@ use std::collections::HashMap;
 use dioxus::prelude::*;
 use uncloud_common::{
     CreateTaskLabelRequest, CreateTaskRequest, FileResponse, FolderResponse, NthWeek,
-    ProjectMemberResponse, RecurrenceRule, TaskCommentResponse, TaskLabelResponse, TaskPriority,
-    TaskResponse, TaskStatus, UpdateTaskRequest, UpdateTaskStatusRequest,
+    ProjectMemberResponse, ProjectPermission, RecurrenceRule, TaskCommentResponse,
+    TaskLabelResponse, TaskPriority, TaskResponse, TaskStatus, UpdateTaskRequest,
+    UpdateTaskStatusRequest,
 };
 
-use super::{label_color_for, LABEL_PALETTE};
+use super::{label_color_for, permission_in, ErrorBanner, LABEL_PALETTE};
 use crate::components::file_open_viewer::FileOpenViewer;
 use crate::hooks::use_file_opener::{use_file_opener, FileOpenTarget};
 use crate::hooks::{use_files, use_tasks};
@@ -78,21 +79,8 @@ fn ordinal_suffix(n: u8) -> &'static str {
     }
 }
 
-/// Helper to build an UpdateTaskRequest with a single field set.
-fn update_req() -> UpdateTaskRequest {
-    UpdateTaskRequest {
-        section_id: None,
-        title: None,
-        description: None,
-        status: None,
-        status_note: None,
-        priority: None,
-        assignee_id: None,
-        labels: None,
-        due_date: None,
-        recurrence_rule: None,
-        position: None,
-    }
+fn is_edited(comment: &TaskCommentResponse) -> bool {
+    !comment.updated_at.is_empty() && comment.updated_at != comment.created_at
 }
 
 #[component]
@@ -117,6 +105,10 @@ pub fn TaskDetail(
     let mut label_picker_color = use_signal(|| LABEL_PALETTE[5].to_string());
     let mut loading = use_signal(|| true);
     let mut error: Signal<Option<String>> = use_signal(|| None);
+    // A change that could not be saved; `error` is for a task that cannot be
+    // shown at all.
+    let mut action_error: Signal<Option<String>> = use_signal(|| None);
+    let mut can_edit = use_signal(|| true);
 
     // Editing states
     let mut editing_title = use_signal(|| false);
@@ -162,6 +154,7 @@ pub fn TaskDetail(
 
     // Status note editing
     let mut status_note_val = use_signal(String::new);
+    let mut editing_note = use_signal(|| false);
 
     // Delete confirmation
     let mut confirm_delete = use_signal(|| false);
@@ -202,8 +195,17 @@ pub fn TaskDetail(
 
             match task_res {
                 Ok(t) => {
-                    title_draft.set(t.title.clone());
-                    desc_draft.set(t.description.clone().unwrap_or_default());
+                    // This also runs for changes made elsewhere, which must not
+                    // replace what is being typed here.
+                    if !*editing_title.peek() {
+                        title_draft.set(t.title.clone());
+                    }
+                    if !*editing_desc.peek() {
+                        desc_draft.set(t.description.clone().unwrap_or_default());
+                    }
+                    if !*editing_note.peek() {
+                        status_note_val.set(t.status_note.clone().unwrap_or_default());
+                    }
                     if t.subtask_count > 0 {
                         if let Ok(subs) = use_tasks::list_subtasks(&t.project_id, &t.id).await {
                             subtasks.set(subs);
@@ -227,6 +229,11 @@ pub fn TaskDetail(
                     }
                     attachment_files.set(metadata);
                     if let Ok(p) = use_tasks::get_project(&t.project_id).await {
+                        let user_id = auth_state.peek().user.as_ref().map(|u| u.id.clone());
+                        can_edit.set(
+                            permission_in(&p, user_id.as_deref().unwrap_or_default())
+                                != Some(ProjectPermission::Viewer),
+                        );
                         members.set(p.members);
                     }
                     task.set(Some(t));
@@ -243,47 +250,65 @@ pub fn TaskDetail(
         });
     });
 
-    // Shared save-title logic extracted into a plain fn that takes signals
-    let do_save_title = {
-        let task_id = task_id.clone();
-        move || {
-            let tid = task_id.clone();
-            let new_title = title_draft.peek().clone();
-            if new_title.trim().is_empty() {
-                editing_title.set(false);
-                return;
+    let save = use_callback(move |req: UpdateTaskRequest| {
+        let tid = tid_sig.peek().clone();
+        spawn(async move {
+            match use_tasks::update_task(&tid, &req).await {
+                Ok(updated) => {
+                    task.set(Some(updated));
+                    action_error.set(None);
+                    on_updated.call(());
+                }
+                Err(e) => action_error.set(Some(e)),
             }
-            editing_title.set(false);
-            spawn(async move {
-                let mut req = update_req();
-                req.title = Some(new_title);
-                if let Ok(updated) = use_tasks::update_task(&tid, &req).await {
-                    task.set(Some(updated));
-                    on_updated.call(());
-                }
+        });
+    });
+
+    // Enter, Escape and leaving the field can all end the same edit, so only the
+    // first of them counts.
+    let save_title = use_callback(move |()| {
+        if !*editing_title.peek() {
+            return;
+        }
+        editing_title.set(false);
+        let title = title_draft.peek().trim().to_string();
+        let current = task.peek().as_ref().map(|t| t.title.clone());
+        if title.is_empty() {
+            title_draft.set(current.unwrap_or_default());
+        } else if current.as_deref() != Some(title.as_str()) {
+            save.call(UpdateTaskRequest {
+                title: Some(title),
+                ..Default::default()
             });
         }
-    };
+    });
 
-    // Shared save-description logic
-    let do_save_desc = {
-        let task_id = task_id.clone();
-        move || {
-            let tid = task_id.clone();
-            let new_desc = desc_draft.peek().clone();
-            editing_desc.set(false);
-            spawn(async move {
-                let mut req = update_req();
-                req.description = Some(new_desc);
-                if let Ok(updated) = use_tasks::update_task(&tid, &req).await {
-                    task.set(Some(updated));
-                    on_updated.call(());
-                }
+    let save_desc = use_callback(move |()| {
+        if !*editing_desc.peek() {
+            return;
+        }
+        editing_desc.set(false);
+        let description = desc_draft.peek().clone();
+        let current = task.peek().as_ref().and_then(|t| t.description.clone());
+        if current.unwrap_or_default() != description {
+            save.call(UpdateTaskRequest {
+                description: Some(description),
+                ..Default::default()
             });
         }
-    };
+    });
 
-    // Shared post-comment logic
+    let save_note = use_callback(move |()| {
+        editing_note.set(false);
+        let note = status_note_val.peek().trim().to_string();
+        let current = task.peek().as_ref().and_then(|t| t.status_note.clone());
+        if current.unwrap_or_default() != note {
+            save.call(UpdateTaskRequest {
+                status_note: Some(note),
+                ..Default::default()
+            });
+        }
+    }); // Shared post-comment logic
     let do_post_comment = {
         let task_id = task_id.clone();
         move || {
@@ -294,8 +319,20 @@ pub fn TaskDetail(
             let tid = task_id.clone();
             new_comment.set(String::new());
             spawn(async move {
-                if let Ok(c) = use_tasks::create_comment(&tid, &body).await {
-                    comments.write().push(c);
+                match use_tasks::create_comment(&tid, &body).await {
+                    Ok(c) => {
+                        action_error.set(None);
+                        let known = comments.peek().iter().any(|known| known.id == c.id);
+                        if !known {
+                            comments.write().push(c);
+                        }
+                    }
+                    Err(e) => {
+                        action_error.set(Some(e));
+                        if new_comment.peek().is_empty() {
+                            new_comment.set(body);
+                        }
+                    }
                 }
             });
         }
@@ -356,19 +393,11 @@ pub fn TaskDetail(
         (TaskPriority::Low, "Low"),
     ];
 
-    // Pre-clone for closures that need separate copies
-    let (mut save_title_a, mut save_title_b) = (do_save_title.clone(), do_save_title.clone());
-    let (mut save_desc_a, mut _save_desc_b) = (do_save_desc.clone(), do_save_desc.clone());
     let (mut post_comment_a, mut post_comment_b) =
         (do_post_comment.clone(), do_post_comment.clone());
 
     let tid_status = task_id.clone();
-    let tid_priority = task_id.clone();
-    let tid_assignee = task_id.clone();
-    let tid_due = task_id.clone();
     let tid_subtask = task_id.clone();
-    let tid_labels = task_id.clone();
-    let tid_label_create = task_id.clone();
 
     let current_assignee_id = t.assignee_id.clone().unwrap_or_default();
     let assignee_options: Vec<(String, String)> = members
@@ -402,7 +431,7 @@ pub fn TaskDetail(
                             oninput: move |e| title_draft.set(e.value()),
                             onkeydown: move |e: KeyboardEvent| {
                                 if e.key() == Key::Enter {
-                                    save_title_a();
+                                    save_title.call(());
                                 } else if e.key() == Key::Escape {
                                     editing_title.set(false);
                                     if let Some(t) = task.read().as_ref() {
@@ -410,12 +439,16 @@ pub fn TaskDetail(
                                     }
                                 }
                             },
-                            onblur: move |_| save_title_b(),
+                            onblur: move |_| save_title.call(()),
                         }
                     } else {
                         h2 {
                             class: "text-lg font-bold cursor-pointer hover:text-primary",
-                            onclick: move |_| editing_title.set(true),
+                            onclick: move |_| {
+                                if can_edit() {
+                                    editing_title.set(true);
+                                }
+                            },
                             "{t.title}"
                         }
                     }
@@ -443,6 +476,12 @@ pub fn TaskDetail(
             // Body
             div { class: "p-4 flex flex-col gap-4",
 
+                ErrorBanner { error: action_error }
+                if !can_edit() {
+                    p { class: "text-sm text-base-content/60", "You can view this task and comment on it." }
+                }
+
+                fieldset { class: "contents", disabled: !can_edit(),
                 // Status + Priority row
                 div { class: "grid grid-cols-2 gap-3",
                     div {
@@ -461,12 +500,14 @@ pub fn TaskDetail(
                                 };
                                 let tid = tid_status.clone();
                                 spawn(async move {
-                                    let req = UpdateTaskStatusRequest { status: s, status_note: None };
-                                    if let Ok(updated) = use_tasks::update_task_status(&tid, &req).await {
-                                        title_draft.set(updated.title.clone());
-                                        desc_draft.set(updated.description.clone().unwrap_or_default());
-                                        task.set(Some(updated));
-                                        on_updated.call(());
+                                    let req = UpdateTaskStatusRequest::new(s);
+                                    match use_tasks::update_task_status(&tid, &req).await {
+                                        Ok(updated) => {
+                                            task.set(Some(updated));
+                                            action_error.set(None);
+                                            on_updated.call(());
+                                        }
+                                        Err(e) => action_error.set(Some(e)),
                                     }
                                 });
                             },
@@ -504,14 +545,9 @@ pub fn TaskDetail(
                                     "low" => TaskPriority::Low,
                                     _ => return,
                                 };
-                                let tid = tid_priority.clone();
-                                spawn(async move {
-                                    let mut req = update_req();
-                                    req.priority = Some(p);
-                                    if let Ok(updated) = use_tasks::update_task(&tid, &req).await {
-                                        task.set(Some(updated));
-                                        on_updated.call(());
-                                    }
+                                save.call(UpdateTaskRequest {
+                                    priority: Some(p),
+                                    ..Default::default()
                                 });
                             },
                             for (priority, plabel) in priority_options.iter() {
@@ -541,19 +577,10 @@ pub fn TaskDetail(
                     select {
                         class: "select select-bordered select-sm w-full",
                         onchange: move |e| {
-                            let val = e.value();
-                            // Sentinel "" = unassign; the server treats `Some("")`
-                            // (a string with `is_empty()`) as a clear-assignee
-                            // signal in `update_task`.
-                            let next = val;
-                            let tid = tid_assignee.clone();
-                            spawn(async move {
-                                let mut req = update_req();
-                                req.assignee_id = Some(next);
-                                if let Ok(updated) = use_tasks::update_task(&tid, &req).await {
-                                    task.set(Some(updated));
-                                    on_updated.call(());
-                                }
+                            // An empty string clears the assignee.
+                            save.call(UpdateTaskRequest {
+                                assignee_id: Some(e.value()),
+                                ..Default::default()
                             });
                         },
                         option {
@@ -579,34 +606,16 @@ pub fn TaskDetail(
                 }
 
                 // Status note
-                {
-                    let tid_note = task_id.clone();
-                    let current_note = t.status_note.clone().unwrap_or_default();
-                    rsx! {
-                        div {
-                            label { class: "label", span { class: "label-text text-xs font-semibold uppercase", "Status Note" } }
-                            input {
-                                class: "input input-bordered input-sm w-full",
-                                r#type: "text",
-                                placeholder: "e.g. waiting for delivery...",
-                                value: "{current_note}",
-                                oninput: move |e| {
-                                    status_note_val.set(e.value());
-                                },
-                                onblur: move |_| {
-                                    let note = status_note_val.peek().clone();
-                                    let tid = tid_note.clone();
-                                    spawn(async move {
-                                        let mut req = update_req();
-                                        req.status_note = Some(note);
-                                        if let Ok(updated) = use_tasks::update_task(&tid, &req).await {
-                                            task.set(Some(updated));
-                                            on_updated.call(());
-                                        }
-                                    });
-                                },
-                            }
-                        }
+                div {
+                    label { class: "label", span { class: "label-text text-xs font-semibold uppercase", "Status Note" } }
+                    input {
+                        class: "input input-bordered input-sm w-full",
+                        r#type: "text",
+                        placeholder: "e.g. waiting for delivery...",
+                        value: "{status_note_val}",
+                        onfocus: move |_| editing_note.set(true),
+                        oninput: move |e| status_note_val.set(e.value()),
+                        onblur: move |_| save_note.call(()),
                     }
                 }
 
@@ -618,15 +627,9 @@ pub fn TaskDetail(
                         r#type: "date",
                         value: "{t.due_date.as_deref().unwrap_or(\"\").get(..10).unwrap_or(\"\")}",
                         onchange: move |e| {
-                            let date = e.value();
-                            let tid = tid_due.clone();
-                            spawn(async move {
-                                let mut req = update_req();
-                                req.due_date = Some(date);
-                                if let Ok(updated) = use_tasks::update_task(&tid, &req).await {
-                                    task.set(Some(updated));
-                                    on_updated.call(());
-                                }
+                            save.call(UpdateTaskRequest {
+                                due_date: Some(e.value()),
+                                ..Default::default()
                             });
                         },
                     }
@@ -637,20 +640,20 @@ pub fn TaskDetail(
                     label { class: "label", span { class: "label-text text-xs font-semibold uppercase", "Repeat" } }
                     if *editing_recurrence.read() {
                         {
-                            let tid_rec = task_id.clone();
+                            let rule_type = rec_type();
+                            let is_type = |name: &str| rule_type == name;
                             rsx! {
                                 div { class: "flex flex-col gap-2 p-3 bg-base-200 rounded-box",
                                     select {
                                         class: "select select-bordered select-sm w-full",
-                                        value: "{rec_type}",
                                         onchange: move |e| rec_type.set(e.value()),
-                                        option { value: "none", "None" }
-                                        option { value: "daily", "Daily" }
-                                        option { value: "weekly", "Weekly" }
-                                        option { value: "monthly", "Monthly (by date)" }
-                                        option { value: "monthly_by_weekday", "Monthly (by weekday)" }
-                                        option { value: "yearly", "Yearly" }
-                                        option { value: "custom", "Custom interval" }
+                                        option { value: "none", selected: is_type("none"), "None" }
+                                        option { value: "daily", selected: is_type("daily"), "Daily" }
+                                        option { value: "weekly", selected: is_type("weekly"), "Weekly" }
+                                        option { value: "monthly", selected: is_type("monthly"), "Monthly (by date)" }
+                                        option { value: "monthly_by_weekday", selected: is_type("monthly_by_weekday"), "Monthly (by weekday)" }
+                                        option { value: "yearly", selected: is_type("yearly"), "Yearly" }
+                                        option { value: "custom", selected: is_type("custom"), "Custom interval" }
                                     }
 
                                     // Weekly day picker
@@ -756,24 +759,23 @@ pub fn TaskDetail(
                                         div { class: "flex items-center gap-2",
                                             select {
                                                 class: "select select-bordered select-sm",
-                                                value: "{rec_yearly_month}",
                                                 onchange: move |e| {
                                                     if let Ok(v) = e.value().parse::<u8>() {
                                                         rec_yearly_month.set(v);
                                                     }
                                                 },
-                                                option { value: "1", "Jan" }
-                                                option { value: "2", "Feb" }
-                                                option { value: "3", "Mar" }
-                                                option { value: "4", "Apr" }
-                                                option { value: "5", "May" }
-                                                option { value: "6", "Jun" }
-                                                option { value: "7", "Jul" }
-                                                option { value: "8", "Aug" }
-                                                option { value: "9", "Sep" }
-                                                option { value: "10", "Oct" }
-                                                option { value: "11", "Nov" }
-                                                option { value: "12", "Dec" }
+                                                option { value: "1", selected: rec_yearly_month() == 1, "Jan" }
+                                                option { value: "2", selected: rec_yearly_month() == 2, "Feb" }
+                                                option { value: "3", selected: rec_yearly_month() == 3, "Mar" }
+                                                option { value: "4", selected: rec_yearly_month() == 4, "Apr" }
+                                                option { value: "5", selected: rec_yearly_month() == 5, "May" }
+                                                option { value: "6", selected: rec_yearly_month() == 6, "Jun" }
+                                                option { value: "7", selected: rec_yearly_month() == 7, "Jul" }
+                                                option { value: "8", selected: rec_yearly_month() == 8, "Aug" }
+                                                option { value: "9", selected: rec_yearly_month() == 9, "Sep" }
+                                                option { value: "10", selected: rec_yearly_month() == 10, "Oct" }
+                                                option { value: "11", selected: rec_yearly_month() == 11, "Nov" }
+                                                option { value: "12", selected: rec_yearly_month() == 12, "Dec" }
                                             }
                                             input {
                                                 class: "input input-bordered input-sm w-16",
@@ -816,9 +818,7 @@ pub fn TaskDetail(
                                                 let rule = match rec_type().as_str() {
                                                     "daily" => Some(RecurrenceRule::Daily),
                                                     "weekly" => {
-                                                        let days = rec_weekly_days();
-                                                        if days.is_empty() { Some(RecurrenceRule::Daily) }
-                                                        else { Some(RecurrenceRule::Weekly { days }) }
+                                                        Some(RecurrenceRule::Weekly { days: rec_weekly_days() })
                                                     }
                                                     "monthly" => Some(RecurrenceRule::Monthly { day_of_month: rec_monthly_day() }),
                                                     "monthly_by_weekday" => Some(RecurrenceRule::MonthlyByWeekday {
@@ -829,15 +829,11 @@ pub fn TaskDetail(
                                                     "custom" => Some(RecurrenceRule::Custom { interval_days: rec_custom_days() }),
                                                     _ => None,
                                                 };
-                                                let tid = tid_rec.clone();
                                                 editing_recurrence.set(false);
-                                                spawn(async move {
-                                                    let mut req = update_req();
-                                                    req.recurrence_rule = rule;
-                                                    if let Ok(updated) = use_tasks::update_task(&tid, &req).await {
-                                                        task.set(Some(updated));
-                                                        on_updated.call(());
-                                                    }
+                                                save.call(UpdateTaskRequest {
+                                                    clear_recurrence: rule.is_none(),
+                                                    recurrence_rule: rule,
+                                                    ..Default::default()
                                                 });
                                             },
                                             "Save"
@@ -905,7 +901,8 @@ pub fn TaskDetail(
                 {
                     let current_labels = t.labels.clone();
                     let project_id = t.project_id.clone();
-                    let filter = label_picker_filter.read().to_lowercase();
+                    let filter_text = label_picker_filter.read().trim().to_string();
+                    let filter = filter_text.to_lowercase();
                     let exact_match_exists = available_labels
                         .read()
                         .iter()
@@ -922,7 +919,6 @@ pub fn TaskDetail(
                                         let lbl_str = lbl.clone();
                                         let lbl_for_remove = lbl.clone();
                                         let color = label_color_for(&available_labels.read(), &lbl_str).to_string();
-                                        let tid = tid_labels.clone();
                                         let labels_for_remove = current_labels.clone();
                                         rsx! {
                                             span {
@@ -934,19 +930,14 @@ pub fn TaskDetail(
                                                     class: "opacity-70 hover:opacity-100 leading-none",
                                                     title: "Remove",
                                                     onclick: move |_| {
-                                                        let tid = tid.clone();
                                                         let new_labels: Vec<String> = labels_for_remove
                                                             .iter()
                                                             .filter(|l| **l != lbl_for_remove)
                                                             .cloned()
                                                             .collect();
-                                                        spawn(async move {
-                                                            let mut req = update_req();
-                                                            req.labels = Some(new_labels);
-                                                            if let Ok(updated) = use_tasks::update_task(&tid, &req).await {
-                                                                task.set(Some(updated));
-                                                                on_updated.call(());
-                                                            }
+                                                        save.call(UpdateTaskRequest {
+                                                            labels: Some(new_labels),
+                                                            ..Default::default()
                                                         });
                                                     },
                                                     "×"
@@ -1001,7 +992,6 @@ pub fn TaskDetail(
                                                         let l_color = label.color.clone();
                                                         let l_id = label.id.clone();
                                                         let is_selected = current_labels.contains(&l_name);
-                                                        let tid = tid_labels.clone();
                                                         let labels_for_toggle = current_labels.clone();
                                                         let l_name_toggle = l_name.clone();
 
@@ -1010,23 +1000,15 @@ pub fn TaskDetail(
                                                                 key: "{l_id}",
                                                                 class: "w-full flex items-center gap-2 px-2 py-1 rounded hover:bg-base-300 text-left",
                                                                 onclick: move |_| {
-                                                                    let tid = tid.clone();
-                                                                    let mut new_labels: Vec<String> =
-                                                                        labels_for_toggle.iter().cloned().collect();
+                                                                    let mut new_labels: Vec<String> = labels_for_toggle.clone();
                                                                     if is_selected {
                                                                         new_labels.retain(|l| *l != l_name_toggle);
                                                                     } else {
                                                                         new_labels.push(l_name_toggle.clone());
                                                                     }
-                                                                    spawn(async move {
-                                                                        let mut req = update_req();
-                                                                        req.labels = Some(new_labels);
-                                                                        if let Ok(updated) =
-                                                                            use_tasks::update_task(&tid, &req).await
-                                                                        {
-                                                                            task.set(Some(updated));
-                                                                            on_updated.call(());
-                                                                        }
+                                                                    save.call(UpdateTaskRequest {
+                                                                        labels: Some(new_labels),
+                                                                        ..Default::default()
                                                                     });
                                                                 },
                                                                 input {
@@ -1075,7 +1057,6 @@ pub fn TaskDetail(
                                                 class: "btn btn-primary btn-xs w-full",
                                                 onclick: move |_| {
                                                     let pid = project_id.clone();
-                                                    let tid = tid_label_create.clone();
                                                     let name = label_picker_filter.peek().trim().to_string();
                                                     if name.is_empty() { return; }
                                                     let color = label_picker_color.peek().clone();
@@ -1087,23 +1068,22 @@ pub fn TaskDetail(
                                                         };
                                                         match use_tasks::create_label(&pid, &req).await {
                                                             Ok(label) => {
-                                                                available_labels.write().push(label);
-                                                                existing.push(name);
-                                                                let mut req = update_req();
-                                                                req.labels = Some(existing);
-                                                                if let Ok(updated) =
-                                                                    use_tasks::update_task(&tid, &req).await
-                                                                {
-                                                                    task.set(Some(updated));
-                                                                    on_updated.call(());
+                                                                let known = available_labels.peek().iter().any(|l| l.id == label.id);
+                                                                if !known {
+                                                                    available_labels.write().push(label);
                                                                 }
+                                                                existing.push(name);
+                                                                save.call(UpdateTaskRequest {
+                                                                    labels: Some(existing),
+                                                                    ..Default::default()
+                                                                });
                                                                 label_picker_filter.set(String::new());
                                                             }
-                                                            Err(_) => {}
+                                                            Err(e) => action_error.set(Some(e)),
                                                         }
                                                     });
                                                 },
-                                                {format!("+ Create \"{}\"", filter)}
+                                                {format!("+ Create \"{}\"", filter_text)}
                                             }
                                         }
                                     }
@@ -1124,7 +1104,7 @@ pub fn TaskDetail(
                             value: "{desc_draft}",
                             autofocus: true,
                             oninput: move |e| desc_draft.set(e.value()),
-                            onblur: move |_| save_desc_a(),
+                            onblur: move |_| save_desc.call(()),
                             onkeydown: move |e: KeyboardEvent| {
                                 if e.key() == Key::Escape {
                                     editing_desc.set(false);
@@ -1137,7 +1117,11 @@ pub fn TaskDetail(
                     } else {
                         div {
                             class: "min-h-[3rem] p-2 rounded cursor-pointer hover:bg-base-200 text-sm whitespace-pre-wrap",
-                            onclick: move |_| editing_desc.set(true),
+                            onclick: move |_| {
+                                if can_edit() {
+                                    editing_desc.set(true);
+                                }
+                            },
                             if t.description.as_ref().map_or(true, |d| d.is_empty()) {
                                 span { class: "text-base-content/40 italic", "Add a description..." }
                             } else {
@@ -1173,20 +1157,24 @@ pub fn TaskDetail(
                                             class: "checkbox checkbox-sm",
                                             r#type: "checkbox",
                                             checked: sub_done,
-                                            onchange: move |_| {
+                                            onclick: move |e| {
+                                                // The answer decides: a repeating subtask is open again at once.
+                                                e.prevent_default();
                                                 let sid = sub_id.clone();
                                                 let new_s = if sub_done { TaskStatus::Todo } else { TaskStatus::Done };
                                                 spawn(async move {
-                                                    let req = UpdateTaskStatusRequest {
-                                                        status: new_s,
-                                                        status_note: None,
-                                                    };
-                                                    if let Ok(updated) = use_tasks::update_task_status(&sid, &req).await {
-                                                        let mut sw = subtasks.write();
-                                                        if let Some(s) = sw.iter_mut().find(|s| s.id == updated.id) {
-                                                            *s = updated;
+                                                    let req = UpdateTaskStatusRequest::new(new_s);
+                                                    match use_tasks::update_task_status(&sid, &req).await {
+                                                        Ok(updated) => {
+                                                            let mut sw = subtasks.write();
+                                                            if let Some(s) = sw.iter_mut().find(|s| s.id == updated.id) {
+                                                                *s = updated;
+                                                            }
+                                                            drop(sw);
+                                                            action_error.set(None);
+                                                            on_updated.call(());
                                                         }
-                                                        on_updated.call(());
+                                                        Err(e) => action_error.set(Some(e)),
                                                     }
                                                 });
                                             },
@@ -1196,12 +1184,14 @@ pub fn TaskDetail(
                                             "{sub_title}"
                                         }
                                         button {
-                                            class: "btn btn-ghost btn-xs opacity-0 group-hover:opacity-100 focus:opacity-100",
+                                            class: "btn btn-ghost btn-xs lg:opacity-0 lg:group-hover:opacity-100 focus:opacity-100",
                                             title: "Promote to top-level task",
                                             onclick: move |_| {
                                                 let sid = sub_id_promote.clone();
                                                 spawn(async move {
-                                                    if use_tasks::promote_subtask(&sid).await.is_ok() {
+                                                    if let Err(e) = use_tasks::promote_subtask(&sid).await {
+                                                        action_error.set(Some(e));
+                                                    } else {
                                                         subtasks.write().retain(|s| s.id != sid);
                                                         if let Some(t) = task.write().as_mut() {
                                                             if t.subtask_count > 0 {
@@ -1236,9 +1226,9 @@ pub fn TaskDetail(
                                                 return;
                                             }
                                             let tid = tid_subtask.clone();
+                                            let typed = title.clone();
                                             new_subtask_title.set(String::new());
-                                            adding_subtask.set(false);
-                                            spawn(async move {
+                                            adding_subtask.set(false);spawn(async move {
                                                 let req = CreateTaskRequest {
                                                     title,
                                                     parent_task_id: Some(tid.clone()),
@@ -1252,12 +1242,23 @@ pub fn TaskDetail(
                                                     recurrence_rule: None,
                                                     position: None,
                                                 };
-                                                if let Ok(sub) = use_tasks::create_subtask(&tid, &req).await {
-                                                    subtasks.write().push(sub);
-                                                    if let Some(t) = task.write().as_mut() {
-                                                        t.subtask_count += 1;
+                                                match use_tasks::create_subtask(&tid, &req).await {
+                                                    Ok(sub) => {
+                                                        action_error.set(None);
+                                                        let known = subtasks.peek().iter().any(|s| s.id == sub.id);
+                                                        if !known {
+                                                            subtasks.write().push(sub);
+                                                            if let Some(t) = task.write().as_mut() {
+                                                                t.subtask_count += 1;
+                                                            }
+                                                        }
+                                                        on_updated.call(());
                                                     }
-                                                    on_updated.call(());
+                                                    Err(e) => {
+                                                        action_error.set(Some(e));
+                                                        new_subtask_title.set(typed);
+                                                        adding_subtask.set(true);
+                                                    }
                                                 }
                                             });
                                         } else if e.key() == Key::Escape {
@@ -1312,7 +1313,8 @@ pub fn TaskDetail(
                                                 .read()
                                                 .get(&fid)
                                                 .map(|f| f.name.clone())
-                                                .unwrap_or_else(|| fid.clone());
+                                                // Files stay private to whoever attached them.
+                                                .unwrap_or_else(|| "A file you cannot open".to_string());
                                             rsx! {
                                                 div {
                                                     key: "{fid_chip}",
@@ -1423,6 +1425,8 @@ pub fn TaskDetail(
                     }
                 }
 
+                }
+
                 div { class: "divider my-0" }
 
                 // Comments
@@ -1441,7 +1445,7 @@ pub fn TaskDetail(
                                 let body_for_edit = body.clone();
                                 let author_username = comment.author_username.clone();
                                 let created_at = comment.created_at.clone();
-                                let edited = comment.created_at != comment.updated_at;
+                                let edited = is_edited(comment);
                                 let is_mine = current_user_id.as_deref() == Some(comment.author_id.as_str());
                                 let is_editing = editing_comment_id.read().as_deref() == Some(cid.as_str());
                                 let is_pending_delete =
@@ -1513,17 +1517,14 @@ pub fn TaskDetail(
                                                         editing_comment_id.set(None);
                                                         comment_edit_draft.set(String::new());
                                                         spawn(async move {
-                                                            if let Ok(updated) =
-                                                                use_tasks::update_comment(&cid, &new_body)
-                                                                    .await
-                                                            {
-                                                                let mut cw = comments.write();
-                                                                if let Some(c) = cw
-                                                                    .iter_mut()
-                                                                    .find(|c| c.id == updated.id)
-                                                                {
-                                                                    *c = updated;
+                                                            match use_tasks::update_comment(&cid, &new_body).await {
+                                                                Ok(updated) => {
+                                                                    let mut cw = comments.write();
+                                                                    if let Some(c) = cw.iter_mut().find(|c| c.id == updated.id) {
+                                                                        *c = updated;
+                                                                    }
                                                                 }
+                                                                Err(e) => action_error.set(Some(e)),
                                                             }
                                                         });
                                                     },
@@ -1541,13 +1542,9 @@ pub fn TaskDetail(
                                                             let cid = cid_delete.clone();
                                                             confirm_delete_comment_id.set(None);
                                                             spawn(async move {
-                                                                if use_tasks::delete_comment(&cid)
-                                                                    .await
-                                                                    .is_ok()
-                                                                {
-                                                                    comments
-                                                                        .write()
-                                                                        .retain(|c| c.id != cid);
+                                                                match use_tasks::delete_comment(&cid).await {
+                                                                    Ok(()) => comments.write().retain(|c| c.id != cid),
+                                                                    Err(e) => action_error.set(Some(e)),
                                                                 }
                                                             });
                                                         },
@@ -1595,6 +1592,7 @@ pub fn TaskDetail(
                     }
 
                     // Delete task
+                    if can_edit() {
                     div { class: "divider" }
                     {
                         let tid_del = task_id.clone();
@@ -1607,9 +1605,12 @@ pub fn TaskDetail(
                                         onclick: move |_| {
                                             let tid = tid_del.clone();
                                             spawn(async move {
-                                                if use_tasks::delete_task(&tid).await.is_ok() {
-                                                    on_deleted.call(tid);
-                                                    on_close.call(());
+                                                match use_tasks::delete_task(&tid).await {
+                                                    Ok(()) => {
+                                                        on_deleted.call(tid);
+                                                        on_close.call(());
+                                                    }
+                                                    Err(e) => action_error.set(Some(e)),
                                                 }
                                             });
                                         },
@@ -1627,9 +1628,10 @@ pub fn TaskDetail(
                                     onclick: move |_| confirm_delete.set(true),
                                     "Delete task"
                                 }
-                            }
-                        }
-                    }
+                                }
+                                }
+                                }
+                                }
                 }
             }
         }

@@ -27,11 +27,20 @@ fn due_date_display(due: &str) -> (&'static str, String) {
     );
 
     if date_part < today.as_str() {
-        ("overdue", format!("badge badge-sm badge-error gap-1"))
+        (
+            "overdue",
+            "badge badge-sm badge-error gap-1 whitespace-nowrap".to_string(),
+        )
     } else if date_part == today.as_str() {
-        ("today", format!("badge badge-sm badge-warning gap-1"))
+        (
+            "today",
+            "badge badge-sm badge-warning gap-1 whitespace-nowrap".to_string(),
+        )
     } else {
-        ("", format!("badge badge-sm badge-ghost gap-1"))
+        (
+            "",
+            "badge badge-sm badge-ghost gap-1 whitespace-nowrap".to_string(),
+        )
     }
 }
 
@@ -42,6 +51,7 @@ pub fn BoardCard(
     on_click: EventHandler<String>,
     on_drag_start: EventHandler<String>,
     dragging: bool,
+    draggable: bool,
 ) -> Element {
     let card_class = if dragging {
         // pointer-events-none lets `elementFromPoint` see straight through the
@@ -67,22 +77,23 @@ pub fn BoardCard(
             // means the browser won't interpret a touch here as a scroll. Rest
             // of the card keeps default touch-action so vertical column
             // scrolling still works when you pull on the card body.
-            div {
-                class: "flex items-center justify-center w-10 shrink-0 text-base-content/30 cursor-grab active:cursor-grabbing rounded-l-box hover:bg-base-200 hover:text-base-content/60",
-                style: "touch-action: none;",
-                title: "Drag to move",
-                onpointerdown: move |e: Event<PointerData>| {
-                    e.stop_propagation();
-                    on_drag_start.call(task_id_drag.clone());
-                },
-                // Stop click from bubbling up to the card's onclick so
-                // tapping the grip doesn't open the task detail.
-                onclick: move |e: Event<MouseData>| {
-                    e.stop_propagation();
-                },
-                IconGripVertical { class: "w-4 h-4".to_string() }
+            if draggable {
+                div {
+                    class: "flex items-center justify-center w-10 shrink-0 text-base-content/30 cursor-grab active:cursor-grabbing rounded-l-box hover:bg-base-200 hover:text-base-content/60",
+                    style: "touch-action: none;",
+                    title: "Drag to move",
+                    onpointerdown: move |e: Event<PointerData>| {
+                        e.stop_propagation();
+                        on_drag_start.call(task_id_drag.clone());
+                    },
+                    // Stop click from bubbling up to the card's onclick so
+                    // tapping the grip doesn't open the task detail.
+                    onclick: move |e: Event<MouseData>| {
+                        e.stop_propagation();
+                    },
+                    IconGripVertical { class: "w-4 h-4".to_string() }
+                }
             }
-
             div { class: "card-body p-3 gap-1 flex-1",
                 // Title row with priority dot
                 div { class: "flex items-start gap-2",
@@ -121,7 +132,7 @@ pub fn BoardCard(
                 }
 
                 // Bottom row: assignee, due date, subtasks, comments
-                div { class: "flex items-center gap-2 mt-1 text-base-content/60",
+                div { class: "flex flex-wrap items-center gap-2 mt-1 text-base-content/60",
                     // Assignee
                     if let Some(username) = &task.assignee_username {
                         div {

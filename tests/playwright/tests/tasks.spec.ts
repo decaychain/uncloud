@@ -1,0 +1,212 @@
+import { test, expect, Page, APIRequestContext } from "@playwright/test";
+import { FRIEND, signInFriend } from "../helpers/friend";
+
+const API = "/api/tasks";
+
+async function removeAll(request: APIRequestContext) {
+  for (const project of await (await request.get(`${API}/projects`)).json()) {
+    await request.delete(`${API}/projects/${project.id}`);
+  }
+}
+
+async function create(request: APIRequestContext, path: string, data: object): Promise<any> {
+  const response = await request.post(`${API}/${path}`, { data });
+  expect(response.ok(), await response.text()).toBeTruthy();
+  return response.json();
+}
+
+const newProject = (request: APIRequestContext) => create(request, "projects", { name: "House" });
+
+const newTask = (request: APIRequestContext, project: any, title: string, more: object = {}) =>
+  create(request, `projects/${project.id}/tasks`, { title, ...more });
+
+const readTask = async (request: APIRequestContext, task: any) =>
+  (await request.get(`${API}/${task.id}`)).json();
+
+async function open(page: Page, project: any, view: "List" | "Board") {
+  await page.goto(`/tasks/project/${project.id}`);
+  await page.getByRole("button", { name: view, exact: true }).click();
+}
+
+const detail = (page: Page) => page.locator("div.fixed.right-0.h-full");
+const field = (page: Page, label: string) =>
+  detail(page)
+    .locator("div")
+    .filter({ has: page.locator(":scope > label").getByText(label, { exact: true }) })
+    .last()
+    .locator("input, select, textarea, button")
+    .first();
+
+const dialog = (page: Page) => page.locator(".modal.modal-open");
+
+async function drag(page: Page, from: { x: number; y: number }, to: { x: number; y: number }) {
+  await page.mouse.move(from.x, from.y);
+  await page.mouse.down();
+  await page.mouse.move((from.x + to.x) / 2, (from.y + to.y) / 2, { steps: 5 });
+  await page.mouse.move(to.x, to.y, { steps: 5 });
+  await page.mouse.up();
+}
+
+test.describe("Tasks", () => {
+  test.beforeEach(async ({ request }) => removeAll(request));
+  test.afterAll(async ({ request }) => removeAll(request));
+
+  test("looking at a status note does not erase it", async ({ page, request }) => {
+    const project = await newProject(request);
+    const task = await newTask(request, project, "Order paint");
+    await request.put(`${API}/${task.id}`, { data: { status_note: "waiting for delivery" } });
+
+    await open(page, project, "List");
+    await page.getByText("Order paint").click();
+    await expect(field(page, "Status Note")).toHaveValue("waiting for delivery");
+    await field(page, "Status Note").click();
+    await field(page, "Due Date").fill("2031-05-06");
+    await expect.poll(async () => (await readTask(request, task)).due_date).toContain("2031-05-06");
+    expect((await readTask(request, task)).status_note).toBe("waiting for delivery");
+
+    await field(page, "Status Note").fill("arrives Friday");
+    await field(page, "Status Note").blur();
+    await expect.poll(async () => (await readTask(request, task)).status_note).toBe("arrives Friday");
+  });
+
+  test("a title being edited survives a change from elsewhere", async ({ page, request }) => {
+    const project = await newProject(request);
+    const task = await newTask(request, project, "Paint the door");
+    await open(page, project, "List");
+    await page.getByText("Paint the door").click();
+    await detail(page).getByRole("heading", { name: "Paint the door" }).click();
+    await detail(page).locator("input").first().fill("Paint the front door");
+    await request.put(`${API}/${task.id}`, { data: { priority: "high" } });
+    await expect(field(page, "Priority")).toHaveValue("high");
+    await expect(detail(page).locator("input").first()).toHaveValue("Paint the front door");
+    await detail(page).locator("input").first().press("Enter");
+    await expect.poll(async () => (await readTask(request, task)).title).toBe("Paint the front door");
+  });
+
+  test("a repeat rule can be set and removed", async ({ page, request }) => {
+    const project = await newProject(request);
+    const task = await newTask(request, project, "Water plants", { due_date: "2031-05-06" });
+    await open(page, project, "List");
+    await page.getByText("Water plants").click();
+
+    await field(page, "Repeat").click();
+    await field(page, "Repeat").selectOption("yearly");
+    await field(page, "Repeat").locator("xpath=following::select[1]").selectOption("2");
+    await detail(page).locator("input[type=number]").fill("31");
+    await detail(page).locator("input[type=number]").blur();
+    await detail(page).getByRole("button", { name: "Save" }).click();
+    await expect(detail(page).locator(".alert-error")).toContainText("Invalid repeat rule");
+    expect((await readTask(request, task)).recurrence_rule).toBeFalsy();
+
+    await field(page, "Repeat").click();
+    await field(page, "Repeat").selectOption("daily");
+    await detail(page).getByRole("button", { name: "Save" }).click();
+    await expect.poll(async () => !!(await readTask(request, task)).recurrence_rule).toBe(true);
+    await expect(detail(page).locator(".alert-error")).toHaveCount(0);
+
+    await field(page, "Repeat").click();
+    await field(page, "Repeat").selectOption("none");
+    await detail(page).getByRole("button", { name: "Save" }).click();
+    await expect.poll(async () => !!(await readTask(request, task)).recurrence_rule).toBe(false);
+  });
+
+  test("clearing done tasks asks first and respects the label filter", async ({ page, request }) => {
+    const project = await newProject(request);
+    await create(request, `projects/${project.id}/labels`, { name: "garden", color: "#22C55E" });
+    for (const [title, labels] of [["Mow", ["garden"]], ["Vacuum", []]] as const) {
+      const task = await newTask(request, project, title, { labels });
+      await request.put(`${API}/${task.id}/status`, { data: { status: "done" } });
+    }
+    await open(page, project, "List");
+    await page.getByRole("button", { name: "Labels" }).click();
+    await page.getByRole("button", { name: "garden" }).click();
+    await page.getByRole("button", { name: "Labels" }).click();
+    await expect(page.getByText("Vacuum")).toHaveCount(0);
+    await page.getByTitle("Delete the done tasks").click();
+    await expect(dialog(page)).toContainText("1 task with");
+    await dialog(page).getByRole("button", { name: "Cancel" }).click();
+    await expect(page.getByText("Mow")).toBeVisible();
+    await page.getByTitle("Delete the done tasks").click();
+    await dialog(page).getByRole("button", { name: "Delete" }).click();
+    await expect(page.getByText("Mow")).toHaveCount(0);
+    const left = await (await request.get(`${API}/projects/${project.id}/tasks`)).json();
+    expect(left.map((t: any) => t.title)).toEqual(["Vacuum"]);
+  });
+
+  test("a task dropped on another column lands where it was dropped", async ({ page, request }) => {
+    const project = await newProject(request);
+    const moved = await newTask(request, project, "Moved");
+    for (const title of ["First", "Second"]) {
+      const task = await newTask(request, project, title);
+      await request.put(`${API}/${task.id}/status`, { data: { status: "in_progress" } });
+    }
+    await open(page, project, "Board");
+    const column = page.locator('[data-column-status="in_progress"]');
+    await expect(column.getByText("Second")).toBeVisible();
+    const grip = await page.locator("[data-task-id]").filter({ hasText: "Moved" }).locator(".cursor-grab").boundingBox();
+    const second = await column.locator("[data-task-id]").filter({ hasText: "Second" }).boundingBox();
+    await drag(
+      page,
+      { x: grip!.x + grip!.width / 2, y: grip!.y + grip!.height / 2 },
+      { x: second!.x + second!.width / 2, y: second!.y + 4 },
+    );
+    await expect.poll(async () => (await readTask(request, moved)).status).toBe("in_progress");
+    await expect
+      .poll(async () => {
+        const all = await (await request.get(`${API}/projects/${project.id}/tasks`)).json();
+        return all.map((t: any) => t.title);
+      })
+      .toEqual(["First", "Moved", "Second"]);
+    await page.reload();
+    await expect(column.locator("[data-task-id]")).toHaveText([/First/, /Moved/, /Second/]);
+  });
+
+  test("a task can be dragged out of its section, subtasks stay visible", async ({ page, request }) => {
+    const project = await newProject(request);
+    const section = await create(request, `projects/${project.id}/sections`, { name: "Kitchen" });
+    const task = await newTask(request, project, "Fix tap", { section_id: section.id });
+    await create(request, `${task.id}/subtasks`, { title: "Buy seal" });
+    await newTask(request, project, "Loose end");
+    await open(page, project, "List");
+    const target = page.locator('[data-section-id="__unsectioned__"]');
+    await expect(target.getByText("Loose end")).toBeVisible();
+    const grip = await page.locator("[data-task-id]").filter({ hasText: "Fix tap" }).first().locator(".cursor-grab").first().boundingBox();
+    const box = await target.locator("[data-task-id]").first().boundingBox();
+    await drag(
+      page,
+      { x: grip!.x + grip!.width / 2, y: grip!.y + grip!.height / 2 },
+      { x: box!.x + box!.width / 2, y: box!.y + 4 },
+    );
+    await expect.poll(async () => (await readTask(request, task)).section_id ?? null).toBeNull();
+    await expect(target.getByText("Fix tap")).toBeVisible();
+    await expect(target.getByText("0/1")).toBeVisible();
+  });
+
+  test("a member sees changes live and a viewer cannot edit", async ({ browser, page, request, baseURL }) => {
+    const friend = await signInFriend(request, baseURL!);
+    const project = await newProject(request);
+    await create(request, `projects/${project.id}/sections`, { name: "Kitchen" });
+    await newTask(request, project, "Shared task");
+
+    const context = await browser.newContext({ baseURL, storageState: await friend.storageState() });
+    const theirs = await context.newPage();
+    await theirs.goto("/tasks");
+    await expect(theirs.getByRole("link", { name: "Schedule" })).toBeVisible();
+    await expect(theirs.getByRole("link", { name: "House" })).toHaveCount(0);
+    const me = await (await friend.get("/api/auth/me")).json();
+    const added = await request.post(`${API}/projects/${project.id}/members`, {
+      data: { user_id: me.id, permission: "viewer" },
+    });
+    expect(added.ok(), await added.text()).toBeTruthy();
+    await theirs.getByRole("link", { name: "House" }).click();
+    await expect(theirs.getByText("View only")).toBeVisible();
+    await expect(theirs.getByText("+ Add task")).toHaveCount(0);
+    await request.put(`${API}/projects/${project.id}`, { data: { name: "Flat" } });
+    await expect(theirs.getByRole("heading", { name: "Flat" })).toBeVisible();
+
+    await request.delete(`${API}/projects/${project.id}/members/${me.id}`);
+    await expect(theirs).toHaveURL(/\/tasks$/);
+    await context.close();
+    await friend.dispose();
+  });
+});

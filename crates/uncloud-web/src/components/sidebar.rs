@@ -1010,6 +1010,17 @@ fn TasksSidebarProjects() -> Element {
         });
     });
 
+    // Changes to a single task cannot change this list.
+    use_events(move |event| {
+        if matches!(event, ServerEvent::TaskChanged { task_id: None, .. }) {
+            spawn(async move {
+                if let Ok(p) = use_tasks::list_projects().await {
+                    projects.set(p);
+                }
+            });
+        }
+    });
+
     rsx! {
         li { class: "menu-title mt-2", span { "Projects" } }
         for project in projects() {

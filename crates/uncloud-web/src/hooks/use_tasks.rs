@@ -8,6 +8,7 @@ use uncloud_common::{
 };
 
 use super::api;
+use crate::local_time;
 
 // ── Projects ──
 
@@ -23,7 +24,7 @@ pub async fn list_projects() -> Result<Vec<TaskProjectResponse>, String> {
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err("Failed to load projects".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -40,10 +41,8 @@ pub async fn create_project(req: &CreateTaskProjectRequest) -> Result<TaskProjec
             .json::<TaskProjectResponse>()
             .await
             .map_err(|e| e.to_string())
-    } else if response.status() == 409 {
-        Err("CONFLICT".to_string())
     } else {
-        Err("Failed to create project".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -61,7 +60,7 @@ pub async fn get_project(id: &str) -> Result<TaskProjectResponse, String> {
     } else if response.status() == 404 {
         Err("Project not found".to_string())
     } else {
-        Err("Failed to load project".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -81,10 +80,8 @@ pub async fn update_project(
             .json::<TaskProjectResponse>()
             .await
             .map_err(|e| e.to_string())
-    } else if response.status() == 409 {
-        Err("CONFLICT".to_string())
     } else {
-        Err("Failed to update project".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -97,7 +94,7 @@ pub async fn delete_project(id: &str) -> Result<(), String> {
     if response.ok() || response.status() == 204 {
         Ok(())
     } else {
-        Err("Failed to delete project".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -112,7 +109,7 @@ pub async fn add_member(project_id: &str, req: &AddProjectMemberRequest) -> Resu
     if response.ok() || response.status() == 204 {
         Ok(())
     } else {
-        Err("Failed to add member".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -134,7 +131,7 @@ pub async fn update_member(
     if response.ok() || response.status() == 204 {
         Ok(())
     } else {
-        Err("Failed to update member".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -150,7 +147,7 @@ pub async fn remove_member(project_id: &str, user_id: &str) -> Result<(), String
     if response.ok() || response.status() == 204 {
         Ok(())
     } else {
-        Err("Failed to remove member".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -168,7 +165,7 @@ pub async fn list_sections(project_id: &str) -> Result<Vec<TaskSectionResponse>,
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err("Failed to load sections".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -188,10 +185,8 @@ pub async fn create_section(
             .json::<TaskSectionResponse>()
             .await
             .map_err(|e| e.to_string())
-    } else if response.status() == 409 {
-        Err("CONFLICT".to_string())
     } else {
-        Err("Failed to create section".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -211,10 +206,8 @@ pub async fn update_section(
             .json::<TaskSectionResponse>()
             .await
             .map_err(|e| e.to_string())
-    } else if response.status() == 409 {
-        Err("CONFLICT".to_string())
     } else {
-        Err("Failed to update section".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -227,7 +220,7 @@ pub async fn delete_section(id: &str) -> Result<(), String> {
     if response.ok() || response.status() == 204 {
         Ok(())
     } else {
-        Err("Failed to delete section".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -245,47 +238,30 @@ pub async fn reorder_sections(project_id: &str, section_ids: &[&str]) -> Result<
     if response.ok() || response.status() == 204 {
         Ok(())
     } else {
-        Err("Failed to reorder sections".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
 // ── Tasks ──
 
-pub async fn list_tasks(
-    project_id: &str,
-    status: Option<&str>,
-    section_id: Option<&str>,
-) -> Result<Vec<TaskResponse>, String> {
-    list_tasks_inner(project_id, status, section_id, false).await
+/// The project's top-level tasks.
+pub async fn list_top_level_tasks(project_id: &str) -> Result<Vec<TaskResponse>, String> {
+    list_tasks_inner(project_id, false).await
 }
 
 /// Fetch all tasks including subtasks (no parent_task_id filter).
 pub async fn list_all_tasks(project_id: &str) -> Result<Vec<TaskResponse>, String> {
-    list_tasks_inner(project_id, None, None, true).await
+    list_tasks_inner(project_id, true).await
 }
 
 async fn list_tasks_inner(
     project_id: &str,
-    status: Option<&str>,
-    section_id: Option<&str>,
     include_subtasks: bool,
 ) -> Result<Vec<TaskResponse>, String> {
-    let mut path = format!("/tasks/projects/{}/tasks", project_id);
-    let mut params = Vec::new();
-    if let Some(s) = status {
-        params.push(format!("status={}", s));
-    }
-    if let Some(s) = section_id {
-        params.push(format!("section_id={}", s));
-    }
-    if include_subtasks {
-        params.push("include_subtasks=true".to_string());
-    }
-    if !params.is_empty() {
-        path.push('?');
-        path.push_str(&params.join("&"));
-    }
-
+    let path = format!(
+        "/tasks/projects/{}/tasks?include_subtasks={}",
+        project_id, include_subtasks
+    );
     let response = api::get(&path).send().await.map_err(|e| e.to_string())?;
 
     if response.ok() {
@@ -294,7 +270,7 @@ async fn list_tasks_inner(
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err("Failed to load tasks".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -314,7 +290,7 @@ pub async fn list_subtasks(
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err("Failed to load subtasks".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -335,7 +311,7 @@ pub async fn create_task(
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err("Failed to create task".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -353,7 +329,7 @@ pub async fn get_task(id: &str) -> Result<TaskResponse, String> {
     } else if response.status() == 404 {
         Err("Task not found".to_string())
     } else {
-        Err("Failed to load task".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -371,7 +347,7 @@ pub async fn update_task(id: &str, req: &UpdateTaskRequest) -> Result<TaskRespon
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err("Failed to update task".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -384,8 +360,19 @@ pub async fn delete_task(id: &str) -> Result<(), String> {
     if response.ok() || response.status() == 204 {
         Ok(())
     } else {
-        Err("Failed to delete task".to_string())
+        Err(api::error_text(response).await)
     }
+}
+
+/// Goes on after a failure, so that one task cannot keep the rest.
+pub async fn delete_tasks(ids: &[String]) -> Result<(), String> {
+    let mut result = Ok(());
+    for id in ids {
+        if let Err(e) = delete_task(id).await {
+            result = Err(e);
+        }
+    }
+    result
 }
 
 pub async fn clear_completion_history(id: &str) -> Result<(), String> {
@@ -397,7 +384,7 @@ pub async fn clear_completion_history(id: &str) -> Result<(), String> {
     if response.ok() || response.status() == 204 {
         Ok(())
     } else {
-        Err("Failed to clear completion history".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -405,8 +392,10 @@ pub async fn update_task_status(
     id: &str,
     req: &UpdateTaskStatusRequest,
 ) -> Result<TaskResponse, String> {
+    let mut req = req.clone();
+    req.today = Some(local_time::today());
     let response = api::put(&format!("/tasks/{}/status", id))
-        .json(req)
+        .json(&req)
         .map_err(|e| e.to_string())?
         .send()
         .await
@@ -418,7 +407,7 @@ pub async fn update_task_status(
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err("Failed to update task status".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -436,7 +425,7 @@ pub async fn reorder_tasks(project_id: &str, task_ids: &[&str]) -> Result<(), St
     if response.ok() || response.status() == 204 {
         Ok(())
     } else {
-        Err("Failed to reorder tasks".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -457,7 +446,7 @@ pub async fn create_subtask(
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err("Failed to create subtask".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -473,7 +462,7 @@ pub async fn promote_subtask(id: &str) -> Result<TaskResponse, String> {
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err("Failed to promote subtask".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -491,7 +480,7 @@ pub async fn attach_files(task_id: &str, file_ids: &[&str]) -> Result<(), String
     if response.ok() || response.status() == 204 {
         Ok(())
     } else {
-        Err("Failed to attach files".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -504,14 +493,14 @@ pub async fn detach_file(task_id: &str, file_id: &str) -> Result<(), String> {
     if response.ok() || response.status() == 204 {
         Ok(())
     } else {
-        Err("Failed to detach file".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
 // ── Schedule ──
 
 pub async fn get_schedule() -> Result<TaskScheduleResponse, String> {
-    let response = api::get("/tasks/schedule")
+    let response = api::get(&format!("/tasks/schedule?today={}", local_time::today()))
         .send()
         .await
         .map_err(|e| e.to_string())?;
@@ -522,7 +511,7 @@ pub async fn get_schedule() -> Result<TaskScheduleResponse, String> {
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err("Failed to load schedule".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -538,7 +527,7 @@ pub async fn get_assigned_to_me() -> Result<Vec<TaskResponse>, String> {
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err("Failed to load assigned tasks".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -556,7 +545,7 @@ pub async fn list_comments(task_id: &str) -> Result<Vec<TaskCommentResponse>, St
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err("Failed to load comments".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -577,7 +566,7 @@ pub async fn create_comment(task_id: &str, body: &str) -> Result<TaskCommentResp
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err("Failed to create comment".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -598,7 +587,7 @@ pub async fn update_comment(id: &str, body: &str) -> Result<TaskCommentResponse,
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err("Failed to update comment".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -611,7 +600,7 @@ pub async fn delete_comment(id: &str) -> Result<(), String> {
     if response.ok() || response.status() == 204 {
         Ok(())
     } else {
-        Err("Failed to delete comment".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -629,7 +618,7 @@ pub async fn list_labels(project_id: &str) -> Result<Vec<TaskLabelResponse>, Str
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err("Failed to load labels".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -649,10 +638,8 @@ pub async fn create_label(
             .json::<TaskLabelResponse>()
             .await
             .map_err(|e| e.to_string())
-    } else if response.status() == 409 {
-        Err("CONFLICT".to_string())
     } else {
-        Err("Failed to create label".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -672,10 +659,8 @@ pub async fn update_label(
             .json::<TaskLabelResponse>()
             .await
             .map_err(|e| e.to_string())
-    } else if response.status() == 409 {
-        Err("CONFLICT".to_string())
     } else {
-        Err("Failed to update label".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -688,6 +673,6 @@ pub async fn delete_label(id: &str) -> Result<(), String> {
     if response.ok() || response.status() == 204 {
         Ok(())
     } else {
-        Err("Failed to delete label".to_string())
+        Err(api::error_text(response).await)
     }
 }

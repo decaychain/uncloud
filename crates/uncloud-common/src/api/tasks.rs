@@ -109,6 +109,9 @@ pub struct TaskSectionResponse {
 pub struct TaskResponse {
     pub id: String,
     pub project_id: String,
+    /// Set by the lists that span projects (schedule, assigned to me).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_name: Option<String>,
     pub section_id: Option<String>,
     pub parent_task_id: Option<String>,
     pub title: String,
@@ -246,8 +249,9 @@ pub struct CreateTaskRequest {
     pub position: Option<i32>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UpdateTaskRequest {
+    /// An empty string takes the task out of its section.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub section_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -268,6 +272,10 @@ pub struct UpdateTaskRequest {
     pub due_date: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recurrence_rule: Option<RecurrenceRule>,
+    /// Stops the task from repeating; a missing `recurrence_rule` leaves the
+    /// current one alone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clear_recurrence: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub position: Option<i32>,
 }
@@ -277,6 +285,20 @@ pub struct UpdateTaskStatusRequest {
     pub status: TaskStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status_note: Option<String>,
+    /// The caller's local date (`YYYY-MM-DD`). Repeating tasks move to the
+    /// first date after it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub today: Option<String>,
+}
+
+impl UpdateTaskStatusRequest {
+    pub fn new(status: TaskStatus) -> Self {
+        Self {
+            status,
+            status_note: None,
+            today: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

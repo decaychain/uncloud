@@ -82,6 +82,10 @@ pub enum Event {
     /// affected views. `task_id` is `Some` when a single task was the target
     /// (create/update/delete/status); `None` for bulk changes (reorder, or
     /// section/label CRUD).
+    ShoppingChanged {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        list_id: Option<String>,
+    },
     TaskChanged {
         project_id: String,
         task_id: Option<String>,
@@ -350,13 +354,17 @@ impl EventService {
         task_id: Option<ObjectId>,
     ) {
         let coll = db.collection::<TaskProject>("task_projects");
-        let project = match coll.find_one(doc! { "_id": project_id }).await {
-            Ok(Some(p)) => p,
-            _ => return,
-        };
+        if let Ok(Some(project)) = coll.find_one(doc! { "_id": project_id }).await {
+            self.emit_project_changed(&project, task_id).await;
+        }
+    }
 
+    /// Like [`Self::emit_task_changed`] for a project the caller has loaded.
+    /// After a removal, pass the project as it was before, so that the people
+    /// who lost it hear about it too.
+    pub async fn emit_project_changed(&self, project: &TaskProject, task_id: Option<ObjectId>) {
         let event = Event::TaskChanged {
-            project_id: project_id.to_hex(),
+            project_id: project.id.to_hex(),
             task_id: task_id.map(|id| id.to_hex()),
         };
 
@@ -366,6 +374,23 @@ impl EventService {
             if m.user_id != project.owner_id {
                 self.emit(m.user_id, event.clone()).await;
             }
+        }
+    }
+
+    pub async fn emit_shopping_changed(
+        &self,
+        user_ids: impl IntoIterator<Item = ObjectId>,
+        list_id: Option<ObjectId>,
+    ) {
+        let user_ids: std::collections::HashSet<ObjectId> = user_ids.into_iter().collect();
+        for user_id in user_ids {
+            self.emit(
+                user_id,
+                Event::ShoppingChanged {
+                    list_id: list_id.map(|id| id.to_hex()),
+                },
+            )
+            .await;
         }
     }
 

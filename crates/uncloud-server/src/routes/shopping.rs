@@ -7,6 +7,7 @@ use axum::Json;
 use bson::doc;
 use chrono::Utc;
 use mongodb::bson::oid::ObjectId;
+use mongodb::options::{Collation, CollationStrength};
 
 use crate::error::{AppError, Result};
 use crate::middleware::AuthUser;
@@ -56,6 +57,93 @@ fn item_to_response(item: &ShoppingItem) -> ShoppingItemResponse {
         notes: item.notes.clone(),
         created_at: item.created_at.to_rfc3339(),
     }
+}
+
+async fn list_summary(
+    state: &AppState,
+    list: ShoppingList,
+    viewer: ObjectId,
+) -> Result<ShoppingListSummary> {
+    let items = state
+        .db
+        .collection::<ShoppingListItem>("shopping_list_items");
+    let item_count = items.count_documents(doc! { "list_id": list.id }).await? as usize;
+    let checked_count = items
+        .count_documents(doc! { "list_id": list.id, "checked": true })
+        .await? as usize;
+    let mut names = usernames(
+        state,
+        list.shared_with.iter().copied().chain([list.owner_id]),
+    )
+    .await?;
+    let shared_by = (list.owner_id != viewer).then(|| {
+        names
+            .remove(&list.owner_id)
+            .unwrap_or_else(|| "unknown".to_string())
+    });
+    Ok(ShoppingListSummary {
+        id: list.id.to_hex(),
+        name: list.name,
+        item_count,
+        checked_count,
+        shared_with: list
+            .shared_with
+            .iter()
+            .filter_map(|id| names.get(id).cloned())
+            .collect(),
+        shared_by,
+        created_at: list.created_at.to_rfc3339(),
+    })
+}
+
+/// The list, if the user owns it or it is shared with them.
+async fn accessible_list(
+    state: &AppState,
+    list_id: ObjectId,
+    user_id: ObjectId,
+) -> Result<ShoppingList> {
+    let mut filter = list_access_filter(user_id);
+    filter.insert("_id", list_id);
+    state
+        .db
+        .collection::<ShoppingList>("shopping_lists")
+        .find_one(filter)
+        .await?
+        .ok_or_else(|| AppError::NotFound("List".to_string()))
+}
+
+fn list_members(list: &ShoppingList) -> impl Iterator<Item = ObjectId> + '_ {
+    list.shared_with.iter().copied().chain([list.owner_id])
+}
+
+async fn notify_list(state: &AppState, list: &ShoppingList) {
+    state
+        .events
+        .emit_shopping_changed(list_members(list), Some(list.id))
+        .await;
+}
+
+/// For changes to somebody's catalogue: the owner's own pages show it, and so
+/// does every list they take part in.
+async fn notify_catalogue(state: &AppState, user_id: ObjectId) {
+    let mut user_ids = vec![user_id];
+    let lists = state.db.collection::<ShoppingList>("shopping_lists");
+    if let Ok(mut cursor) = lists.find(list_access_filter(user_id)).await {
+        while cursor.advance().await.unwrap_or(false) {
+            if let Ok(list) = cursor.deserialize_current() {
+                user_ids.extend(list_members(&list));
+            }
+        }
+    }
+    state.events.emit_shopping_changed(user_ids, None).await;
+}
+
+/// Names compare without regard to case.
+fn ignore_case() -> Collation {
+    Collation::builder()
+        .locale("en")
+        .strength(CollationStrength::Secondary)
+        .build()
 }
 
 const DEFAULT_CATEGORIES: &[&str] = &[
@@ -171,14 +259,17 @@ pub async fn create_category(
     };
 
     match coll.insert_one(&cat).await {
-        Ok(_) => Ok((
-            StatusCode::CREATED,
-            Json(CategoryResponse {
-                id: cat.id.to_hex(),
-                name: cat.name,
-                position: cat.position,
-            }),
-        )),
+        Ok(_) => {
+            notify_catalogue(&state, user.id).await;
+            Ok((
+                StatusCode::CREATED,
+                Json(CategoryResponse {
+                    id: cat.id.to_hex(),
+                    name: cat.name,
+                    position: cat.position,
+                }),
+            ))
+        }
         Err(e) => {
             if is_duplicate_key(&e) {
                 Err(AppError::BadRequest(
@@ -216,22 +307,24 @@ pub async fn delete_category(
         .await?;
 
     // Remove this category name from all shops belonging to this user
-    let shops_coll = state.db.collection::<Shop>("shopping_shops");
-    let _ = shops_coll
+    let shops_coll = state.db.collection::<Shop>("shops");
+    shops_coll
         .update_many(
             doc! { "owner_id": user.id },
             doc! { "$pull": { "categories": &cat.name } },
         )
-        .await;
+        .await?;
 
     // Remove this category name from all catalogue items belonging to this user
     let items_coll = state.db.collection::<ShoppingItem>("shopping_items");
-    let _ = items_coll
+    items_coll
         .update_many(
             doc! { "owner_id": user.id },
             doc! { "$pull": { "categories": &cat.name } },
         )
-        .await;
+        .await?;
+
+    notify_catalogue(&state, user.id).await;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -279,21 +372,23 @@ pub async fn update_category(
             // Cascade: rename in all items and shops that reference the old name
             if old_name != name {
                 let items_coll = state.db.collection::<ShoppingItem>("shopping_items");
-                let _ = items_coll
+                items_coll
                     .update_many(
                         doc! { "owner_id": user.id, "categories": &old_name },
                         doc! { "$set": { "categories.$": &name } },
                     )
-                    .await;
+                    .await?;
 
-                let shops_coll = state.db.collection::<Shop>("shopping_shops");
-                let _ = shops_coll
+                let shops_coll = state.db.collection::<Shop>("shops");
+                shops_coll
                     .update_many(
                         doc! { "owner_id": user.id, "categories": &old_name },
                         doc! { "$set": { "categories.$": &name } },
                     )
-                    .await;
+                    .await?;
             }
+
+            notify_catalogue(&state, user.id).await;
 
             Ok(Json(CategoryResponse {
                 id: cat_id.to_hex(),
@@ -302,7 +397,7 @@ pub async fn update_category(
             }))
         }
         Err(e) => {
-            if e.to_string().contains("E11000") {
+            if is_duplicate_key(&e) {
                 Err(AppError::Conflict(
                     "A category with this name already exists".to_string(),
                 ))
@@ -338,6 +433,8 @@ pub async fn update_category_position(
     if result.matched_count == 0 {
         return Err(AppError::NotFound("Category".to_string()));
     }
+
+    notify_catalogue(&state, user.id).await;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -398,14 +495,17 @@ pub async fn create_shop(
     };
 
     match coll.insert_one(&shop).await {
-        Ok(_) => Ok((
-            StatusCode::CREATED,
-            Json(ShopResponse {
-                id: shop.id.to_hex(),
-                name: shop.name,
-                categories: shop.categories,
-            }),
-        )),
+        Ok(_) => {
+            notify_catalogue(&state, user.id).await;
+            Ok((
+                StatusCode::CREATED,
+                Json(ShopResponse {
+                    id: shop.id.to_hex(),
+                    name: shop.name,
+                    categories: shop.categories,
+                }),
+            ))
+        }
         Err(e) => {
             if is_duplicate_key(&e) {
                 Err(AppError::BadRequest(
@@ -467,7 +567,8 @@ pub async fn update_shop(
             doc! { "_id": shop_id, "owner_id": user.id },
             doc! { "$set": update },
         )
-        .await?;
+        .await
+        .map_err(|e| duplicate_or(e, "A shop with this name already exists"))?;
 
     if result.matched_count == 0 {
         return Err(AppError::NotFound("Shop".to_string()));
@@ -477,6 +578,8 @@ pub async fn update_shop(
         .find_one(doc! { "_id": shop_id, "owner_id": user.id })
         .await?
         .ok_or_else(|| AppError::NotFound("Shop".to_string()))?;
+
+    notify_catalogue(&state, user.id).await;
 
     Ok(Json(ShopResponse {
         id: updated.id.to_hex(),
@@ -504,6 +607,17 @@ pub async fn delete_shop(
     if result.deleted_count == 0 {
         return Err(AppError::NotFound("Shop".to_string()));
     }
+
+    state
+        .db
+        .collection::<ShoppingItem>("shopping_items")
+        .update_many(
+            doc! { "owner_id": user.id },
+            doc! { "$pull": { "shop_ids": shop_id } },
+        )
+        .await?;
+
+    notify_catalogue(&state, user.id).await;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -610,8 +724,10 @@ pub async fn delete_item(
         .db
         .collection::<ShoppingListItem>("shopping_list_items");
     list_items_coll
-        .delete_many(doc! { "item_id": item_id, "owner_id": user.id })
+        .delete_many(doc! { "item_id": item_id })
         .await?;
+
+    notify_catalogue(&state, user.id).await;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -690,7 +806,8 @@ pub async fn update_item(
             doc! { "_id": item_id, "owner_id": user.id },
             doc! { "$set": update },
         )
-        .await?;
+        .await
+        .map_err(|e| duplicate_or(e, "An item with this name already exists"))?;
 
     if result.matched_count == 0 {
         return Err(AppError::NotFound("Item".to_string()));
@@ -700,6 +817,8 @@ pub async fn update_item(
         .find_one(doc! { "_id": item_id, "owner_id": user.id })
         .await?
         .ok_or_else(|| AppError::NotFound("Item".to_string()))?;
+
+    notify_catalogue(&state, user.id).await;
 
     Ok(Json(item_to_response(&updated)))
 }
@@ -722,34 +841,10 @@ pub async fn list_lists(
         .with_options(options)
         .await?;
 
-    let list_items_coll = state
-        .db
-        .collection::<ShoppingListItem>("shopping_list_items");
-
-    // Look up usernames for shared_with
-    let users_coll = state.db.collection::<User>("users");
-
     let mut summaries = Vec::new();
     while cursor.advance().await? {
         let list: ShoppingList = cursor.deserialize_current()?;
-        let item_count = list_items_coll
-            .count_documents(doc! { "list_id": list.id })
-            .await? as usize;
-        let checked_count = list_items_coll
-            .count_documents(doc! { "list_id": list.id, "checked": true })
-            .await? as usize;
-
-        // Resolve shared_with user IDs to usernames
-        let shared_with = resolve_usernames(&users_coll, &list.shared_with).await;
-
-        summaries.push(ShoppingListSummary {
-            id: list.id.to_hex(),
-            name: list.name,
-            item_count,
-            checked_count,
-            shared_with,
-            created_at: list.created_at.to_rfc3339(),
-        });
+        summaries.push(list_summary(&state, list, user.id).await?);
     }
 
     Ok(Json(summaries))
@@ -781,29 +876,16 @@ pub async fn create_list(
         updated_at: now,
     };
 
-    match coll.insert_one(&list).await {
-        Ok(_) => Ok((
-            StatusCode::CREATED,
-            Json(ShoppingListSummary {
-                id: list.id.to_hex(),
-                name: list.name,
-                item_count: 0,
-                checked_count: 0,
-                shared_with: Vec::new(),
-                created_at: list.created_at.to_rfc3339(),
-            }),
-        )),
-        Err(e) => {
-            if is_duplicate_key(&e) {
-                Err(AppError::Conflict(format!(
-                    "A list named \"{}\" already exists",
-                    name
-                )))
-            } else {
-                Err(AppError::Database(e))
-            }
-        }
-    }
+    coll.insert_one(&list)
+        .await
+        .map_err(|e| duplicate_or(e, &format!("A list named \"{name}\" already exists")))?;
+
+    notify_list(&state, &list).await;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(list_summary(&state, list, user.id).await?),
+    ))
 }
 
 /// `PUT /api/shopping/lists/{id}`
@@ -837,34 +919,17 @@ pub async fn update_list(
             }
         },
     )
-    .await?;
+    .await
+    .map_err(|e| duplicate_or(e, &format!("A list named \"{name}\" already exists")))?;
 
     let updated = coll
         .find_one(doc! { "_id": list_id, "owner_id": user.id })
         .await?
         .ok_or_else(|| AppError::NotFound("List".to_string()))?;
 
-    let list_items_coll = state
-        .db
-        .collection::<ShoppingListItem>("shopping_list_items");
-    let item_count = list_items_coll
-        .count_documents(doc! { "list_id": list_id })
-        .await? as usize;
-    let checked_count = list_items_coll
-        .count_documents(doc! { "list_id": list_id, "checked": true })
-        .await? as usize;
+    notify_list(&state, &updated).await;
 
-    let users_coll = state.db.collection::<User>("users");
-    let shared_with = resolve_usernames(&users_coll, &updated.shared_with).await;
-
-    Ok(Json(ShoppingListSummary {
-        id: updated.id.to_hex(),
-        name: updated.name,
-        item_count,
-        checked_count,
-        shared_with,
-        created_at: updated.created_at.to_rfc3339(),
-    }))
+    Ok(Json(list_summary(&state, updated, user.id).await?))
 }
 
 /// `DELETE /api/shopping/lists/{id}`
@@ -880,13 +945,10 @@ pub async fn delete_list(
 
     // Only owner can delete
     let coll = state.db.collection::<ShoppingList>("shopping_lists");
-    let result = coll
-        .delete_one(doc! { "_id": list_id, "owner_id": user.id })
-        .await?;
-
-    if result.deleted_count == 0 {
-        return Err(AppError::NotFound("List".to_string()));
-    }
+    let list = coll
+        .find_one_and_delete(doc! { "_id": list_id, "owner_id": user.id })
+        .await?
+        .ok_or_else(|| AppError::NotFound("List".to_string()))?;
 
     // Cascade: remove all list items
     let list_items_coll = state
@@ -895,6 +957,8 @@ pub async fn delete_list(
     list_items_coll
         .delete_many(doc! { "list_id": list_id })
         .await?;
+
+    notify_list(&state, &list).await;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -944,32 +1008,14 @@ pub async fn share_list(
         return Err(AppError::NotFound("List".to_string()));
     }
 
-    // Return updated summary
     let updated = coll
         .find_one(doc! { "_id": list_id, "owner_id": user.id })
         .await?
         .ok_or_else(|| AppError::NotFound("List".to_string()))?;
 
-    let list_items_coll = state
-        .db
-        .collection::<ShoppingListItem>("shopping_list_items");
-    let item_count = list_items_coll
-        .count_documents(doc! { "list_id": list_id })
-        .await? as usize;
-    let checked_count = list_items_coll
-        .count_documents(doc! { "list_id": list_id, "checked": true })
-        .await? as usize;
+    notify_list(&state, &updated).await;
 
-    let shared_with = resolve_usernames(&users_coll, &updated.shared_with).await;
-
-    Ok(Json(ShoppingListSummary {
-        id: updated.id.to_hex(),
-        name: updated.name,
-        item_count,
-        checked_count,
-        shared_with,
-        created_at: updated.created_at.to_rfc3339(),
-    }))
+    Ok(Json(list_summary(&state, updated, user.id).await?))
 }
 
 /// `DELETE /api/shopping/lists/{id}/share/{user_id}`
@@ -996,20 +1042,48 @@ pub async fn unshare_list(
         target_user.id
     };
 
-    // Only owner can unshare
-    let coll = state.db.collection::<ShoppingList>("shopping_lists");
-    let result = coll
-        .update_one(
-            doc! { "_id": list_id, "owner_id": user.id },
-            doc! { "$pull": { "shared_with": target_id } },
-        )
-        .await?;
-
-    if result.matched_count == 0 {
-        return Err(AppError::NotFound("List".to_string()));
+    // The owner can remove anybody; everybody else only themselves.
+    let mut filter = doc! { "_id": list_id };
+    if target_id == user.id {
+        filter.insert("shared_with", user.id);
+    } else {
+        filter.insert("owner_id", user.id);
     }
+    let coll = state.db.collection::<ShoppingList>("shopping_lists");
+    let before = coll
+        .find_one_and_update(filter, doc! { "$pull": { "shared_with": target_id } })
+        .await?
+        .ok_or_else(|| AppError::NotFound("List".to_string()))?;
+
+    notify_list(&state, &before).await;
 
     Ok(StatusCode::NO_CONTENT)
+}
+
+fn list_item_response(
+    entry: &ShoppingListItem,
+    item: &ShoppingItem,
+    viewer: ObjectId,
+    names: &HashMap<ObjectId, String>,
+) -> ShoppingListItemResponse {
+    ShoppingListItemResponse {
+        id: entry.id.to_hex(),
+        item_id: entry.item_id.to_hex(),
+        name: item.name.clone(),
+        categories: item.categories.clone(),
+        shop_ids: item.shop_ids.iter().map(|id| id.to_hex()).collect(),
+        checked: entry.checked,
+        recurring: entry.recurring,
+        quantity: entry.quantity.clone(),
+        position: entry.position,
+        added_at: entry.added_at.to_rfc3339(),
+        added_by: (item.owner_id != viewer).then(|| {
+            names
+                .get(&item.owner_id)
+                .cloned()
+                .unwrap_or_else(|| "unknown".to_string())
+        }),
+    }
 }
 
 // ── List items ───────────────────────────────────────────────────────────
@@ -1025,14 +1099,7 @@ pub async fn get_list_items(
     let list_id = ObjectId::parse_str(&id)
         .map_err(|_| AppError::BadRequest("Invalid list ID".to_string()))?;
 
-    let lists_coll = state.db.collection::<ShoppingList>("shopping_lists");
-    // Check access (owner or shared_with)
-    let mut filter = list_access_filter(user.id);
-    filter.insert("_id", list_id);
-    let list = lists_coll
-        .find_one(filter)
-        .await?
-        .ok_or_else(|| AppError::NotFound("List".to_string()))?;
+    let list = accessible_list(&state, list_id, user.id).await?;
 
     let list_items_coll = state
         .db
@@ -1071,27 +1138,25 @@ pub async fn get_list_items(
         map
     };
 
+    let names = usernames(
+        &state,
+        list_members(&list).chain(items_by_id.values().map(|item| item.owner_id)),
+    )
+    .await?;
+
     let response_items: Vec<ShoppingListItemResponse> = list_items
         .iter()
         .filter_map(|li| {
             let item = items_by_id.get(&li.item_id)?;
-            Some(ShoppingListItemResponse {
-                id: li.id.to_hex(),
-                item_id: li.item_id.to_hex(),
-                name: item.name.clone(),
-                categories: item.categories.clone(),
-                shop_ids: item.shop_ids.iter().map(|id| id.to_hex()).collect(),
-                checked: li.checked,
-                recurring: li.recurring,
-                quantity: li.quantity.clone(),
-                position: li.position,
-                added_at: li.added_at.to_rfc3339(),
-            })
+            Some(list_item_response(li, item, user.id, &names))
         })
         .collect();
 
-    let users_coll = state.db.collection::<User>("users");
-    let shared_with = resolve_usernames(&users_coll, &list.shared_with).await;
+    let shared_with = list
+        .shared_with
+        .iter()
+        .filter_map(|id| names.get(id).cloned())
+        .collect();
 
     Ok(Json(ShoppingListResponse {
         id: list.id.to_hex(),
@@ -1114,14 +1179,8 @@ pub async fn add_list_item(
     let list_id = ObjectId::parse_str(&id)
         .map_err(|_| AppError::BadRequest("Invalid list ID".to_string()))?;
 
-    // Verify list access (owner or shared_with)
+    let list = accessible_list(&state, list_id, user.id).await?;
     let lists_coll = state.db.collection::<ShoppingList>("shopping_lists");
-    let mut filter = list_access_filter(user.id);
-    filter.insert("_id", list_id);
-    lists_coll
-        .find_one(filter)
-        .await?
-        .ok_or_else(|| AppError::NotFound("List".to_string()))?;
 
     let items_coll = state.db.collection::<ShoppingItem>("shopping_items");
 
@@ -1150,6 +1209,7 @@ pub async fn add_list_item(
         // Find or create
         match items_coll
             .find_one(doc! { "owner_id": user.id, "name": &name })
+            .collation(ignore_case())
             .await?
         {
             Some(existing) => existing,
@@ -1180,6 +1240,49 @@ pub async fn add_list_item(
     let list_items_coll = state
         .db
         .collection::<ShoppingListItem>("shopping_list_items");
+
+    // Another member may have the same thing in their own catalogue.
+    let mut same_name: Vec<ObjectId> = Vec::new();
+    let members: Vec<ObjectId> = list_members(&list).collect();
+    let mut cursor = items_coll
+        .find(doc! { "owner_id": { "$in": members }, "name": &catalogue_item.name })
+        .collation(ignore_case())
+        .await?;
+    while cursor.advance().await? {
+        let item: ShoppingItem = cursor.deserialize_current()?;
+        same_name.push(item.id);
+    }
+    let existing = list_items_coll
+        .find_one(doc! { "list_id": list_id, "item_id": { "$in": same_name } })
+        .await?;
+    if let Some(mut entry) = existing {
+        if !entry.checked {
+            return Err(AppError::BadRequest(
+                "Item is already in this list".to_string(),
+            ));
+        }
+        // Bought before and needed again.
+        let mut update = doc! { "checked": false };
+        entry.checked = false;
+        if let Some(quantity) = body.quantity {
+            update.insert("quantity", &quantity);
+            entry.quantity = Some(quantity);
+        }
+        list_items_coll
+            .update_one(doc! { "_id": entry.id }, doc! { "$set": update })
+            .await?;
+        notify_list(&state, &list).await;
+
+        let item = items_coll
+            .find_one(doc! { "_id": entry.item_id })
+            .await?
+            .ok_or_else(|| AppError::NotFound("Item".to_string()))?;
+        let names = usernames(&state, [item.owner_id]).await?;
+        return Ok((
+            StatusCode::OK,
+            Json(list_item_response(&entry, &item, user.id, &names)),
+        ));
+    }
 
     // Determine position: max position + 1.0
     let max_position = {
@@ -1221,24 +1324,16 @@ pub async fn add_list_item(
                 )
                 .await?;
 
+            notify_list(&state, &list).await;
+
             Ok((
                 StatusCode::CREATED,
-                Json(ShoppingListItemResponse {
-                    id: li.id.to_hex(),
-                    item_id: catalogue_item.id.to_hex(),
-                    name: catalogue_item.name,
-                    categories: catalogue_item.categories,
-                    shop_ids: catalogue_item
-                        .shop_ids
-                        .iter()
-                        .map(|id| id.to_hex())
-                        .collect(),
-                    checked: false,
-                    recurring: li.recurring,
-                    quantity: li.quantity,
-                    position: li.position,
-                    added_at: li.added_at.to_rfc3339(),
-                }),
+                Json(list_item_response(
+                    &li,
+                    &catalogue_item,
+                    user.id,
+                    &HashMap::new(),
+                )),
             ))
         }
         Err(e) => {
@@ -1267,14 +1362,7 @@ pub async fn patch_list_item(
     let li_id = ObjectId::parse_str(&item_id)
         .map_err(|_| AppError::BadRequest("Invalid list item ID".to_string()))?;
 
-    // Verify list access
-    let lists_coll = state.db.collection::<ShoppingList>("shopping_lists");
-    let mut filter = list_access_filter(user.id);
-    filter.insert("_id", list_id);
-    lists_coll
-        .find_one(filter)
-        .await?
-        .ok_or_else(|| AppError::NotFound("List".to_string()))?;
+    let list = accessible_list(&state, list_id, user.id).await?;
 
     let coll = state
         .db
@@ -1285,7 +1373,12 @@ pub async fn patch_list_item(
         update.insert("checked", checked);
     }
     if let Some(ref quantity) = body.quantity {
-        update.insert("quantity", quantity);
+        let quantity = quantity.trim();
+        if quantity.is_empty() {
+            update.insert("quantity", bson::Bson::Null);
+        } else {
+            update.insert("quantity", quantity);
+        }
     }
     if let Some(recurring) = body.recurring {
         update.insert("recurring", recurring);
@@ -1306,6 +1399,8 @@ pub async fn patch_list_item(
         return Err(AppError::NotFound("List item".to_string()));
     }
 
+    notify_list(&state, &list).await;
+
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1322,14 +1417,7 @@ pub async fn remove_list_item(
     let li_id = ObjectId::parse_str(&item_id)
         .map_err(|_| AppError::BadRequest("Invalid list item ID".to_string()))?;
 
-    // Verify list access
-    let lists_coll = state.db.collection::<ShoppingList>("shopping_lists");
-    let mut filter = list_access_filter(user.id);
-    filter.insert("_id", list_id);
-    lists_coll
-        .find_one(filter)
-        .await?
-        .ok_or_else(|| AppError::NotFound("List".to_string()))?;
+    let list = accessible_list(&state, list_id, user.id).await?;
 
     let coll = state
         .db
@@ -1341,6 +1429,8 @@ pub async fn remove_list_item(
     if result.deleted_count == 0 {
         return Err(AppError::NotFound("List item".to_string()));
     }
+
+    notify_list(&state, &list).await;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1359,14 +1449,7 @@ pub async fn update_item_position(
     let li_id = ObjectId::parse_str(&item_id)
         .map_err(|_| AppError::BadRequest("Invalid list item ID".to_string()))?;
 
-    // Verify list access
-    let lists_coll = state.db.collection::<ShoppingList>("shopping_lists");
-    let mut filter = list_access_filter(user.id);
-    filter.insert("_id", list_id);
-    lists_coll
-        .find_one(filter)
-        .await?
-        .ok_or_else(|| AppError::NotFound("List".to_string()))?;
+    let list = accessible_list(&state, list_id, user.id).await?;
 
     let coll = state
         .db
@@ -1382,6 +1465,8 @@ pub async fn update_item_position(
         return Err(AppError::NotFound("List item".to_string()));
     }
 
+    notify_list(&state, &list).await;
+
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1396,20 +1481,15 @@ pub async fn remove_purchased(
     let list_id = ObjectId::parse_str(&id)
         .map_err(|_| AppError::BadRequest("Invalid list ID".to_string()))?;
 
-    // Verify list access
-    let lists_coll = state.db.collection::<ShoppingList>("shopping_lists");
-    let mut filter = list_access_filter(user.id);
-    filter.insert("_id", list_id);
-    lists_coll
-        .find_one(filter)
-        .await?
-        .ok_or_else(|| AppError::NotFound("List".to_string()))?;
+    let list = accessible_list(&state, list_id, user.id).await?;
 
     let coll = state
         .db
         .collection::<ShoppingListItem>("shopping_list_items");
     coll.delete_many(doc! { "list_id": list_id, "checked": true, "recurring": false })
         .await?;
+
+    notify_list(&state, &list).await;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1426,24 +1506,25 @@ fn is_duplicate_key(e: &mongodb::error::Error) -> bool {
     }
 }
 
-async fn resolve_usernames(
-    users_coll: &mongodb::Collection<User>,
-    user_ids: &[ObjectId],
-) -> Vec<String> {
-    if user_ids.is_empty() {
-        return Vec::new();
+fn duplicate_or(e: mongodb::error::Error, message: &str) -> AppError {
+    if is_duplicate_key(&e) {
+        AppError::Conflict(message.to_string())
+    } else {
+        AppError::Database(e)
     }
-    let bson_ids: Vec<bson::Bson> = user_ids
-        .iter()
-        .map(|id| bson::Bson::ObjectId(*id))
-        .collect();
-    let mut usernames = Vec::new();
-    if let Ok(mut cursor) = users_coll.find(doc! { "_id": { "$in": &bson_ids } }).await {
-        while cursor.advance().await.unwrap_or(false) {
-            if let Ok(user) = cursor.deserialize_current() {
-                usernames.push(user.username.clone());
-            }
-        }
+}
+
+async fn usernames(
+    state: &AppState,
+    user_ids: impl IntoIterator<Item = ObjectId>,
+) -> Result<HashMap<ObjectId, String>> {
+    let ids: Vec<ObjectId> = user_ids.into_iter().collect();
+    let mut names = HashMap::new();
+    let users = state.db.collection::<User>("users");
+    let mut cursor = users.find(doc! { "_id": { "$in": ids } }).await?;
+    while cursor.advance().await? {
+        let user: User = cursor.deserialize_current()?;
+        names.insert(user.id, user.username);
     }
-    usernames
+    Ok(names)
 }

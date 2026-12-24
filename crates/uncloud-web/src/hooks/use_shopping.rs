@@ -22,7 +22,7 @@ pub async fn list_categories() -> Result<Vec<CategoryResponse>, String> {
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err("Failed to load categories".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -43,7 +43,7 @@ pub async fn create_category(name: &str) -> Result<CategoryResponse, String> {
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err("Failed to create category".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -56,7 +56,7 @@ pub async fn delete_category(id: &str) -> Result<(), String> {
     if response.ok() || response.status() == 204 {
         Ok(())
     } else {
-        Err("Failed to delete category".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -76,10 +76,8 @@ pub async fn rename_category(id: &str, name: &str) -> Result<CategoryResponse, S
             .json::<CategoryResponse>()
             .await
             .map_err(|e| e.to_string())
-    } else if response.status() == 409 {
-        Err("A category with this name already exists".to_string())
     } else {
-        Err("Failed to rename category".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -95,7 +93,7 @@ pub async fn update_category_position(id: &str, position: f64) -> Result<(), Str
     if response.ok() || response.status() == 204 {
         Ok(())
     } else {
-        Err("Failed to update category position".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -113,7 +111,7 @@ pub async fn list_shops() -> Result<Vec<ShopResponse>, String> {
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err("Failed to load shops".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -131,7 +129,7 @@ pub async fn create_shop(req: CreateShopRequest) -> Result<ShopResponse, String>
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err("Failed to create shop".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -149,7 +147,7 @@ pub async fn update_shop(id: &str, req: UpdateShopRequest) -> Result<ShopRespons
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err("Failed to update shop".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -162,7 +160,7 @@ pub async fn delete_shop(id: &str) -> Result<(), String> {
     if response.ok() || response.status() == 204 {
         Ok(())
     } else {
-        Err("Failed to delete shop".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -180,7 +178,7 @@ pub async fn list_items() -> Result<Vec<ShoppingItemResponse>, String> {
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err("Failed to load items".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -201,7 +199,7 @@ pub async fn update_item(
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err("Failed to update item".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -219,7 +217,7 @@ pub async fn list_lists() -> Result<Vec<ShoppingListSummary>, String> {
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err("Failed to load lists".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -239,10 +237,8 @@ pub async fn create_list(name: &str) -> Result<ShoppingListSummary, String> {
             .json::<ShoppingListSummary>()
             .await
             .map_err(|e| e.to_string())
-    } else if response.status() == 409 {
-        Err("CONFLICT".to_string())
     } else {
-        Err("Failed to create list".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -263,7 +259,7 @@ pub async fn rename_list(id: &str, name: &str) -> Result<ShoppingListSummary, St
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err("Failed to rename list".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -276,7 +272,7 @@ pub async fn delete_list(id: &str) -> Result<(), String> {
     if response.ok() || response.status() == 204 {
         Ok(())
     } else {
-        Err("Failed to delete list".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -294,7 +290,7 @@ pub async fn get_list(list_id: &str) -> Result<ShoppingListResponse, String> {
     } else if response.status() == 404 {
         Err("List not found".to_string())
     } else {
-        Err("Failed to load list".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -319,7 +315,7 @@ pub async fn share_list(list_id: &str, username: &str) -> Result<ShoppingListSum
     } else if response.status() == 404 {
         Err("User not found".to_string())
     } else {
-        Err("Failed to share list".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -332,7 +328,7 @@ pub async fn unshare_list(list_id: &str, user_id: &str) -> Result<(), String> {
     if response.ok() || response.status() == 204 {
         Ok(())
     } else {
-        Err("Failed to unshare list".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -357,7 +353,7 @@ pub async fn add_list_item(
     } else if response.status() == 400 {
         Err("Item is already in this list".to_string())
     } else {
-        Err("Failed to add item".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -376,7 +372,7 @@ pub async fn patch_list_item(
     if response.ok() || response.status() == 204 {
         Ok(())
     } else {
-        Err("Failed to update item".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -389,7 +385,7 @@ pub async fn remove_list_item(list_id: &str, item_id: &str) -> Result<(), String
     if response.ok() || response.status() == 204 {
         Ok(())
     } else {
-        Err("Failed to remove item".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -412,7 +408,7 @@ pub async fn update_item_position(
     if response.ok() || response.status() == 204 {
         Ok(())
     } else {
-        Err("Failed to update position".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -425,7 +421,7 @@ pub async fn remove_purchased(list_id: &str) -> Result<(), String> {
     if response.ok() || response.status() == 204 {
         Ok(())
     } else {
-        Err("Failed to remove purchased items".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -447,7 +443,7 @@ pub async fn list_user_entries() -> Result<Vec<UserNameEntry>, String> {
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err("Failed to load users".to_string())
+        Err(api::error_text(response).await)
     }
 }
 

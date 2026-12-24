@@ -69,6 +69,9 @@ pub struct ShoppingListSummary {
     pub item_count: usize,
     pub checked_count: usize,
     pub shared_with: Vec<String>,
+    /// Name of the owner when the list belongs to somebody else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_by: Option<String>,
     pub created_at: String,
 }
 
@@ -109,6 +112,10 @@ pub struct ShoppingListItemResponse {
     pub quantity: Option<String>,
     pub position: f64,
     pub added_at: String,
+    /// Set when the item is in another member's catalogue. Only they can
+    /// change its name, categories and shops.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added_by: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -125,6 +132,7 @@ pub struct AddShoppingListItemRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PatchShoppingListItemRequest {
     pub checked: Option<bool>,
+    /// An empty string removes the quantity.
     pub quantity: Option<String>,
     pub recurring: Option<bool>,
 }

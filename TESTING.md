@@ -173,6 +173,14 @@ Checks that credentials end when they should and reach no further than intended:
 
 Opens share links as an anonymous visitor: file view and download, password protection (including that one share's grant does not open another), folder browsing without access to anything outside the shared folder, the download limit under parallel requests, and links to trashed or unshared items.
 
+### Tasks (`tests/tasks.rs`)
+
+Two users in one project: who may edit, comment and manage members, what happens to the tasks of a removed member, references to sections, parents and assignees of other projects, repeat rules (validation, removal, overdue tasks, the caller's date), and which events reach whom.
+
+### Shopping (`tests/shopping.rs`)
+
+Shared lists from both sides (who owns what, leaving, live events), duplicate names, adding a bought item again, quantities, and category or shop changes reaching items and shops.
+
 ### Native sign-in (`tests/device_sign_in.rs`)
 
 Drives `Client::sign_in` against a real server with an in-memory credential store: a TOTP account syncs and survives the end of its session, a stored password is traded for a credential that still works after TOTP is enabled, a revoked credential or a password alone asks for a new sign-in, an outage or a locked keyring keeps the credential, and a session renewed by somebody else is picked up instead of renewed twice.

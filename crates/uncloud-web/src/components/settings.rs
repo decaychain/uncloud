@@ -2,6 +2,8 @@ use dioxus::prelude::*;
 use gloo_storage::{LocalStorage, Storage};
 
 use crate::components::dashboard::{all_tile_ids, default_tile_ids, tile_label};
+use crate::components::confirm_dialog::ConfirmDialog;
+use crate::hooks::api;
 use crate::hooks::clipboard;
 use crate::hooks::tauri::{self, SyncLogRow, SyncPhase, SyncState, TauriListener};
 use crate::hooks::use_auth;
@@ -11,6 +13,7 @@ use crate::hooks::use_s3;
 use crate::hooks::use_search;
 use crate::hooks::use_storages;
 use crate::hooks::use_subsonic;
+use crate::local_time;
 use crate::state::{AuthState, FontScale, RescanState, ThemeState};
 use uncloud_common::{
     CreateInviteRequest, SubsonicCredentialResponse, UpdateFeaturesRequest,
@@ -123,7 +126,6 @@ fn AppearanceSection() -> Element {
                     }
                     select {
                         class: "select select-bordered select-sm w-40 shrink-0",
-                        value: "{font_scale.as_str()}",
                         onchange: move |evt| {
                             if let Some(s) = FontScale::from_str(&evt.value()) {
                                 theme_state.write().font_scale = s;
@@ -163,6 +165,13 @@ fn DashboardTilesSection() -> Element {
             configured
         }
     };
+
+    // Saving an empty list means "the defaults", so the last visible tile cannot
+    // be turned off.
+    let visible = enabled
+        .iter()
+        .filter(|id| tile_feature_id(id).map_or(true, |f| auth_state().feature_enabled(f)))
+        .count();
 
     let save = move |next: Vec<String>| {
         spawn(async move {
@@ -206,6 +215,7 @@ fn DashboardTilesSection() -> Element {
                             let disabled_for_feature = tile_feature_id(id)
                                 .map(|feature| !auth_state().feature_enabled(feature))
                                 .unwrap_or(false);
+                            let is_last = is_on && !disabled_for_feature && visible == 1;
                             let enabled_now = enabled.clone();
                             let save = save.clone();
                             rsx! {
@@ -219,7 +229,8 @@ fn DashboardTilesSection() -> Element {
                                         r#type: "checkbox",
                                         class: "checkbox checkbox-sm",
                                         checked: is_on,
-                                        disabled: disabled_for_feature || saving(),
+                                        disabled: disabled_for_feature || is_last || saving(),
+                                        title: if is_last { "At least one tile stays on" },
                                         onchange: move |_| {
                                             // Toggle: preserve current order; append on turn-on, remove on turn-off.
                                             let mut next: Vec<String> = enabled_now
@@ -395,6 +406,8 @@ fn S3AccessKeysSection() -> Element {
     let mut created_secret = use_signal(|| None::<use_s3::CreateS3CredentialResponse>);
     let mut copied = use_signal(|| false);
 
+    let mut revoke_target: Signal<Option<(String, String)>> = use_signal(|| None);
+
     // Load credentials on mount
     use_effect(move || {
         spawn(async move {
@@ -418,6 +431,7 @@ fn S3AccessKeysSection() -> Element {
             match use_s3::create_credential(&label).await {
                 Ok(resp) => {
                     created_secret.set(Some(resp));
+                    copied.set(false);
                     new_label.set(String::new());
                     show_create.set(false);
                     // Refresh list
@@ -512,7 +526,7 @@ fn S3AccessKeysSection() -> Element {
                             tbody {
                                 for cred in credentials() {
                                     {
-                                        let cred_id = cred.id.clone();
+                                        let target = (cred.id.clone(), cred.label.clone());
                                         rsx! {
                                             tr {
                                                 td { class: "font-medium", "{cred.label}" }
@@ -524,14 +538,7 @@ fn S3AccessKeysSection() -> Element {
                                                     button {
                                                         class: "btn btn-ghost btn-xs text-error",
                                                         onclick: move |_| {
-                                                            let id = cred_id.clone();
-                                                            spawn(async move {
-                                                                if use_s3::delete_credential(&id).await.is_ok() {
-                                                                    if let Ok(creds) = use_s3::list_credentials().await {
-                                                                        credentials.set(creds);
-                                                                    }
-                                                                }
-                                                            });
+                                                            revoke_target.set(Some(target.clone()));
                                                         },
                                                         "Revoke"
                                                     }
@@ -585,6 +592,26 @@ fn S3AccessKeysSection() -> Element {
                 }
             }
         }
+
+        if let Some((id, name)) = revoke_target() {
+            ConfirmDialog {
+                title: "Revoke access key?",
+                text: format!("Programs that use the key \"{name}\" will lose access at once."),
+                confirm: "Revoke",
+                on_confirm: move |_| {
+                    let id = id.clone();
+                    spawn(async move {
+                        if let Err(e) = use_s3::delete_credential(&id).await {
+                            error.set(Some(e));
+                            return;
+                        }
+                        error.set(None);
+                        credentials.write().retain(|c| c.id != id);
+                    });
+                },
+                on_close: move |_| revoke_target.set(None),
+            }
+        }
     }
 }
 
@@ -614,6 +641,14 @@ fn SubsonicAppPasswordsSection() -> Element {
             loading.set(false);
         });
     });
+
+    let mut revoke_target: Signal<Option<(String, String)>> = use_signal(|| None);
+    let auth_state = use_context::<Signal<AuthState>>();
+    let username = auth_state()
+        .user
+        .as_ref()
+        .map(|u| u.username.clone())
+        .unwrap_or_default();
 
     let refresh = use_callback(move |()| {
         spawn(async move {
@@ -665,7 +700,7 @@ fn SubsonicAppPasswordsSection() -> Element {
                             div { class: "bg-base-300 text-base-content rounded p-3 font-mono text-xs space-y-1",
                                 div { class: "flex gap-2",
                                     span { class: "font-semibold w-32 shrink-0", "Username:" }
-                                    span { "Your Uncloud username" }
+                                    span { "{username}" }
                                 }
                                 div { class: "flex gap-2",
                                     span { class: "font-semibold w-32 shrink-0", "Password:" }
@@ -721,8 +756,7 @@ fn SubsonicAppPasswordsSection() -> Element {
                             tbody {
                                 for credential in credentials() {
                                     {
-                                        let credential_id = credential.id.clone();
-                                        let refresh = refresh.clone();
+                                        let target = (credential.id.clone(), credential.label.clone());
                                         rsx! {
                                             tr {
                                                 td { class: "font-medium", "{credential.label}" }
@@ -741,15 +775,7 @@ fn SubsonicAppPasswordsSection() -> Element {
                                                     button {
                                                         class: "btn btn-ghost btn-xs text-error",
                                                         onclick: move |_| {
-                                                            let id = credential_id.clone();
-                                                            let refresh = refresh.clone();
-                                                            spawn(async move {
-                                                                if let Err(e) = use_subsonic::delete_credential(&id).await {
-                                                                    error.set(Some(e));
-                                                                    return;
-                                                                }
-                                                                refresh.call(());
-                                                            });
+                                                            revoke_target.set(Some(target.clone()));
                                                         },
                                                         "Revoke"
                                                     }
@@ -802,6 +828,26 @@ fn SubsonicAppPasswordsSection() -> Element {
                 }
             }
         }
+
+        if let Some((id, name)) = revoke_target() {
+            ConfirmDialog {
+                title: "Revoke app password?",
+                text: format!("Music apps that use the password \"{name}\" will lose access at once."),
+                confirm: "Revoke",
+                on_confirm: move |_| {
+                    let id = id.clone();
+                    spawn(async move {
+                        if let Err(e) = use_subsonic::delete_credential(&id).await {
+                            error.set(Some(e));
+                            return;
+                        }
+                        error.set(None);
+                        credentials.write().retain(|c| c.id != id);
+                    });
+                },
+                on_close: move |_| revoke_target.set(None),
+            }
+        }
     }
 }
 
@@ -832,6 +878,7 @@ pub fn ConnectedAppsSection() -> Element {
         refresh.call(());
     });
 
+    let mut revoke_target: Signal<Option<(String, String)>> = use_signal(|| None);
     let revoke = move |client_id: String| {
         spawn(async move {
             if let Err(e) = use_oauth::revoke_connected_app(&client_id).await {
@@ -880,14 +927,13 @@ pub fn ConnectedAppsSection() -> Element {
                                         div { class: "text-xs text-base-content/50", "{app.client_id}" }
                                     }
                                     td { class: "text-xs", "{app.scopes.join(\", \")}" }
-                                    td { class: "text-xs", "{app.last_issued_at}" }
+                                    td { class: "text-xs", {local_time::date_time(&app.last_issued_at)} }
                                     td {
                                         button {
                                             class: "btn btn-ghost btn-xs text-error",
                                             onclick: {
-                                                let id = app.client_id.clone();
-                                                let revoke = revoke.clone();
-                                                move |_| revoke(id.clone())
+                                                let target = (app.client_id.clone(), app.client_name.clone());
+                                                move |_| revoke_target.set(Some(target.clone()))
                                             },
                                             "Revoke"
                                         }
@@ -897,6 +943,19 @@ pub fn ConnectedAppsSection() -> Element {
                         }
                     }
                 }
+            }
+        }
+
+        if let Some((id, name)) = revoke_target() {
+            ConfirmDialog {
+                title: "Revoke access?",
+                text: format!("\"{name}\" will lose access to your account until you connect it again."),
+                confirm: "Revoke",
+                on_confirm: move |_| {
+                    let id = id.clone();
+                    revoke(id);
+                },
+                on_close: move |_| revoke_target.set(None),
             }
         }
     }
@@ -1940,6 +1999,10 @@ fn TotpSection() -> Element {
 // Invite Management section (admin only)
 // ---------------------------------------------------------------------------
 
+fn is_past(value: &str) -> bool {
+    chrono::DateTime::parse_from_rfc3339(value).is_ok_and(|time| time < chrono::Utc::now())
+}
+
 #[component]
 fn InviteManagementSection() -> Element {
     let mut invites = use_signal(Vec::<uncloud_common::InviteResponse>::new);
@@ -1984,11 +2047,9 @@ fn InviteManagementSection() -> Element {
             };
             match use_auth::create_invite(req).await {
                 Ok(invite) => {
-                    let base = web_sys::window()
-                        .and_then(|w| w.location().origin().ok())
-                        .unwrap_or_default();
-                    let link = format!("{}/invite/{}", base, invite.token);
+                    let link = api::page_url(&format!("/invite/{}", invite.token));
                     created_link.set(Some(link));
+                    copied.set(false);
                     invite_comment.set(String::new());
                     invite_role.set("user".to_string());
                     show_create.set(false);
@@ -2067,6 +2128,8 @@ fn InviteManagementSection() -> Element {
                                     {
                                         let inv_id = invite.id.clone();
                                         let used = invite.used;
+                                        let expired = invite.expires_at.as_deref().is_some_and(is_past);
+                                        let expires = invite.expires_at.as_deref().map(local_time::date_time);
                                         rsx! {
                                             tr {
                                                 td { class: "text-sm",
@@ -2091,12 +2154,17 @@ fn InviteManagementSection() -> Element {
                                                                 }
                                                             }
                                                         }
+                                                    } else if expired {
+                                                        span { class: "badge badge-ghost badge-sm", "Expired" }
                                                     } else {
                                                         span { class: "badge badge-success badge-sm", "Active" }
-                                                    }
-                                                }
-                                                td { class: "text-xs text-base-content/60",
-                                                    {invite.created_at.split('T').next().unwrap_or(&invite.created_at)}
+                                                        if let Some(until) = expires {
+                                                            div { class: "text-xs text-base-content/60", "until {until}" }
+                                                        }
+                                                        }
+                                                        }
+                                                        td { class: "text-xs text-base-content/60",
+                                                            {invite.created_at.split('T').next().unwrap_or(&invite.created_at)}
                                                 }
                                                 td {
                                                     button {
@@ -2104,14 +2172,16 @@ fn InviteManagementSection() -> Element {
                                                         onclick: move |_| {
                                                             let id = inv_id.clone();
                                                             spawn(async move {
-                                                                if use_auth::delete_invite(&id).await.is_ok() {
-                                                                    if let Ok(list) = use_auth::list_invites().await {
-                                                                        invites.set(list);
+                                                                match use_auth::delete_invite(&id).await {
+                                                                    Ok(()) => {
+                                                                        error.set(None);
+                                                                        invites.write().retain(|i| i.id != id);
                                                                     }
+                                                                    Err(e) => error.set(Some(e)),
                                                                 }
                                                             });
                                                         },
-                                                        if used { "Delete" } else { "Revoke" }
+                                                        if used || expired { "Delete" } else { "Revoke" }
                                                     }
                                                 }
                                             }
@@ -2146,10 +2216,9 @@ fn InviteManagementSection() -> Element {
                                 }
                                 select {
                                     class: "select select-bordered select-sm",
-                                    value: "{invite_role()}",
                                     onchange: move |evt| invite_role.set(evt.value()),
-                                    option { value: "user", "User" }
-                                    option { value: "admin", "Admin" }
+                                    option { value: "user", selected: invite_role() == "user", "User" }
+                                    option { value: "admin", selected: invite_role() == "admin", "Admin" }
                                 }
                             }
                         }
@@ -2325,10 +2394,9 @@ fn CreateUserSection(on_created: EventHandler) -> Element {
                             }
                             select {
                                 class: "select select-bordered select-sm",
-                                value: "{role()}",
                                 onchange: move |evt| role.set(evt.value()),
-                                option { value: "user", "User" }
-                                option { value: "admin", "Admin" }
+                                option { value: "user", selected: role() == "user", "User" }
+                                option { value: "admin", selected: role() == "admin", "Admin" }
                             }
                         }
                     }
@@ -2358,6 +2426,15 @@ fn CreateUserSection(on_created: EventHandler) -> Element {
 // ---------------------------------------------------------------------------
 // User Management section (admin only)
 // ---------------------------------------------------------------------------
+
+#[derive(Clone, PartialEq)]
+enum UserAction {
+    Approve,
+    Disable,
+    Enable,
+    SetRole(UserRole),
+    ResetTotp,
+}
 
 #[component]
 fn UserManagementSection() -> Element {
@@ -2392,6 +2469,27 @@ fn UserManagementSection() -> Element {
         });
     });
 
+    // A change the administrator still has to confirm, with the user's name.
+    let mut confirm_target: Signal<Option<(String, String, UserAction)>> = use_signal(|| None);
+    let act = use_callback(move |(id, action): (String, UserAction)| {
+        action_loading.set(Some(id.clone()));
+        error.set(None);
+        spawn(async move {
+            let result = match action {
+                UserAction::Approve => use_auth::approve_user(&id).await,
+                UserAction::Disable => use_auth::disable_user(&id).await,
+                UserAction::Enable => use_auth::enable_user(&id).await,
+                UserAction::SetRole(role) => use_auth::change_user_role(&id, role).await,
+                UserAction::ResetTotp => use_auth::reset_user_totp(&id).await,
+            };
+            if let Err(e) = result {
+                error.set(Some(e));
+            }
+            action_loading.set(None);
+            refresh_users();
+        });
+    });
+
     let auth_state = use_context::<Signal<AuthState>>();
     let current_user_id = auth_state()
         .user
@@ -2415,15 +2513,15 @@ fn UserManagementSection() -> Element {
                 } else if users().is_empty() {
                     p { class: "text-base-content/50 text-sm py-2", "No users found." }
                 } else {
-                    div { class: "overflow-x-auto",
-                        table { class: "table w-full",
+                    div {
+                        table { class: "table w-full max-sm:[&_:is(td,th)]:px-1.5",
                             thead {
                                 tr {
                                     th { "Username" }
-                                    th { "Email" }
+                                    th { class: "hidden md:table-cell", "Email" }
                                     th { "Role" }
                                     th { "Status" }
-                                    th { "2FA" }
+                                    th { class: "hidden sm:table-cell", "2FA" }
                                     th { class: "w-10" }
                                 }
                             }
@@ -2439,6 +2537,8 @@ fn UserManagementSection() -> Element {
                                         let uid_role = uid.clone();
                                         let uid_pw = uid.clone();
                                         let username_pw = user.username.clone();
+                                        let username_role = user.username.clone();
+                                        let username_totp = user.username.clone();
                                         let is_self = uid == current_user_id;
                                         let is_acting = action_loading() == Some(uid.clone());
                                         let new_role = match user.role {
@@ -2454,8 +2554,13 @@ fn UserManagementSection() -> Element {
                                             || user.totp_enabled;
                                         rsx! {
                                             tr {
-                                                td { class: "font-medium", "{user.username}" }
-                                                td { class: "text-base-content/70",
+                                                td { class: "font-medium break-all",
+                                                    "{user.username}"
+                                                    if let Some(email) = &user.email {
+                                                        div { class: "md:hidden text-xs font-normal text-base-content/60", "{email}" }
+                                                    }
+                                                }
+                                                td { class: "hidden md:table-cell text-base-content/70 break-all",
                                                     {user.email.as_deref().unwrap_or("—")}
                                                 }
                                                 td {
@@ -2475,8 +2580,8 @@ fn UserManagementSection() -> Element {
                                                         }
                                                     }
                                                 }
-                                                td {
-                                                    if user.totp_enabled {
+                                                td { class: "hidden sm:table-cell",
+                                                if user.totp_enabled {
                                                         span { class: "text-success text-sm", "Enabled" }
                                                     } else {
                                                         span { class: "text-base-content/40 text-sm", "Off" }
@@ -2501,13 +2606,7 @@ fn UserManagementSection() -> Element {
                                                                     li {
                                                                         a {
                                                                             onclick: move |_| {
-                                                                                let id = uid_approve.clone();
-                                                                                action_loading.set(Some(id.clone()));
-                                                                                spawn(async move {
-                                                                                    let _ = use_auth::approve_user(&id).await;
-                                                                                    action_loading.set(None);
-                                                                                    refresh_users();
-                                                                                });
+                                                                                act.call((uid_approve.clone(), UserAction::Approve));
                                                                             },
                                                                             "Approve"
                                                                         }
@@ -2517,13 +2616,7 @@ fn UserManagementSection() -> Element {
                                                                     li {
                                                                         a {
                                                                             onclick: move |_| {
-                                                                                let id = uid_disable.clone();
-                                                                                action_loading.set(Some(id.clone()));
-                                                                                spawn(async move {
-                                                                                    let _ = use_auth::disable_user(&id).await;
-                                                                                    action_loading.set(None);
-                                                                                    refresh_users();
-                                                                                });
+                                                                                act.call((uid_disable.clone(), UserAction::Disable));
                                                                             },
                                                                             "Disable"
                                                                         }
@@ -2533,13 +2626,7 @@ fn UserManagementSection() -> Element {
                                                                     li {
                                                                         a {
                                                                             onclick: move |_| {
-                                                                                let id = uid_enable.clone();
-                                                                                action_loading.set(Some(id.clone()));
-                                                                                spawn(async move {
-                                                                                    let _ = use_auth::enable_user(&id).await;
-                                                                                    action_loading.set(None);
-                                                                                    refresh_users();
-                                                                                });
+                                                                                act.call((uid_enable.clone(), UserAction::Enable));
                                                                             },
                                                                             "Enable"
                                                                         }
@@ -2549,13 +2636,7 @@ fn UserManagementSection() -> Element {
                                                                     li {
                                                                         a {
                                                                             onclick: move |_| {
-                                                                                let id = uid_role.clone();
-                                                                                action_loading.set(Some(id.clone()));
-                                                                                spawn(async move {
-                                                                                    let _ = use_auth::change_user_role(&id, new_role).await;
-                                                                                    action_loading.set(None);
-                                                                                    refresh_users();
-                                                                                });
+                                                                                confirm_target.set(Some((uid_role.clone(), username_role.clone(), UserAction::SetRole(new_role.clone()))));
                                                                             },
                                                                             "{role_label}"
                                                                         }
@@ -2585,13 +2666,7 @@ fn UserManagementSection() -> Element {
                                                                     li {
                                                                         a {
                                                                             onclick: move |_| {
-                                                                                let id = uid_totp.clone();
-                                                                                action_loading.set(Some(id.clone()));
-                                                                                spawn(async move {
-                                                                                    let _ = use_auth::reset_user_totp(&id).await;
-                                                                                    action_loading.set(None);
-                                                                                    refresh_users();
-                                                                                });
+                                                                                confirm_target.set(Some((uid_totp.clone(), username_totp.clone(), UserAction::ResetTotp)));
                                                                             },
                                                                             "Reset 2FA"
                                                                         }
@@ -2611,6 +2686,24 @@ fn UserManagementSection() -> Element {
                 }
 
                 CreateUserSection { on_created: move |_| refresh_users() }
+            }
+        }
+
+        if let Some((id, username, action)) = confirm_target() {
+            ConfirmDialog {
+                title: match action {
+                    UserAction::SetRole(UserRole::Admin) => "Make administrator?",
+                    UserAction::SetRole(UserRole::User) => "Remove administrator rights?",
+                    _ => "Reset two-factor sign-in?",
+                },
+                text: match action {
+                    UserAction::SetRole(UserRole::Admin) => format!("{username} will be able to manage all users and settings of this server."),
+                    UserAction::SetRole(UserRole::User) => format!("{username} will no longer be able to manage users and settings."),
+                    _ => format!("{username} will sign in with the password alone until they set up two-factor sign-in again."),
+                },
+                confirm: "Continue",
+                on_confirm: move |_| act.call((id.clone(), action.clone())),
+                on_close: move |_| confirm_target.set(None),
             }
         }
 

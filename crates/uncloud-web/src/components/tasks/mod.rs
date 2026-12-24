@@ -9,12 +9,16 @@ pub mod task_detail;
 use dioxus::prelude::*;
 use gloo_storage::{LocalStorage, Storage};
 use std::collections::HashSet;
-use uncloud_common::{ProjectView, ServerEvent, TaskLabelResponse};
+use uncloud_common::{
+    ProjectPermission, ProjectView, ServerEvent, TaskLabelResponse, TaskProjectResponse,
+    TaskResponse,
+};
 
 pub use schedule_view::ScheduleView;
 
 use crate::hooks::use_events::use_events;
 use crate::hooks::use_tasks;
+use crate::state::AuthState;
 use project_settings::ProjectSettings;
 
 /// Fixed palette for task labels. New labels are constrained to these so the
@@ -176,6 +180,69 @@ pub fn task_matches_label_filter(task_labels: &[String], filter: &HashSet<String
     filter.is_empty() || task_labels.iter().any(|l| filter.contains(l))
 }
 
+/// `tasks` with `moved` at position `index` among the tasks of `in_group`.
+/// An index past the end puts it behind the last of them.
+pub fn with_task_at(
+    tasks: &[TaskResponse],
+    moved: TaskResponse,
+    index: usize,
+    in_group: impl Fn(&TaskResponse) -> bool,
+) -> Vec<TaskResponse> {
+    let mut all: Vec<TaskResponse> = tasks.iter().filter(|t| t.id != moved.id).cloned().collect();
+    let group: Vec<usize> = (0..all.len()).filter(|i| in_group(&all[*i])).collect();
+    let at = group
+        .get(index)
+        .copied()
+        .or_else(|| group.last().map(|last| last + 1))
+        .unwrap_or(all.len());
+    all.insert(at, moved);
+    all
+}
+
+pub fn count_tasks(count: usize) -> String {
+    match count {
+        1 => "1 task".to_string(),
+        _ => format!("{count} tasks"),
+    }
+}
+
+/// Adds a task just created, unless a live update has delivered it already.
+pub fn add_new_task(tasks: &mut Vec<TaskResponse>, task: TaskResponse) {
+    if !tasks.iter().any(|t| t.id == task.id) {
+        tasks.push(task);
+    }
+}
+
+/// `None` when the user does not take part in the project.
+pub fn permission_in(project: &TaskProjectResponse, user_id: &str) -> Option<ProjectPermission> {
+    if project.owner_id == user_id {
+        return Some(ProjectPermission::Admin);
+    }
+    project
+        .members
+        .iter()
+        .find(|m| m.user_id == user_id)
+        .map(|m| m.permission.clone())
+}
+
+#[component]
+pub fn ErrorBanner(error: Signal<Option<String>>) -> Element {
+    let mut error = error;
+    let Some(text) = error() else {
+        return rsx! {};
+    };
+    rsx! {
+        div { class: "alert alert-error text-sm mb-3 py-2",
+            span { class: "flex-1 break-words", "{text}" }
+            button {
+                class: "btn btn-ghost btn-xs",
+                onclick: move |_| error.set(None),
+                "Dismiss"
+            }
+        }
+    }
+}
+
 const LS_VIEW_MODE: &str = "tasks-view-mode";
 
 fn load_view_mode() -> Option<ProjectView> {
@@ -223,7 +290,24 @@ pub fn TasksProjectPage(project_id: String) -> Element {
     let mut project_owner_id = use_signal(String::new);
     let mut project_members: Signal<Vec<uncloud_common::ProjectMemberResponse>> =
         use_signal(Vec::new);
+    let mut permission: Signal<Option<ProjectPermission>> = use_signal(|| None);
     let mut show_settings = use_signal(|| false);
+    let auth_state = use_context::<Signal<AuthState>>();
+    let my_id = move || {
+        auth_state
+            .peek()
+            .user
+            .as_ref()
+            .map(|u| u.id.clone())
+            .unwrap_or_default()
+    };
+    let mut show_project = move |p: TaskProjectResponse| {
+        permission.set(permission_in(&p, &my_id()));
+        project_name.set(p.name);
+        project_color.set(p.color.unwrap_or_else(|| "#3B82F6".to_string()));
+        project_owner_id.set(p.owner_id);
+        project_members.set(p.members);
+    };
 
     // Project label catalogue, lifted here so BoardView, ListView, ProjectSettings,
     // and the TaskDetail mounted under board/list views all share one source of
@@ -242,13 +326,10 @@ pub fn TasksProjectPage(project_id: String) -> Element {
         let pid = pid_sig.read().clone();
         spawn(async move {
             if let Ok(p) = use_tasks::get_project(&pid).await {
-                project_name.set(p.name);
-                project_color.set(p.color.unwrap_or_else(|| "#3B82F6".to_string()));
-                project_owner_id.set(p.owner_id);
-                project_members.set(p.members);
                 if load_view_mode().is_none() {
-                    view_mode.set(p.default_view);
+                    view_mode.set(p.default_view.clone());
                 }
+                show_project(p);
             }
             if let Ok(ls) = use_tasks::list_labels(&pid).await {
                 available_labels.set(ls);
@@ -258,51 +339,68 @@ pub fn TasksProjectPage(project_id: String) -> Element {
         });
     });
 
-    // Live updates: refetch the label catalogue whenever a TaskChanged event
-    // for the current project arrives. Sections / labels / member changes
-    // emit `task_id: None`, so we can't narrow further without losing
-    // events; refetching the small label list on any task change is cheap
-    // and keeps the UI consistent across tabs and devices.
+    // Live updates. Changes to the project itself, its sections, labels and
+    // members come without a task.
     use_events(move |evt| {
-        if let ServerEvent::TaskChanged {
-            project_id: ev_pid, ..
+        let ServerEvent::TaskChanged {
+            project_id: pid,
+            task_id: None,
         } = evt
-        {
-            if ev_pid == *pid_sig.peek() {
-                let pid = ev_pid;
-                spawn(async move {
-                    if let Ok(ls) = use_tasks::list_labels(&pid).await {
-                        available_labels.set(ls);
-                    }
-                });
+        else {
+            return;
+        };
+        spawn(async move {
+            if pid != *pid_sig.peek() {
+                return;
             }
-        }
+            if let Ok(projects) = use_tasks::list_projects().await {
+                match projects.into_iter().find(|p| p.id == pid) {
+                    Some(project) => show_project(project),
+                    // Deleted, or the user was removed from it.
+                    None => {
+                        nav.push(crate::router::Route::Tasks {});
+                        return;
+                    }
+                }
+            }
+            if let Ok(ls) = use_tasks::list_labels(&pid).await {
+                available_labels.set(ls);
+            }
+        });
     });
+
+    let is_admin = permission() == Some(ProjectPermission::Admin);
+    let can_edit = permission() != Some(ProjectPermission::Viewer);
 
     rsx! {
         div { class: "p-4",
             // View toggle header
-            div { class: "flex items-center justify-between mb-4",
-                div { class: "flex items-center gap-2",
-                    h1 { class: "text-2xl font-bold", "{project_name}" }
-                    button {
-                        class: "btn btn-ghost btn-sm btn-circle",
-                        onclick: move |_| show_settings.set(true),
-                        // Gear icon (Lucide settings)
-                        svg {
-                            class: "w-4 h-4",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            width: "24",
-                            height: "24",
-                            view_box: "0 0 24 24",
-                            fill: "none",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            path { d: "M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" }
-                            circle { cx: "12", cy: "12", r: "3" }
+            div { class: "flex flex-wrap items-center justify-between gap-2 mb-4",
+                div { class: "flex items-center gap-2 min-w-0",
+                    h1 { class: "text-2xl font-bold break-words min-w-0", "{project_name}" }
+                    if is_admin {
+                        button {
+                            class: "btn btn-ghost btn-sm btn-circle",
+                            onclick: move |_| show_settings.set(true),
+                            // Gear icon (Lucide settings)
+                            svg {
+                                class: "w-4 h-4",
+                                xmlns: "http://www.w3.org/2000/svg",
+                                width: "24",
+                                height: "24",
+                                view_box: "0 0 24 24",
+                                fill: "none",
+                                stroke: "currentColor",
+                                stroke_width: "2",
+                                stroke_linecap: "round",
+                                stroke_linejoin: "round",
+                                path { d: "M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" }
+                                circle { cx: "12", cy: "12", r: "3" }
+                            }
                         }
+                    }
+                    if !can_edit {
+                        span { class: "badge badge-ghost badge-sm shrink-0", "View only" }
                     }
                 }
                 div { class: "join",
@@ -369,12 +467,14 @@ pub fn TasksProjectPage(project_id: String) -> Element {
                     list_view::ListView {
                         project_id: project_id.clone(),
                         available_labels,
+                        can_edit,
                     }
                 },
                 _ => rsx! {
                     board_view::BoardView {
                         project_id: project_id.clone(),
                         available_labels,
+                        can_edit,
                     }
                 },
             }
@@ -390,13 +490,76 @@ pub fn TasksProjectPage(project_id: String) -> Element {
                 members: project_members.read().clone(),
                 available_labels,
                 on_close: move |_| show_settings.set(false),
-                on_updated: move |new_name: String| {
-                    project_name.set(new_name);
-                },
                 on_deleted: move |_| {
                     nav.push(crate::router::Route::Tasks {});
                 },
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uncloud_common::{TaskPriority, TaskStatus};
+
+    fn task(id: &str, status: TaskStatus) -> TaskResponse {
+        TaskResponse {
+            id: id.to_string(),
+            project_id: String::new(),
+            project_name: None,
+            section_id: None,
+            parent_task_id: None,
+            title: id.to_string(),
+            description: None,
+            status,
+            status_note: None,
+            priority: TaskPriority::Low,
+            assignee_id: None,
+            assignee_username: None,
+            labels: Vec::new(),
+            due_date: None,
+            recurrence_rule: None,
+            position: 0,
+            attachments: Vec::new(),
+            subtask_count: 0,
+            subtask_done_count: 0,
+            comment_count: 0,
+            created_by: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+            completed_at: None,
+            completion_history: Vec::new(),
+        }
+    }
+
+    fn order(tasks: &[TaskResponse]) -> String {
+        tasks.iter().map(|t| t.id.as_str()).collect()
+    }
+
+    #[test]
+    fn tasks_are_placed_within_their_group() {
+        let tasks = [
+            task("a", TaskStatus::Todo),
+            task("b", TaskStatus::Done),
+            task("c", TaskStatus::Todo),
+            task("d", TaskStatus::Done),
+        ];
+        let todo = |t: &TaskResponse| t.status == TaskStatus::Todo;
+        let done = |t: &TaskResponse| t.status == TaskStatus::Done;
+
+        assert_eq!(
+            order(&with_task_at(&tasks, tasks[2].clone(), 0, todo)),
+            "cabd"
+        );
+        assert_eq!(
+            order(&with_task_at(&tasks, tasks[0].clone(), 1, todo)),
+            "bcad"
+        );
+
+        let moved = task("a", TaskStatus::Done);
+        assert_eq!(order(&with_task_at(&tasks, moved.clone(), 1, done)), "bcad");
+        assert_eq!(order(&with_task_at(&tasks, moved.clone(), 9, done)), "bcda");
+        assert_eq!(order(&with_task_at(&tasks, moved, 0, |_| false)), "bcda");
     }
 }

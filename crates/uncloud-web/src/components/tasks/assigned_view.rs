@@ -7,6 +7,7 @@ use crate::hooks::use_events::use_events;
 use crate::hooks::use_tasks;
 
 use super::task_detail::TaskDetail;
+use super::ErrorBanner;
 
 fn priority_dot_class(priority: &TaskPriority) -> &'static str {
     match priority {
@@ -30,6 +31,8 @@ pub fn AssignedView() -> Element {
     let mut loading = use_signal(|| true);
     let mut error: Signal<Option<String>> = use_signal(|| None);
     let mut detail_task_id: Signal<Option<String>> = use_signal(|| None);
+    let mut detail_refresh: Signal<u32> = use_signal(|| 0);
+    let mut action_error: Signal<Option<String>> = use_signal(|| None);
     let detail_labels: Signal<Vec<TaskLabelResponse>> = use_signal(Vec::new);
 
     use_effect(move || {
@@ -45,8 +48,12 @@ pub fn AssignedView() -> Element {
     });
 
     use_events(move |evt| {
-        if matches!(evt, ServerEvent::TaskChanged { .. }) {
+        if let ServerEvent::TaskChanged { task_id, .. } = evt {
             spawn(async move {
+                if task_id.is_some() && task_id == *detail_task_id.peek() {
+                    let next = detail_refresh.peek().wrapping_add(1);
+                    detail_refresh.set(next);
+                }
                 if let Ok(t) = use_tasks::get_assigned_to_me().await {
                     tasks.set(t);
                 }
@@ -90,6 +97,7 @@ pub fn AssignedView() -> Element {
     rsx! {
         div { class: "max-w-3xl mx-auto",
             h2 { class: "text-2xl font-bold mb-4", "Assigned to me" }
+            ErrorBanner { error: action_error }
 
             if ordered.is_empty() {
                 div { class: "text-center py-16 text-base-content/40",
@@ -123,6 +131,8 @@ pub fn AssignedView() -> Element {
                                         checked: is_done,
                                         onclick: move |e| {
                                             e.stop_propagation();
+                                            // The answer decides: a repeating task is open again at once.
+                                            e.prevent_default();
                                             let tid = task_id_check.clone();
                                             let new_s = if is_done {
                                                 TaskStatus::Todo
@@ -130,12 +140,10 @@ pub fn AssignedView() -> Element {
                                                 TaskStatus::Done
                                             };
                                             spawn(async move {
-                                                let req = UpdateTaskStatusRequest {
-                                                    status: new_s,
-                                                    status_note: None,
-                                                };
-                                                let _ =
-                                                    use_tasks::update_task_status(&tid, &req).await;
+                                                let req = UpdateTaskStatusRequest::new(new_s);
+                                                if let Err(e) = use_tasks::update_task_status(&tid, &req).await {
+                                                    action_error.set(Some(e));
+                                                }
                                                 if let Ok(t) =
                                                     use_tasks::get_assigned_to_me().await
                                                 {
@@ -145,19 +153,21 @@ pub fn AssignedView() -> Element {
                                         },
                                     }
                                     span { class: priority_dot_class(&task.priority) }
-                                    span {
-                                        class: if is_done {
-                                            "text-sm flex-1 line-through text-base-content/50"
-                                        } else {
-                                            "text-sm flex-1"
-                                        },
-                                        "{task.title}"
-                                    }
-                                    span { class: "badge badge-sm badge-ghost text-xs",
-                                        {task.project_id.get(..6).unwrap_or(&task.project_id)}
+                                    div { class: "flex-1 min-w-0 flex flex-col items-start gap-1 sm:flex-row sm:items-center sm:justify-between",
+                                        span {
+                                            class: if is_done {
+                                                "text-sm line-through text-base-content/50 break-words"
+                                            } else {
+                                                "text-sm break-words"
+                                            },
+                                            "{task.title}"
+                                        }
+                                        span { class: "badge badge-sm badge-ghost text-xs max-w-full sm:max-w-[40%] shrink-0 truncate block",
+                                            {task.project_name.as_deref().unwrap_or("Project")}
+                                        }
                                     }
                                     if !due_display.is_empty() {
-                                        span { class: "text-xs text-base-content/60", "{due_display}" }
+                                        span { class: "text-xs text-base-content/60 whitespace-nowrap", "{due_display}" }
                                     }
                                 }
                             }
@@ -170,6 +180,7 @@ pub fn AssignedView() -> Element {
         if let Some(tid) = detail_task_id.read().clone() {
             TaskDetail {
                 task_id: tid,
+                refresh_key: detail_refresh(),
                 available_labels: detail_labels,
                 on_close: move |_| {
                     detail_task_id.set(None);

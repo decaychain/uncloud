@@ -16,7 +16,7 @@ pub async fn list_credentials() -> Result<Vec<SubsonicCredentialResponse>, Strin
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err("Failed to list Subsonic app passwords".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -37,7 +37,7 @@ pub async fn create_credential(label: &str) -> Result<CreateSubsonicCredentialRe
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err("Failed to create Subsonic app password".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -50,6 +50,6 @@ pub async fn delete_credential(id: &str) -> Result<(), String> {
     if response.ok() || response.status() == 204 {
         Ok(())
     } else {
-        Err("Failed to revoke Subsonic app password".to_string())
+        Err(api::error_text(response).await)
     }
 }

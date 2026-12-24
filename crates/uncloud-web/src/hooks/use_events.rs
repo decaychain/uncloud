@@ -1,7 +1,7 @@
 use dioxus::prelude::*;
 use dioxus_core::{current_scope_id, Runtime, RuntimeGuard};
 use std::cell::RefCell;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use uncloud_common::ServerEvent;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
@@ -9,11 +9,22 @@ use web_sys::{EventSource, MessageEvent};
 
 use super::api;
 
-/// Owns the JS-side resources tied to one component's SSE subscription.
-/// Closing the EventSource on Drop is critical: when the component unmounts,
-/// the user's handler closure captures Signals from the dropped scope; if
-/// JS keeps firing events into it we panic with `ValueDroppedError`. Closing
-/// the source stops the callbacks; dropping the closure releases its captures.
+type Handler = RefCell<Box<dyn FnMut(ServerEvent)>>;
+
+/// One component's interest in server events.
+struct Subscriber {
+    handler: Handler,
+    runtime: Rc<Runtime>,
+    scope: ScopeId,
+}
+
+impl Drop for Subscriber {
+    fn drop(&mut self) {
+        disconnect_if_unused();
+    }
+}
+
+/// The JS side of the connection. Closing it on drop stops the callbacks.
 struct SseConnection {
     source: EventSource,
     _on_message: Closure<dyn FnMut(MessageEvent)>,
@@ -25,83 +36,96 @@ impl Drop for SseConnection {
     }
 }
 
+thread_local! {
+    static SUBSCRIBERS: RefCell<Vec<Weak<Subscriber>>> = const { RefCell::new(Vec::new()) };
+    static CONNECTION: RefCell<Option<SseConnection>> = const { RefCell::new(None) };
+}
+
+/// Calls `on_event` for every server event while the component is mounted.
+///
+/// All components share one connection. Browsers allow only six per server over
+/// HTTP/1.1, across all tabs, and an event stream occupies one for good.
 pub fn use_events<F>(on_event: F)
 where
     F: FnMut(ServerEvent) + 'static,
 {
-    // use_hook gives us a stable Rc that persists across re-renders.
-    // On every render we replace the inner handler with the latest closure so
-    // captured signals are always current.  This update is safe: render runs
-    // synchronously and SSE callbacks are only dispatched between JS tasks.
-    let handler: Rc<RefCell<Box<dyn FnMut(ServerEvent)>>> = use_hook(|| {
-        Rc::new(RefCell::new(
-            Box::new(|_: ServerEvent| {}) as Box<dyn FnMut(ServerEvent)>
-        ))
+    // The hook owns the only strong reference, so the subscription ends when
+    // the component goes away. A later event must not reach its handler, which
+    // captures signals that no longer exist by then.
+    let subscriber = use_hook(|| {
+        Rc::new(Subscriber {
+            handler: RefCell::new(Box::new(|_: ServerEvent| {})),
+            runtime: Runtime::current(),
+            scope: current_scope_id(),
+        })
     });
 
-    *handler.borrow_mut() = Box::new(on_event);
+    // Replaced on every render, so that captured values are current.
+    *subscriber.handler.borrow_mut() = Box::new(on_event);
 
-    // Capture the runtime + scope of the calling component once. The SSE
-    // callback fires from a JS event handler outside any Dioxus scope, so
-    // any Signal access from the user's `on_event` would otherwise panic
-    // ("called Option::unwrap() on a None value" inside `current_scope_id`).
-    // We push a RuntimeGuard + scope context before invoking the handler.
-    let runtime = Runtime::current();
-    let scope = current_scope_id();
-
-    // The connection lives for the component's lifetime via use_hook — when
-    // the component is unmounted, this Rc drops, which calls SseConnection::Drop
-    // and closes the EventSource so no further callbacks fire.
-    let connection: Rc<RefCell<Option<SseConnection>>> = use_hook(|| Rc::new(RefCell::new(None)));
-
-    // Establish the connection exactly once after mount.
-    use_effect({
-        let connection = connection.clone();
-        let handler = handler.clone();
-        let runtime = runtime.clone();
-        move || {
-            // Only initialize once.
-            if connection.borrow().is_some() {
-                return;
+    use_effect(move || {
+        SUBSCRIBERS.with_borrow_mut(|all| {
+            let this = Rc::downgrade(&subscriber);
+            if !all.iter().any(|other| other.ptr_eq(&this)) {
+                all.push(this);
             }
+        });
+        connect();
+    });
+}
 
-            let mut url = format!("{}/api/events", api::api_base());
-            // EventSource does not support custom headers, so pass the auth token
-            // as a query parameter when one is stored (Tauri / Android mode).
-            if let Some(token) = api::auth_token() {
-                url = format!("{}?token={}", url, token);
-            }
-
-            let source = match EventSource::new(&url) {
-                Ok(s) => s,
-                Err(_) => return,
-            };
-
-            let handler = handler.clone();
-            let runtime = runtime.clone();
-            let on_message = Closure::wrap(Box::new(move |evt: MessageEvent| {
-                let Some(data) = evt.data().as_string() else {
-                    return;
-                };
-                let Ok(event) = serde_json::from_str::<ServerEvent>(&data) else {
-                    return;
-                };
-                // Provide the runtime + scope so Signal::set / read / write
-                // inside the user's handler don't blow up.
-                let _runtime_guard = RuntimeGuard::new(runtime.clone());
-                runtime.in_scope(scope, || {
-                    // try_borrow_mut avoids a panic on unexpected re-entrance.
-                    if let Ok(mut guard) = handler.try_borrow_mut() {
-                        guard(event);
-                    }
-                });
-            }) as Box<dyn FnMut(MessageEvent)>);
-
-            source.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
-            *connection.borrow_mut() = Some(SseConnection {
-                source,
-                _on_message: on_message,
-            });
+fn connect() {
+    CONNECTION.with_borrow_mut(|connection| {
+        if connection.is_none() {
+            *connection = open_connection();
         }
     });
+}
+
+fn disconnect_if_unused() {
+    let unused = SUBSCRIBERS.with_borrow_mut(|all| {
+        all.retain(|subscriber| subscriber.strong_count() > 0);
+        all.is_empty()
+    });
+    if unused {
+        CONNECTION.take();
+    }
+}
+
+fn open_connection() -> Option<SseConnection> {
+    let mut url = format!("{}/api/events", api::api_base());
+    // EventSource does not support custom headers, so pass the auth token
+    // as a query parameter when one is stored (Tauri / Android mode).
+    if let Some(token) = api::auth_token() {
+        url = format!("{}?token={}", url, token);
+    }
+    let source = EventSource::new(&url).ok()?;
+    let on_message = Closure::wrap(Box::new(|evt: MessageEvent| {
+        let Some(data) = evt.data().as_string() else {
+            return;
+        };
+        if let Ok(event) = serde_json::from_str::<ServerEvent>(&data) {
+            dispatch(event);
+        }
+    }) as Box<dyn FnMut(MessageEvent)>);
+    source.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
+    Some(SseConnection {
+        source,
+        _on_message: on_message,
+    })
+}
+
+fn dispatch(event: ServerEvent) {
+    let current = SUBSCRIBERS.with_borrow(|all| all.clone());
+    for subscriber in current.iter().filter_map(Weak::upgrade) {
+        // The callback fires outside any Dioxus scope. Without the runtime and
+        // the component's scope, signal access in the handler would panic.
+        let _guard = RuntimeGuard::new(subscriber.runtime.clone());
+        subscriber.runtime.in_scope(subscriber.scope, || {
+            // try_borrow_mut avoids a panic on unexpected re-entrance.
+            if let Ok(mut handler) = subscriber.handler.try_borrow_mut() {
+                handler(event.clone());
+            }
+        });
+    }
 }

@@ -79,12 +79,11 @@ enum RecurrenceRule {
 ```
 
 **Behavior on completion:**
-- When a recurring task is marked `done`, the system creates a new task instance with:
-  - Same title, description, section, labels, priority, assignee, recurrence rule
-  - `due_date` = next occurrence computed from the rule
-  - Fresh status (`todo`), no subtasks (subtasks don't carry over)
-- The completed instance stays in history (visible in "Completed" filter)
-- Skipping (marking cancelled) does NOT generate the next instance
+- When a recurring task is marked `done`, the same task goes on:
+  - `due_date` = next occurrence computed from the rule, skipping dates that have already gone by
+  - Status back to `todo`, for its subtasks as well
+  - The completion is added to its `completion_history`
+- Marking it cancelled does NOT move it to the next date
 
 ### Subtasks
 
@@ -458,7 +457,7 @@ Opens as a slide-over panel (not a full page navigation) so board context is pre
    - Enforce permission levels (Viewer can't edit, only Admin can share)
 
 5. Recurring task logic:
-   - On status change to `done`: if `recurrence_rule` is set, create next instance
+   - On status change to `done`: if `recurrence_rule` is set, move the task to its next date
    - `compute_next_due_date(rule, current_due)` helper
 
 6. SSE events:
