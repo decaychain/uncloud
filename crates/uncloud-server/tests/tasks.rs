@@ -403,3 +403,44 @@ async fn viewers_can_comment_but_not_edit() {
         .await
         .assert_status(StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn clear_skips_reopened_tasks_and_their_children() {
+    let app = TestApp::new().await;
+    app.register_and_login("alice").await;
+    let project = project(&app, "House").await;
+    let parent = id(&task(&app, &project, json!({"title":"Paint"})).await);
+    let child = id(&task(
+        &app,
+        &project,
+        json!({"title":"Buy paint","parent_task_id":parent}),
+    )
+    .await);
+    let path = format!("/api/tasks/{parent}");
+    create(&app, &format!("{path}/comments"), json!({"body":"Blue"})).await;
+    for status in ["done", "todo"] {
+        update(&app, &parent, json!({"status":status})).await;
+    }
+    app.server
+        .delete(&format!("{path}?done_only=true"))
+        .await
+        .assert_status(StatusCode::CONFLICT);
+    assert_eq!(get(&app, &path).await["status"], "todo");
+    assert_eq!(
+        get(&app, &format!("/api/tasks/{child}")).await["title"],
+        "Buy paint"
+    );
+    assert_eq!(
+        get(&app, &format!("{path}/comments")).await[0]["body"],
+        "Blue"
+    );
+    update(&app, &parent, json!({"status":"done"})).await;
+    app.server
+        .delete(&format!("{path}?done_only=true"))
+        .await
+        .assert_status(StatusCode::NO_CONTENT);
+    app.server
+        .get(&format!("/api/tasks/{child}"))
+        .await
+        .assert_status(StatusCode::NOT_FOUND);
+}

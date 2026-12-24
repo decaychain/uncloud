@@ -827,11 +827,18 @@ pub async fn update_task(
     Ok(Json(task_response(&state, &updated).await?))
 }
 
+#[derive(Deserialize)]
+pub struct DeleteTaskQuery {
+    #[serde(default)]
+    done_only: bool,
+}
+
 /// `DELETE /tasks/{id}`
 pub async fn delete_task(
     State(state): State<Arc<AppState>>,
     user: AuthUser,
     Path(id): Path<String>,
+    Query(query): Query<DeleteTaskQuery>,
 ) -> Result<StatusCode> {
     let task_id =
         ObjectId::parse_str(&id).map_err(|_| AppError::BadRequest("Invalid ID".into()))?;
@@ -848,6 +855,18 @@ pub async fn delete_task(
     while cursor.advance().await? {
         let sub: Task = cursor.deserialize_current()?;
         subtask_ids.push(sub.id);
+    }
+
+    // Clear may have been confirmed after another member reopened the task.
+    // Claim the parent atomically before deleting any comments or subtasks.
+    let mut filter = doc! { "_id": task_id };
+    if query.done_only {
+        filter.insert("status", bson::to_bson(&TaskStatus::Done).unwrap());
+    }
+    if task_coll.delete_one(filter).await?.deleted_count == 0 {
+        return Err(AppError::Conflict(
+            "Task changed or was removed before deletion".into(),
+        ));
     }
 
     // Delete comments on this task and its subtasks
@@ -867,9 +886,6 @@ pub async fn delete_task(
             .delete_many(doc! { "_id": { "$in": &bson_sub_ids } })
             .await?;
     }
-
-    // Delete the task itself
-    task_coll.delete_one(doc! { "_id": task_id }).await?;
 
     state
         .events

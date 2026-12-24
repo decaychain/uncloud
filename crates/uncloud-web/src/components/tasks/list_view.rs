@@ -1184,7 +1184,7 @@ pub fn ListView(
                         let ids = ids.clone();
                         let pid = pid_sig.peek().clone();
                         spawn(async move {
-                            action_error.set(use_tasks::delete_tasks(&ids).await.err());
+                            action_error.set(use_tasks::delete_done_tasks(&ids).await.err());
                             if let Ok(t) = use_tasks::list_all_tasks(&pid).await {
                                 tasks.set(t);
                             }

@@ -125,8 +125,8 @@ pub struct AddShoppingListItemRequest {
     pub categories: Vec<String>,
     pub shop_ids: Vec<String>,
     pub quantity: Option<String>,
-    #[serde(default)]
-    pub recurring: bool,
+    /// Omitting this preserves recurrence when reactivating a bought item.
+    pub recurring: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

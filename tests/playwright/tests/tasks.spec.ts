@@ -69,6 +69,65 @@ test.describe("Tasks", () => {
     await expect.poll(async () => (await readTask(request, task)).status_note).toBe("arrives Friday");
   });
 
+  test("leaving an untouched note keeps a live update", async ({ page, request }) => {
+    const project = await newProject(request);
+    const task = await newTask(request, project, "Paint");
+    await request.put(`${API}/${task.id}`, { data: { status_note: "old" } });
+    await open(page, project, "List");
+    await page.getByText("Paint", { exact: true }).click();
+    const note = field(page, "Status Note");
+    await expect(note).toHaveValue("old");
+    await note.click();
+    await request.put(`${API}/${task.id}`, { data: { status_note: "new", priority: "high" } });
+    await expect(field(page, "Priority")).toHaveValue("high");
+    await note.blur();
+    await expect(note).toHaveValue("new");
+    expect((await readTask(request, task)).status_note).toBe("new");
+  });
+
+  test("untouched title and description follow remote edits on blur", async ({ page, request }) => {
+    const project = await newProject(request);
+    const task = await newTask(request, project, "Paint", { description: "Front door" });
+    await open(page, project, "List");
+    await page.getByText("Paint", { exact: true }).click();
+    const panel = detail(page);
+    await panel.getByRole("heading", { name: "Paint" }).click();
+    const title = panel.locator("input").first();
+    await expect(title).toHaveValue("Paint");
+    await title.focus();
+    await request.put(`${API}/${task.id}`, { data: { title: "Repaint", priority: "high" } });
+    await expect(field(page, "Priority")).toHaveValue("high");
+    await title.blur();
+    await expect(panel.getByRole("heading", { name: "Repaint" })).toBeVisible();
+
+    await panel.getByText("Front door").click();
+    const description = panel.locator("textarea").first();
+    await expect(description).toHaveValue("Front door");
+    await description.focus();
+    await request.put(`${API}/${task.id}`, { data: { description: "Fence", priority: "low" } });
+    await expect(field(page, "Priority")).toHaveValue("low");
+    await description.blur();
+    await expect(panel.getByText("Fence")).toBeVisible();
+    expect(await readTask(request, task)).toMatchObject({ title: "Repaint", description: "Fence" });
+  });
+
+  for (const view of ["List", "Board"] as const) {
+    test(`${view} clear keeps tasks reopened while confirming`, async ({ page, request }) => {
+      const project = await newProject(request);
+      const task = await newTask(request, project, "Order paint", { status: "done" });
+      await open(page, project, view);
+      const clear = page.getByTitle(view === "List" ? "Delete the done tasks" : "Delete the tasks in this column");
+      await clear.click();
+      await expect(dialog(page)).toContainText("1 task with");
+      await request.put(`${API}/${task.id}/status`, { data: { status: "todo" } });
+      await expect(clear).toHaveCount(0);
+      const deletion = page.waitForResponse(r => r.request().method() === "DELETE" && r.url().includes(task.id));
+      await dialog(page).getByRole("button", { name: "Delete" }).click();
+      expect((await deletion).status()).toBe(409);
+      expect((await readTask(request, task)).status).toBe("todo");
+    });
+  }
+
   test("a title being edited survives a change from elsewhere", async ({ page, request }) => {
     const project = await newProject(request);
     const task = await newTask(request, project, "Paint the door");
@@ -203,6 +262,15 @@ test.describe("Tasks", () => {
     await expect(theirs.getByText("+ Add task")).toHaveCount(0);
     await request.put(`${API}/projects/${project.id}`, { data: { name: "Flat" } });
     await expect(theirs.getByRole("heading", { name: "Flat" })).toBeVisible();
+
+    await theirs.getByText("Shared task").click();
+    const note = field(theirs, "Status Note");
+    await expect(note).toBeDisabled();
+    const member = `${API}/projects/${project.id}/members/${me.id}`;
+    await request.put(member, { data: { permission: "editor" } });
+    await expect(note).toBeEnabled();
+    await request.put(member, { data: { permission: "viewer" } });
+    await expect(note).toBeDisabled();
 
     await request.delete(`${API}/projects/${project.id}/members/${me.id}`);
     await expect(theirs).toHaveURL(/\/tasks$/);

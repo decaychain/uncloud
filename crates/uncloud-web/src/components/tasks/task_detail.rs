@@ -3,13 +3,14 @@ use std::collections::HashMap;
 use dioxus::prelude::*;
 use uncloud_common::{
     CreateTaskLabelRequest, CreateTaskRequest, FileResponse, FolderResponse, NthWeek,
-    ProjectMemberResponse, ProjectPermission, RecurrenceRule, TaskCommentResponse,
+    ProjectMemberResponse, ProjectPermission, RecurrenceRule, ServerEvent, TaskCommentResponse,
     TaskLabelResponse, TaskPriority, TaskResponse, TaskStatus, UpdateTaskRequest,
     UpdateTaskStatusRequest,
 };
 
 use super::{label_color_for, permission_in, ErrorBanner, LABEL_PALETTE};
 use crate::components::file_open_viewer::FileOpenViewer;
+use crate::hooks::use_events::use_events;
 use crate::hooks::use_file_opener::{use_file_opener, FileOpenTarget};
 use crate::hooks::{use_files, use_tasks};
 use crate::state::AuthState;
@@ -108,13 +109,14 @@ pub fn TaskDetail(
     // A change that could not be saved; `error` is for a task that cannot be
     // shown at all.
     let mut action_error: Signal<Option<String>> = use_signal(|| None);
-    let mut can_edit = use_signal(|| true);
+    let mut can_edit = use_signal(|| false);
 
-    // Editing states
-    let mut editing_title = use_signal(|| false);
+    // Keep the text at focus time separately from the latest server value.
+    // Leaving an untouched field must never undo a collaborator's edit.
+    let mut editing_title: Signal<Option<String>> = use_signal(|| None);
     let mut title_draft = use_signal(String::new);
     let mut desc_draft = use_signal(String::new);
-    let mut editing_desc = use_signal(|| false);
+    let mut editing_desc: Signal<Option<String>> = use_signal(|| None);
     let mut new_comment = use_signal(String::new);
     let mut editing_comment_id: Signal<Option<String>> = use_signal(|| None);
     let mut comment_edit_draft = use_signal(String::new);
@@ -154,7 +156,7 @@ pub fn TaskDetail(
 
     // Status note editing
     let mut status_note_val = use_signal(String::new);
-    let mut editing_note = use_signal(|| false);
+    let mut editing_note: Signal<Option<String>> = use_signal(|| None);
 
     // Delete confirmation
     let mut confirm_delete = use_signal(|| false);
@@ -172,9 +174,29 @@ pub fn TaskDetail(
         tid_sig.set(task_id.clone());
     }
 
+    // Membership changes have no task id. Handle them here so the detail
+    // also follows permission changes in Schedule and Assigned to me.
+    let mut project_refresh = use_signal(|| 0u32);
+    use_events(move |event| {
+        if let ServerEvent::TaskChanged {
+            project_id,
+            task_id: None,
+        } = event
+        {
+            if task
+                .peek()
+                .as_ref()
+                .is_none_or(|t| t.project_id == project_id)
+            {
+                let next = project_refresh.peek().wrapping_add(1);
+                project_refresh.set(next);
+            }
+        }
+    });
+
     // Fetch task + comments
     use_effect(move || {
-        let _key = *refresh_sig.read(); // subscribe to refresh_key changes
+        let key = (*refresh_sig.read(), *project_refresh.read());
         let tid = tid_sig.read().clone();
         spawn(async move {
             // Only show the loading spinner for the *initial* fetch (when we
@@ -193,48 +215,66 @@ pub fn TaskDetail(
             let (task_res, comments_res) =
                 futures::join!(use_tasks::get_task(&tid), use_tasks::list_comments(&tid),);
 
+            let stale =
+                || key != (*refresh_sig.peek(), *project_refresh.peek()) || tid != *tid_sig.peek();
+            if stale() {
+                return;
+            }
             match task_res {
                 Ok(t) => {
-                    // This also runs for changes made elsewhere, which must not
-                    // replace what is being typed here.
-                    if !*editing_title.peek() {
-                        title_draft.set(t.title.clone());
-                    }
-                    if !*editing_desc.peek() {
-                        desc_draft.set(t.description.clone().unwrap_or_default());
-                    }
-                    if !*editing_note.peek() {
-                        status_note_val.set(t.status_note.clone().unwrap_or_default());
-                    }
-                    if t.subtask_count > 0 {
-                        if let Ok(subs) = use_tasks::list_subtasks(&t.project_id, &t.id).await {
-                            subtasks.set(subs);
-                        }
+                    let subs = if t.subtask_count > 0 {
+                        use_tasks::list_subtasks(&t.project_id, &t.id).await.ok()
                     } else {
-                        subtasks.set(Vec::new());
-                    }
-                    // Always fetch the task's project labels so a detail opened
-                    // from ScheduleView (which spans projects) shows the right
-                    // catalogue. When opened from BoardView/ListView the parent
-                    // has populated the same signal already; the re-fetch is
-                    // redundant but harmless.
-                    if let Ok(ls) = use_tasks::list_labels(&t.project_id).await {
-                        available_labels.set(ls);
-                    }
+                        Some(Vec::new())
+                    };
+                    let labels = use_tasks::list_labels(&t.project_id).await;
                     let mut metadata: HashMap<String, FileResponse> = HashMap::new();
                     for fid in &t.attachments {
                         if let Ok(f) = use_files::get_file(fid).await {
                             metadata.insert(fid.clone(), f);
                         }
                     }
+                    let project = use_tasks::get_project(&t.project_id).await;
+                    if stale() {
+                        return;
+                    }
+                    if let Some(subs) = subs {
+                        subtasks.set(subs);
+                    }
+                    if let Ok(ls) = labels {
+                        available_labels.set(ls);
+                    }
                     attachment_files.set(metadata);
-                    if let Ok(p) = use_tasks::get_project(&t.project_id).await {
-                        let user_id = auth_state.peek().user.as_ref().map(|u| u.id.clone());
-                        can_edit.set(
-                            permission_in(&p, user_id.as_deref().unwrap_or_default())
-                                != Some(ProjectPermission::Viewer),
-                        );
-                        members.set(p.members);
+                    // A failed refresh isn't a demotion. Keep the last known
+                    // permission and drafts until a fresh response arrives.
+                    match project {
+                        Ok(p) => {
+                            let user_id = auth_state.peek().user.as_ref().map(|u| u.id.clone());
+                            let editable = matches!(
+                                user_id.and_then(|id| permission_in(&p, &id)),
+                                Some(ProjectPermission::Editor | ProjectPermission::Admin)
+                            );
+                            can_edit.set(editable);
+                            if !editable {
+                                editing_title.set(None);
+                                editing_desc.set(None);
+                                editing_note.set(None);
+                                editing_recurrence.set(false);
+                            }
+                            members.set(p.members);
+                        }
+                        Err(e) => action_error.set(Some(e)),
+                    }
+                    // This also runs for changes made elsewhere, which must not
+                    // replace what is being typed here.
+                    if editing_title.peek().is_none() {
+                        title_draft.set(t.title.clone());
+                    }
+                    if editing_desc.peek().is_none() {
+                        desc_draft.set(t.description.clone().unwrap_or_default());
+                    }
+                    if editing_note.peek().is_none() {
+                        status_note_val.set(t.status_note.clone().unwrap_or_default());
                     }
                     task.set(Some(t));
                 }
@@ -267,13 +307,12 @@ pub fn TaskDetail(
     // Enter, Escape and leaving the field can all end the same edit, so only the
     // first of them counts.
     let save_title = use_callback(move |()| {
-        if !*editing_title.peek() {
+        let Some(initial) = editing_title.write().take() else {
             return;
-        }
-        editing_title.set(false);
+        };
         let title = title_draft.peek().trim().to_string();
         let current = task.peek().as_ref().map(|t| t.title.clone());
-        if title.is_empty() {
+        if !*can_edit.peek() || title.is_empty() || title == initial.trim() {
             title_draft.set(current.unwrap_or_default());
         } else if current.as_deref() != Some(title.as_str()) {
             save.call(UpdateTaskRequest {
@@ -284,13 +323,14 @@ pub fn TaskDetail(
     });
 
     let save_desc = use_callback(move |()| {
-        if !*editing_desc.peek() {
+        let Some(initial) = editing_desc.write().take() else {
             return;
-        }
-        editing_desc.set(false);
+        };
         let description = desc_draft.peek().clone();
         let current = task.peek().as_ref().and_then(|t| t.description.clone());
-        if current.unwrap_or_default() != description {
+        if !*can_edit.peek() || description == initial {
+            desc_draft.set(current.unwrap_or_default());
+        } else if current.unwrap_or_default() != description {
             save.call(UpdateTaskRequest {
                 description: Some(description),
                 ..Default::default()
@@ -299,10 +339,14 @@ pub fn TaskDetail(
     });
 
     let save_note = use_callback(move |()| {
-        editing_note.set(false);
+        let Some(initial) = editing_note.write().take() else {
+            return;
+        };
         let note = status_note_val.peek().trim().to_string();
         let current = task.peek().as_ref().and_then(|t| t.status_note.clone());
-        if current.unwrap_or_default() != note {
+        if !*can_edit.peek() || note == initial.trim() {
+            status_note_val.set(current.unwrap_or_default());
+        } else if current.unwrap_or_default() != note {
             save.call(UpdateTaskRequest {
                 status_note: Some(note),
                 ..Default::default()
@@ -423,7 +467,7 @@ pub fn TaskDetail(
                 class: "flex items-start justify-between px-4 pb-4 border-b border-base-300",
                 style: "padding-top: calc(1rem + env(safe-area-inset-top))",
                 div { class: "flex-1 mr-2",
-                    if *editing_title.read() {
+                    if editing_title.read().is_some() {
                         input {
                             class: "input input-bordered input-sm w-full text-lg font-bold",
                             value: "{title_draft}",
@@ -433,7 +477,7 @@ pub fn TaskDetail(
                                 if e.key() == Key::Enter {
                                     save_title.call(());
                                 } else if e.key() == Key::Escape {
-                                    editing_title.set(false);
+                                    editing_title.set(None);
                                     if let Some(t) = task.read().as_ref() {
                                         title_draft.set(t.title.clone());
                                     }
@@ -446,7 +490,7 @@ pub fn TaskDetail(
                             class: "text-lg font-bold cursor-pointer hover:text-primary",
                             onclick: move |_| {
                                 if can_edit() {
-                                    editing_title.set(true);
+                                    editing_title.set(Some(title_draft()));
                                 }
                             },
                             "{t.title}"
@@ -613,7 +657,7 @@ pub fn TaskDetail(
                         r#type: "text",
                         placeholder: "e.g. waiting for delivery...",
                         value: "{status_note_val}",
-                        onfocus: move |_| editing_note.set(true),
+                        onfocus: move |_| editing_note.set(Some(status_note_val())),
                         oninput: move |e| status_note_val.set(e.value()),
                         onblur: move |_| save_note.call(()),
                     }
@@ -1098,7 +1142,7 @@ pub fn TaskDetail(
                 // Description
                 div {
                     label { class: "label", span { class: "label-text text-xs font-semibold uppercase", "Description" } }
-                    if *editing_desc.read() {
+                    if editing_desc.read().is_some() {
                         textarea {
                             class: "textarea textarea-bordered w-full min-h-[6rem]",
                             value: "{desc_draft}",
@@ -1107,7 +1151,7 @@ pub fn TaskDetail(
                             onblur: move |_| save_desc.call(()),
                             onkeydown: move |e: KeyboardEvent| {
                                 if e.key() == Key::Escape {
-                                    editing_desc.set(false);
+                                    editing_desc.set(None);
                                     if let Some(t) = task.read().as_ref() {
                                         desc_draft.set(t.description.clone().unwrap_or_default());
                                     }
@@ -1119,7 +1163,7 @@ pub fn TaskDetail(
                             class: "min-h-[3rem] p-2 rounded cursor-pointer hover:bg-base-200 text-sm whitespace-pre-wrap",
                             onclick: move |_| {
                                 if can_edit() {
-                                    editing_desc.set(true);
+                                    editing_desc.set(Some(desc_draft()));
                                 }
                             },
                             if t.description.as_ref().map_or(true, |d| d.is_empty()) {

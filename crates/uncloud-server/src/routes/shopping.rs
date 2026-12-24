@@ -1241,11 +1241,13 @@ pub async fn add_list_item(
         .db
         .collection::<ShoppingListItem>("shopping_list_items");
 
-    // Another member may have the same thing in their own catalogue.
+    // A row can still refer to the catalogue of a member who left the list.
+    let listed_ids = list_items_coll
+        .distinct("item_id", doc! { "list_id": list_id })
+        .await?;
     let mut same_name: Vec<ObjectId> = Vec::new();
-    let members: Vec<ObjectId> = list_members(&list).collect();
     let mut cursor = items_coll
-        .find(doc! { "owner_id": { "$in": members }, "name": &catalogue_item.name })
+        .find(doc! { "_id": { "$in": listed_ids }, "name": &catalogue_item.name })
         .collation(ignore_case())
         .await?;
     while cursor.advance().await? {
@@ -1264,6 +1266,10 @@ pub async fn add_list_item(
         // Bought before and needed again.
         let mut update = doc! { "checked": false };
         entry.checked = false;
+        if let Some(recurring) = body.recurring {
+            update.insert("recurring", recurring);
+            entry.recurring = recurring;
+        }
         if let Some(quantity) = body.quantity {
             update.insert("quantity", &quantity);
             entry.quantity = Some(quantity);
@@ -1308,7 +1314,7 @@ pub async fn add_list_item(
         item_id: catalogue_item.id,
         owner_id: user.id,
         checked: false,
-        recurring: body.recurring,
+        recurring: body.recurring.unwrap_or_default(),
         quantity: body.quantity,
         position: max_position + 1.0,
         added_at: Utc::now(),

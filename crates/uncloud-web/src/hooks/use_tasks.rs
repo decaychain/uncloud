@@ -352,7 +352,11 @@ pub async fn update_task(id: &str, req: &UpdateTaskRequest) -> Result<TaskRespon
 }
 
 pub async fn delete_task(id: &str) -> Result<(), String> {
-    let response = api::delete(&format!("/tasks/{}", id))
+    delete_task_request(id, false).await
+}
+
+async fn delete_task_request(id: &str, done_only: bool) -> Result<(), String> {
+    let response = api::delete(&format!("/tasks/{id}?done_only={done_only}"))
         .send()
         .await
         .map_err(|e| e.to_string())?;
@@ -365,10 +369,10 @@ pub async fn delete_task(id: &str) -> Result<(), String> {
 }
 
 /// Goes on after a failure, so that one task cannot keep the rest.
-pub async fn delete_tasks(ids: &[String]) -> Result<(), String> {
+pub async fn delete_done_tasks(ids: &[String]) -> Result<(), String> {
     let mut result = Ok(());
     for id in ids {
-        if let Err(e) = delete_task(id).await {
+        if let Err(e) = delete_task_request(id, true).await {
             result = Err(e);
         }
     }

@@ -996,7 +996,7 @@ fn AddItemInput(
                 categories: sel_cat_sig().into_iter().collect(),
                 shop_ids: sel_shop_sig().into_iter().collect(),
                 quantity: None,
-                recurring: false,
+                recurring: None,
             });
         }
     });
@@ -1074,7 +1074,7 @@ fn AddItemInput(
                                                                     categories: Vec::new(),
                                                                     shop_ids: Vec::new(),
                                                                     quantity: None,
-                                                                    recurring: false,
+                                                                    recurring: None,
                                                                 });
                                                             },
                                                             span { class: "flex-1", "{s_name}" }
@@ -1327,7 +1327,9 @@ fn ItemInlet(
     let mut saving = use_signal(|| false);
 
     let mut save_error: Signal<Option<String>> = use_signal(|| None);
-    let original = item.clone();
+    // Compare each draft to the values when the editor opened. Live updates
+    // change the props, but should never turn untouched fields into writes.
+    let original = use_hook(|| item.clone());
 
     rsx! {
         div {
@@ -1441,26 +1443,25 @@ fn ItemInlet(
                         let original = original.clone();
                         let list_id = list_id.clone();
                         let name = item_name().trim().to_string();
-                        let name = if name.is_empty() { original.name.clone() } else { name };
+                        let name = (!name.is_empty() && name != original.name.trim()).then_some(name);
                         let categories = selected_categories();
                         let shop_ids = selected_shop_ids();
                         let new_quantity = quantity().trim().to_string();
                         saving.set(true);
                         spawn(async move {
-                            let item_changed = name != original.name
-                                || categories != original.categories
-                                || shop_ids != original.shop_ids;
                             let mut result = Ok(());
-                            if original.added_by.is_none() && item_changed {
-                                let req = UpdateShoppingItemRequest {
-                                    name: Some(name),
-                                    categories: Some(categories),
-                                    shop_ids: Some(shop_ids),
-                                    notes: None,
-                                };
+                            let req = UpdateShoppingItemRequest {
+                                name,
+                                categories: (categories != original.categories).then_some(categories),
+                                shop_ids: (shop_ids != original.shop_ids).then_some(shop_ids),
+                                notes: None,
+                            };
+                            if original.added_by.is_none()
+                                && (req.name.is_some() || req.categories.is_some() || req.shop_ids.is_some())
+                            {
                                 result = use_shopping::update_item(&original.item_id, req).await.map(|_| ());
                             }
-                            if result.is_ok() && new_quantity != original.quantity.unwrap_or_default() {
+                            if result.is_ok() && new_quantity != original.quantity.as_deref().unwrap_or_default().trim() {
                                 let req = PatchShoppingListItemRequest {
                                     checked: None,
                                     quantity: Some(new_quantity),

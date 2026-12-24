@@ -54,6 +54,20 @@ test.describe("Shopping", () => {
     expect((await itemsOf(request, list))[0].quantity).toBe("2 l");
   });
 
+  test("renaming an item preserves a quantity updated elsewhere", async ({ page, request }) => {
+    const list = await create(request, "lists", { name: "Weekly" });
+    const milk = await newItem(request, list, "Milk");
+    await page.goto("/shopping");
+    await row(page, "Milk").getByText("Milk").click();
+    await page.locator("fieldset input").first().fill("Oat milk");
+    await request.patch(`${API}/lists/${list.id}/items/${milk.id}`, { data: { quantity: "3 bags" } });
+    await expect(row(page, "Milk")).toContainText("3 bags");
+    await page.getByRole("button", { name: "Save" }).click();
+    await expect(page.getByPlaceholder("e.g. 2x, 500g")).toHaveCount(0);
+    await expect(row(page, "Oat milk")).toContainText("3 bags");
+    expect((await itemsOf(request, list))[0].quantity).toBe("3 bags");
+  });
+
   test("items brought to the top are in order of the last move", async ({ page, request }) => {
     const list = await create(request, "lists", { name: "Weekly" });
     for (const name of ["Apples", "Bread", "Cheese"]) await newItem(request, list, name);

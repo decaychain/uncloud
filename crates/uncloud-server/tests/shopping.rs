@@ -313,3 +313,56 @@ async fn members_can_leave_but_not_remove_others() {
         json!(["carol"])
     );
 }
+
+async fn mark_bought(app: &TestApp, path: &str, item: &str) {
+    app.server
+        .patch(&format!("{path}/{item}"))
+        .json(&json!({"checked":true}))
+        .await
+        .assert_status(StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn readding_an_item_after_its_contributor_leaves_reuses_the_row() {
+    let app = TestApp::new().await;
+    let groceries = shared_list(&app).await;
+    app.login("bob", PASSWORD).await;
+    let milk = id(&add(&app, &groceries, "Milk").await);
+    let path = format!("/api/shopping/lists/{groceries}/items");
+    mark_bought(&app, &path, &milk).await;
+    app.server
+        .delete(&format!("/api/shopping/lists/{groceries}/share/bob"))
+        .await
+        .assert_status(StatusCode::NO_CONTENT);
+    app.login("alice", PASSWORD).await;
+    let res = app
+        .server
+        .post(&path)
+        .json(&json!({"name":"milk","categories":[],"shop_ids":[]}))
+        .await;
+    res.assert_status_ok();
+    assert_eq!(res.json::<Value>()["id"], milk);
+    let rows = items(&app, &groceries).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["checked"], false);
+}
+
+#[tokio::test]
+async fn readding_respects_explicit_recurrence_and_preserves_it_when_omitted() {
+    let app = TestApp::new().await;
+    app.register_and_login("alice").await;
+    let groceries = list(&app, "Groceries").await;
+    let milk = id(&add(&app, &groceries, "Milk").await);
+    let path = format!("/api/shopping/lists/{groceries}/items");
+    for (requested, expected) in [(Some(true), true), (None, true), (Some(false), false)] {
+        mark_bought(&app, &path, &milk).await;
+        let mut body = json!({"name":"Milk","categories":[],"shop_ids":[]});
+        if let Some(value) = requested {
+            body["recurring"] = json!(value);
+        }
+        let res = app.server.post(&path).json(&body).await;
+        res.assert_status_ok();
+        assert_eq!(res.json::<Value>()["recurring"], expected);
+        assert_eq!(items(&app, &groceries).await[0]["recurring"], expected);
+    }
+}
