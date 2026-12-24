@@ -348,13 +348,18 @@ async fn readding_an_item_after_its_contributor_leaves_reuses_the_row() {
 }
 
 #[tokio::test]
-async fn readding_respects_explicit_recurrence_and_preserves_it_when_omitted() {
+async fn readding_can_turn_recurrence_on_but_not_off() {
     let app = TestApp::new().await;
     app.register_and_login("alice").await;
     let groceries = list(&app, "Groceries").await;
     let milk = id(&add(&app, &groceries, "Milk").await);
     let path = format!("/api/shopping/lists/{groceries}/items");
-    for (requested, expected) in [(Some(true), true), (None, true), (Some(false), false)] {
+    for (requested, expected) in [
+        (Some(false), false),
+        (Some(true), true),
+        (None, true),
+        (Some(false), true),
+    ] {
         mark_bought(&app, &path, &milk).await;
         let mut body = json!({"name":"Milk","categories":[],"shop_ids":[]});
         if let Some(value) = requested {

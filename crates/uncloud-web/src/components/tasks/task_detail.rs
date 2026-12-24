@@ -111,8 +111,9 @@ pub fn TaskDetail(
     let mut action_error: Signal<Option<String>> = use_signal(|| None);
     let mut can_edit = use_signal(|| false);
 
-    // Keep the text at focus time separately from the latest server value.
-    // Leaving an untouched field must never undo a collaborator's edit.
+    // Holds the saved text from when editing began. Leaving an untouched field
+    // must never undo a collaborator's edit. It is not the draft's text: that
+    // can still be one that failed to save, and leaving the field retries it.
     let mut editing_title: Signal<Option<String>> = use_signal(|| None);
     let mut title_draft = use_signal(String::new);
     let mut desc_draft = use_signal(String::new);
@@ -183,14 +184,16 @@ pub fn TaskDetail(
             task_id: None,
         } = event
         {
-            if task
-                .peek()
-                .as_ref()
-                .is_none_or(|t| t.project_id == project_id)
-            {
-                let next = project_refresh.peek().wrapping_add(1);
-                project_refresh.set(next);
-            }
+            spawn(async move {
+                if task
+                    .peek()
+                    .as_ref()
+                    .is_none_or(|t| t.project_id == project_id)
+                {
+                    let next = project_refresh.peek().wrapping_add(1);
+                    project_refresh.set(next);
+                }
+            });
         }
     });
 
@@ -490,7 +493,7 @@ pub fn TaskDetail(
                             class: "text-lg font-bold cursor-pointer hover:text-primary",
                             onclick: move |_| {
                                 if can_edit() {
-                                    editing_title.set(Some(title_draft()));
+                                    editing_title.set(task.peek().as_ref().map(|t| t.title.clone()));
                                 }
                             },
                             "{t.title}"
@@ -657,7 +660,13 @@ pub fn TaskDetail(
                         r#type: "text",
                         placeholder: "e.g. waiting for delivery...",
                         value: "{status_note_val}",
-                        onfocus: move |_| editing_note.set(Some(status_note_val())),
+                        onfocus: move |_| {
+                            editing_note.set(
+                                task.peek()
+                                    .as_ref()
+                                    .map(|t| t.status_note.clone().unwrap_or_default()),
+                            );
+                        },
                         oninput: move |e| status_note_val.set(e.value()),
                         onblur: move |_| save_note.call(()),
                     }
@@ -1163,7 +1172,11 @@ pub fn TaskDetail(
                             class: "min-h-[3rem] p-2 rounded cursor-pointer hover:bg-base-200 text-sm whitespace-pre-wrap",
                             onclick: move |_| {
                                 if can_edit() {
-                                    editing_desc.set(Some(desc_draft()));
+                                    editing_desc.set(
+                                        task.peek()
+                                            .as_ref()
+                                            .map(|t| t.description.clone().unwrap_or_default()),
+                                    );
                                 }
                             },
                             if t.description.as_ref().map_or(true, |d| d.is_empty()) {

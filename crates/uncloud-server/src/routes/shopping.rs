@@ -1266,9 +1266,11 @@ pub async fn add_list_item(
         // Bought before and needed again.
         let mut update = doc! { "checked": false };
         entry.checked = false;
-        if let Some(recurring) = body.recurring {
-            update.insert("recurring", recurring);
-            entry.recurring = recurring;
+        // Apps up to 0.3.2 always send `false`, so it says nothing about what the
+        // user wants. PATCH is the way to turn it off.
+        if body.recurring == Some(true) {
+            update.insert("recurring", true);
+            entry.recurring = true;
         }
         if let Some(quantity) = body.quantity {
             update.insert("quantity", &quantity);

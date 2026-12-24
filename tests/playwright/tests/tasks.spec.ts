@@ -111,6 +111,39 @@ test.describe("Tasks", () => {
     expect(await readTask(request, task)).toMatchObject({ title: "Repaint", description: "Fence" });
   });
 
+  test("text that could not be saved is saved on the next try", async ({ page, request }) => {
+    const project = await newProject(request);
+    const task = await newTask(request, project, "Paint", { description: "Front door" });
+    await request.put(`${API}/${task.id}`, { data: { status_note: "old" } });
+    await open(page, project, "List");
+    await page.getByText("Paint", { exact: true }).click();
+    const panel = detail(page);
+    const note = field(page, "Status Note");
+    const edits = [
+      { start: panel.getByRole("heading", { name: "Paint" }), input: panel.locator("input").first(), key: "title" },
+      { start: panel.getByText("Front door"), input: panel.locator("textarea").first(), key: "description" },
+      { start: note, input: note, key: "status_note" },
+    ];
+    let fail = true;
+    await page.route(`**/tasks/${task.id}`, (route) =>
+      fail && route.request().method() === "PUT" ? route.fulfill({ status: 500, body: "{}" }) : route.continue(),
+    );
+    for (const { start, input, key } of edits) {
+      fail = true;
+      await start.click();
+      await input.fill(`New ${key}`);
+      await input.blur();
+      await expect(panel.locator(".alert-error")).toBeVisible();
+      fail = false;
+      await start.click();
+      await expect(input).toHaveValue(`New ${key}`);
+      await input.focus();
+      await input.blur();
+      await expect.poll(async () => (await readTask(request, task))[key]).toBe(`New ${key}`);
+      await expect(panel.locator(".alert-error")).toHaveCount(0);
+    }
+  });
+
   for (const view of ["List", "Board"] as const) {
     test(`${view} clear keeps tasks reopened while confirming`, async ({ page, request }) => {
       const project = await newProject(request);

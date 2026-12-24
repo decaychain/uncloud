@@ -125,7 +125,9 @@ pub struct AddShoppingListItemRequest {
     pub categories: Vec<String>,
     pub shop_ids: Vec<String>,
     pub quantity: Option<String>,
-    /// Omitting this preserves recurrence when reactivating a bought item.
+    /// Reactivating a bought item keeps its recurrence unless this is `true`.
+    /// Never sent as `null`, which servers up to 0.3.2 reject.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recurring: Option<bool>,
 }
 
@@ -159,4 +161,18 @@ pub struct UpdateFeaturesRequest {
     pub tasks: Option<bool>,
     #[serde(default)]
     pub music: Option<bool>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unset_recurrence_is_left_out_of_the_request() {
+        let request: AddShoppingListItemRequest =
+            serde_json::from_str(r#"{"name":"Milk","categories":[],"shop_ids":[]}"#).unwrap();
+        assert_eq!(request.recurring, None);
+        let sent = serde_json::to_value(&request).unwrap();
+        assert!(sent.get("recurring").is_none());
+    }
 }
