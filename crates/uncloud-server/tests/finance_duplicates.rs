@@ -842,3 +842,104 @@ async fn a_merged_older_payment_keeps_its_booking_date_for_the_bank_reference() 
     assert_eq!(import_with(&app, &a, &schema, &rows).await["skipped"], 1);
     app.cleanup().await;
 }
+
+#[tokio::test]
+async fn description_edit_does_not_hide_a_legacy_sign_conflict() {
+    let app = TestApp::new().await;
+    app.register_and_login("alice").await;
+    let a = account(&app, "Account").await;
+    let builtin = get(&app, "import-schemas").await[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let wrong = schema_with(&app, "amount_sign_convention", json!("positive_debit")).await;
+    let rows = bank_row("ticket");
+    let first = import_with(&app, &a, &wrong, &rows).await;
+    forget_history(&app).await;
+    let id = get(&app, "transactions").await["items"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    app.server
+        .put(&format!("{F}/transactions/{id}"))
+        .json(&json!({"description":"Train"}))
+        .await
+        .assert_status_ok();
+    let second = import_with(&app, &a, &builtin, &rows).await;
+    assert_reference_conflict(&second);
+    revert(&app, &first).await;
+    assert_eq!(get(&app, "transactions").await["total"], 0);
+    assert_eq!(import_with(&app, &a, &builtin, &rows).await["imported"], 1);
+    assert_eq!(
+        get(&app, "transactions").await["items"][0]["amount_minor"],
+        -999
+    );
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn promoting_a_legacy_import_preserves_its_booking_date() {
+    let app = TestApp::new().await;
+    app.register_and_login("alice").await;
+    let a = account(&app, "Account").await;
+    let schema = schema_with(&app, "bank_ref_column", json!(4)).await;
+    let first = import_with(
+        &app,
+        &a,
+        &schema,
+        &bank_row("early").replace("05.03", "03.03"),
+    )
+    .await;
+    let keep = get(&app, "transactions").await["items"][0]["id"].clone();
+    let rows = bank_row("late");
+    import_with(&app, &a, &schema, &rows).await;
+    forget_history(&app).await;
+    let found = get(&app, "transactions/duplicates?days=3").await;
+    let g = &found["groups"][0];
+    let remove = g["transactions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] != keep)
+        .unwrap()["id"]
+        .clone();
+    app.server
+        .post(&format!("{F}/transactions/merge"))
+        .json(&json!({"merges": [{
+            "keep_id": keep, "remove_ids": [remove], "days": 3, "revisions": g["revisions"]
+        }]}))
+        .await
+        .assert_status_ok();
+    revert(&app, &first).await;
+    let ledger = get(&app, "transactions").await;
+    assert!(ledger["items"][0]["date"]
+        .as_str()
+        .unwrap()
+        .starts_with("2026-03-03"));
+    let again = import_with(&app, &a, &schema, &rows).await;
+    assert_eq!(again["skipped"], 1, "{again}");
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn repeated_legacy_amount_edits_preserve_the_first_known_amount() {
+    let app = TestApp::new().await;
+    app.register_and_login("alice").await;
+    let a = account(&app, "Account").await;
+    let rows = bank_row("ticket");
+    import(&app, &a, &rows).await;
+    forget_history(&app).await;
+    let list = get(&app, "transactions").await;
+    let id = list["items"][0]["id"].as_str().unwrap();
+    for amount in [-900, -800] {
+        app.server
+            .put(&format!("{F}/transactions/{id}"))
+            .json(&json!({"amount_minor": amount}))
+            .await
+            .assert_status_ok();
+    }
+    assert_eq!(import(&app, &a, &rows).await["skipped"], 1);
+    let after = get(&app, "transactions").await;
+    assert_eq!(after["items"][0]["amount_minor"], -800);
+    app.cleanup().await;
+}

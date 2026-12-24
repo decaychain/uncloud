@@ -179,6 +179,8 @@ pub fn merge_into(kept: &mut FinanceTransaction, removed: &FinanceTransaction) {
         // Reverting the import must not take away what the user entered.
         kept.merged_imports.extend(own_import(kept));
         kept.source_ref = None;
+        kept.source_date = None;
+        kept.source_amount_minor = None;
         kept.import_run_id = None;
     }
 }
@@ -190,7 +192,8 @@ fn entered_by_hand(t: &FinanceTransaction) -> bool {
 fn own_import(t: &FinanceTransaction) -> Option<MergedImport> {
     (!entered_by_hand(t)).then(|| MergedImport {
         source_ref: t.source_ref.clone(),
-        date: Some(t.date.date_naive()),
+        date: Some(t.source_date.unwrap_or(t.date.date_naive())),
+        amount_minor: Some(t.source_amount_minor.unwrap_or(t.amount_minor)),
         import_run_id: t.import_run_id,
     })
 }
@@ -218,7 +221,12 @@ pub fn hand_over(t: &mut FinanceTransaction, applied: &HashSet<ObjectId>) -> boo
                 .as_ref()
                 .map(|p| p.source_ref.clone())
                 .or_else(|| t.source_ref.clone()),
-            date: row.payment.as_ref().map(|p| p.date),
+            date: row.payment.as_ref().map(|p| p.date).or(t.source_date),
+            amount_minor: row
+                .payment
+                .as_ref()
+                .map(|p| p.amount_minor)
+                .or(t.source_amount_minor),
             import_run_id: row.import_run_id,
         }
     } else {
@@ -226,6 +234,8 @@ pub fn hand_over(t: &mut FinanceTransaction, applied: &HashSet<ObjectId>) -> boo
     };
     t.merged_imports.extend(own_import(t));
     t.source_ref = next.source_ref;
+    t.source_date = next.date;
+    t.source_amount_minor = next.amount_minor;
     t.import_run_id = next.import_run_id;
     true
 }
@@ -272,6 +282,8 @@ mod tests {
                 }],
                 import_run_id: import.map(|(run, _)| run),
                 source_snapshot_id: None,
+                source_date: None,
+                source_amount_minor: None,
                 merged_imports: vec![],
                 statement_rows: import
                     .map(|(run, _)| StatementRow {

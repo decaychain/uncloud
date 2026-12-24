@@ -108,6 +108,8 @@ pub struct MergedImport {
     #[serde(default)]
     pub date: Option<chrono::NaiveDate>,
     #[serde(default)]
+    pub amount_minor: Option<i64>,
+    #[serde(default)]
     pub import_run_id: Option<ObjectId>,
 }
 
@@ -142,6 +144,12 @@ pub struct FinanceTransaction {
     /// snapshot via `POST /finance/snapshots/{id}/recompute`.
     #[serde(default)]
     pub source_snapshot_id: Option<ObjectId>,
+    /// Fallback for imports without statement history. Preserve the values
+    /// before a ledger edit or when promoting a merged reference.
+    #[serde(default)]
+    pub source_date: Option<chrono::NaiveDate>,
+    #[serde(default)]
+    pub source_amount_minor: Option<i64>,
     /// Imported duplicates this entry replaced. The importer skips their rows,
     /// or the next export of the same period would bring them back.
     #[serde(default)]

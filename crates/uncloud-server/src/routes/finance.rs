@@ -1071,6 +1071,8 @@ pub async fn create_transaction(
         legs: vec![leg],
         import_run_id: None,
         source_snapshot_id: None,
+        source_date: None,
+        source_amount_minor: None,
         merged_imports: vec![],
         statement_rows: vec![],
         created_at: now,
@@ -1118,6 +1120,20 @@ pub async fn update_transaction(
     }
 
     let mut set = doc! { "updated_at": bson::DateTime::from_chrono(Utc::now()) };
+    if existing.source_ref.is_some() && (new_date.is_some() || req.amount_minor.is_some()) {
+        // Keep the first known values across subsequent edits. Recorded bank
+        // values in statement_rows always take precedence over this fallback.
+        if existing.source_date.is_none() {
+            set.insert(
+                "source_date",
+                bson::to_bson(&existing.date.date_naive())
+                    .map_err(|e| AppError::Internal(e.to_string()))?,
+            );
+        }
+        if existing.source_amount_minor.is_none() {
+            set.insert("source_amount_minor", existing.amount_minor);
+        }
+    }
     if let Some(date) = new_date {
         set.insert("date", bson::DateTime::from_chrono(date));
     }
@@ -1396,6 +1412,8 @@ async fn merge_transaction_group(
                 "tags": bson::to_bson(&kept.tags).map_err(to_bson)?,
                 "raw_bank_category": bson::to_bson(&kept.raw_bank_category).map_err(to_bson)?,
                 "source_ref": bson::to_bson(&kept.source_ref).map_err(to_bson)?,
+                "source_date": bson::to_bson(&kept.source_date).map_err(to_bson)?,
+                "source_amount_minor": bson::to_bson(&kept.source_amount_minor).map_err(to_bson)?,
                 "import_run_id": bson::to_bson(&kept.import_run_id).map_err(to_bson)?,
                 "statement_rows": bson::to_bson(&kept.statement_rows).map_err(to_bson)?,
                 "merged_imports": bson::to_bson(&kept.merged_imports).map_err(to_bson)?,
@@ -2245,16 +2263,16 @@ pub async fn import_csv(
         let values = (row.date.date_naive(), row.amount_minor);
         let existing = known.get(&reference);
         let changed = existing.is_some_and(|known| known.changed);
-        let previous = seen_refs.get(&reference).copied().or_else(|| {
-            existing
-                .filter(|_| !(changed && row.whole_row_ref))
-                .map(|known| known.values)
-        });
+        // The same raw row can have a different sign or date under another schema.
+        let previous = seen_refs
+            .get(&reference)
+            .copied()
+            .or_else(|| existing.map(|known| known.values));
         if previous.is_some_and(|prior| prior != values) {
             errors += 1;
             if error_details.len() < 50 {
                 let message = if changed {
-                    "This reference belongs to an entry with a different date or amount that was changed after its import. If this is the same payment, there is nothing to do. Otherwise choose a unique reference column and import again."
+                    "This reference belongs to an entry with a different date or amount that was changed after its import. Check the original entry and the date, sign and reference columns before retrying."
                 } else {
                     "This reference has a different date or amount. Check the date, sign and reference columns. Correct the schema or revert the incorrect import before retrying."
                 };
@@ -2351,7 +2369,7 @@ struct KnownPayment {
 }
 
 /// Resolve both primary and merged references under the owner write lock.
-/// Older entries lack original bank values, so compare against the ledger.
+/// Use preserved values for older entries, falling back to the ledger.
 async fn known_payments(
     txns: &mongodb::Collection<FinanceTransaction>,
     owner: ObjectId,
@@ -2378,14 +2396,24 @@ async fn known_payments(
             let ledger_date = t.date.date_naive();
             let merged = t.merged_imports.into_iter().filter_map(|m| {
                 let date = m.date.unwrap_or(ledger_date);
-                m.source_ref.map(|reference| (reference, date))
+                m.source_ref
+                    .map(|reference| (reference, (date, m.amount_minor.unwrap_or(t.amount_minor))))
             });
-            for (reference, date) in merged.chain(t.source_ref.map(|r| (r, ledger_date))) {
+            let primary = t.source_ref.map(|r| {
+                (
+                    r,
+                    (
+                        t.source_date.unwrap_or(ledger_date),
+                        t.source_amount_minor.unwrap_or(t.amount_minor),
+                    ),
+                )
+            });
+            for (reference, values) in merged.chain(primary) {
                 known.insert(
                     reference,
                     KnownPayment {
                         id: t.id,
-                        values: (date, t.amount_minor),
+                        values,
                         changed: t.updated_at != t.created_at,
                     },
                 );
@@ -2441,6 +2469,8 @@ async fn insert_imported_row(
         legs: vec![leg],
         import_run_id: Some(run_id),
         source_snapshot_id: None,
+        source_date: None,
+        source_amount_minor: None,
         merged_imports: vec![],
         statement_rows: vec![position],
         created_at: now,
@@ -2644,6 +2674,8 @@ pub async fn revert_import_run(
                 doc! { "_id": entry.id },
                 doc! { "$set": {
                     "source_ref": bson::to_bson(&entry.source_ref).map_err(to_bson)?,
+                    "source_date": bson::to_bson(&entry.source_date).map_err(to_bson)?,
+                    "source_amount_minor": bson::to_bson(&entry.source_amount_minor).map_err(to_bson)?,
                     "import_run_id": bson::to_bson(&entry.import_run_id).map_err(to_bson)?,
                     "merged_imports": bson::to_bson(&entry.merged_imports).map_err(to_bson)?,
                 } },
@@ -2817,6 +2849,8 @@ pub async fn reconcile_apply(
         legs: vec![leg],
         import_run_id: None,
         source_snapshot_id: Some(snapshot_id),
+        source_date: None,
+        source_amount_minor: None,
         merged_imports: vec![],
         statement_rows: vec![],
         created_at: now,
