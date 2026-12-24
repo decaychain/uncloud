@@ -19,6 +19,14 @@ impl TextField {
         }
     }
 
+    /// The text as it is saved. Only descriptions keep surrounding space.
+    fn normalize(self, text: &str) -> &str {
+        match self {
+            Self::Description => text,
+            Self::Title | Self::Note => text.trim(),
+        }
+    }
+
     fn request(self, text: String, expected: String) -> UpdateTaskRequest {
         let mut req = UpdateTaskRequest::default();
         match self {
@@ -94,15 +102,8 @@ pub(super) fn TaskText(
             return;
         };
         let saved = field.value(&current);
-        if field != TextField::Description {
-            pending.text = pending.text.trim().to_owned();
-        }
-        let original = if field == TextField::Description {
-            pending.original.as_str()
-        } else {
-            pending.original.trim()
-        };
-        if pending.text == original
+        pending.text = field.normalize(&pending.text).to_owned();
+        if pending.text == field.normalize(&pending.original)
             || pending.text == saved
             || (field == TextField::Title && pending.text.is_empty())
         {
@@ -117,7 +118,7 @@ pub(super) fn TaskText(
             failure.set(Some("This field changed elsewhere.".into()));
             return;
         }
-        let req = field.request(pending.text, pending.original);
+        let req = field.request(pending.text.clone(), pending.original);
         saving.set(true);
         spawn(async move {
             match use_tasks::update_task(&current.id, &req).await {
@@ -129,26 +130,72 @@ pub(super) fn TaskText(
                 Err(message) => {
                     // A missed event can leave the panel behind the server.
                     // Keep the draft even when the network is still down.
-                    if let Ok(latest) = use_tasks::get_task(&current.id).await {
+                    let mut arrived = false;
+                    if let Ok(Some(latest)) = use_tasks::get_task(&current.id).await {
+                        arrived = field.value(&latest) == pending.text;
                         task.set(Some(latest));
                     }
-                    failure.set(Some(message));
+                    if arrived {
+                        discard.call(());
+                        on_updated.call(());
+                    } else {
+                        failure.set(Some(message));
+                    }
                 }
             }
             saving.set(false);
         });
     });
 
+    // The answer to a save can get lost on the way back. A later refresh then
+    // brings the text in, and there is nothing left to retry.
+    use_effect(move || {
+        let arrived = failure.read().is_some()
+            && !editing()
+            && !saving()
+            && match (draft.read().as_ref(), task.read().as_ref()) {
+                (Some(d), Some(t)) => field.normalize(&d.text) == field.value(t),
+                _ => false,
+            };
+        if arrived {
+            discard.call(());
+        }
+    });
+
+    // A field that gets locked never loses focus, so the edit is ended here.
+    use_effect(use_reactive!(|can_edit| {
+        if can_edit || !*editing.peek() {
+            return;
+        }
+        let changed = draft
+            .peek()
+            .as_ref()
+            .is_some_and(|d| field.normalize(&d.text) != field.normalize(&d.original));
+        if changed {
+            editing.set(false);
+            failure.set(Some("Your permission to edit was removed.".into()));
+        } else {
+            discard.call(());
+        }
+    }));
+
     let Some(current) = task.read().as_ref().cloned() else {
         return rsx! {};
     };
     let saved = field.value(&current).to_owned();
     let local = draft();
-    let value = local.as_ref().map(|d| &d.text).unwrap_or(&saved);
+    let value = local
+        .as_ref()
+        .filter(|_| can_edit)
+        .map_or(&saved, |d| &d.text);
     let input = move |e: FormEvent| {
         if let Some(d) = draft.write().as_mut() {
             d.text = e.value();
         }
+    };
+    // Browsers honour `autofocus` only once per page.
+    let focus = move |e: MountedEvent| async move {
+        let _ = e.set_focus(true).await;
     };
     rsx! {
         match field {
@@ -157,7 +204,7 @@ pub(super) fn TaskText(
                     input {
                         class: "input input-bordered input-sm w-full text-lg font-bold",
                         value: "{value}",
-                        autofocus: true,
+                        onmounted: focus,
                         oninput: input,
                         onkeydown: move |e| match e.key() {
                             Key::Enter => submit.call(None),
@@ -179,7 +226,7 @@ pub(super) fn TaskText(
                     textarea {
                         class: "textarea textarea-bordered w-full min-h-[6rem]",
                         value: "{value}",
-                        autofocus: true,
+                        onmounted: focus,
                         oninput: input,
                         onblur: move |_| submit.call(None),
                         onkeydown: move |e| {
@@ -212,7 +259,7 @@ pub(super) fn TaskText(
             },
         }
         if let (Some(message), Some(d)) = (failure(), local.as_ref()) {
-            if !editing() && !saving() && can_edit {
+            if !editing() && !saving() {
                 div { class: "alert alert-error mt-2 text-sm flex flex-col items-start break-words",
                     if d.original != saved {
                         p { "This field changed elsewhere." }
@@ -223,13 +270,15 @@ pub(super) fn TaskText(
                     p { class: "whitespace-pre-wrap", "Your draft: {d.text}" }
                     div { class: "flex flex-wrap gap-2",
                         button { class: "btn btn-sm", onclick: move |_| discard.call(()), "Discard draft" }
-                        button {
-                            class: "btn btn-sm",
-                            onclick: {
-                                let expected = saved.clone();
-                                move |_| submit.call(Some(expected.clone()))
-                            },
-                            if d.original != saved { "Use my version" } else { "Retry" }
+                        if can_edit {
+                            button {
+                                class: "btn btn-sm",
+                                onclick: {
+                                    let expected = saved.clone();
+                                    move |_| submit.call(Some(expected.clone()))
+                                },
+                                if d.original != saved { "Use my version" } else { "Retry" }
+                            }
                         }
                     }
                 }

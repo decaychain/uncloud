@@ -177,6 +177,125 @@ test.describe("Tasks", () => {
     });
   }
 
+  test("a failed refresh keeps the text being typed", async ({ page, request }) => {
+    const project = await newProject(request);
+    const task = await newTask(request, project, "Paint");
+    const path = `${API}/${task.id}`;
+    await open(page, project, "List");
+    await page.getByText("Paint", { exact: true }).click();
+    const note = field(page, "Status Note");
+    await expect(note).toBeEnabled();
+    await note.fill("typed");
+
+    let fail = true;
+    await page.route(`**${path}`, (route) =>
+      fail && route.request().method() === "GET" ? route.fulfill({ status: 502, body: "<html>" }) : route.continue(),
+    );
+    await request.put(path, { data: { priority: "high" } });
+    const alert = detail(page).locator(".alert-error");
+    await expect(alert).toContainText("Could not load the latest version");
+    await expect(note).toHaveValue("typed");
+    fail = false;
+    await request.put(path, { data: { priority: "medium" } });
+    await expect(field(page, "Priority")).toHaveValue("medium");
+    await expect(alert).toHaveCount(0);
+    await note.blur();
+    await expect.poll(async () => (await readTask(request, task)).status_note).toBe("typed");
+
+    await request.delete(path);
+    await expect(alert).toContainText("This task was deleted");
+  });
+
+  test("a save counts even when its answer gets lost", async ({ page, request }) => {
+    const project = await newProject(request);
+    const task = await newTask(request, project, "Paint");
+    const path = `${API}/${task.id}`;
+    await open(page, project, "List");
+    await page.getByText("Paint", { exact: true }).click();
+    const note = field(page, "Status Note");
+    const alert = detail(page).locator(".alert-error");
+    await expect(note).toBeEnabled();
+
+    let offline = false;
+    let reads = 0;
+    await page.route(`**${path}`, async (route) => {
+      if (route.request().method() === "PUT") {
+        await route.fetch();
+        await route.abort();
+      } else if (offline) {
+        reads += 1;
+        await route.abort();
+      } else {
+        await route.continue();
+      }
+    });
+    await note.fill("first");
+    const read = page.waitForResponse((r) => r.url().endsWith(path) && r.request().method() === "GET");
+    await note.blur();
+    await read;
+    await expect(note).toBeEnabled();
+    await expect(alert).toHaveCount(0);
+
+    offline = true;
+    await note.fill("second");
+    await note.blur();
+    await expect(alert.filter({ hasText: "Your draft: second" })).toBeVisible();
+    expect(reads).toBeGreaterThan(0);
+    expect((await readTask(request, task)).status_note).toBe("second");
+    offline = false;
+    await request.put(path, { data: { priority: "high" } });
+    await expect(field(page, "Priority")).toHaveValue("high");
+    await expect(alert).toHaveCount(0);
+    await expect(note).toHaveValue("second");
+  });
+
+  test("title and description are ready for typing every time", async ({ page, request }) => {
+    const project = await newProject(request);
+    await newTask(request, project, "Paint", { description: "Front door" });
+    await open(page, project, "List");
+    await page.getByText("Paint", { exact: true }).click();
+    const panel = detail(page);
+    for (let round = 0; round < 2; round++) {
+      await panel.getByRole("heading", { name: "Paint" }).click();
+      await expect(panel.locator("input").first()).toBeFocused();
+      await page.keyboard.press("Escape");
+      await panel.getByText("Front door").click();
+      await expect(panel.locator("textarea").first()).toBeFocused();
+      await page.keyboard.press("Escape");
+    }
+  });
+
+  test("losing the permission to edit shows the saved text", async ({ browser, request, baseURL }) => {
+    const friend = await signInFriend(request, baseURL!);
+    const project = await newProject(request);
+    const task = await newTask(request, project, "Paint");
+    await request.put(`${API}/${task.id}`, { data: { status_note: "old" } });
+    const me = await (await friend.get("/api/auth/me")).json();
+    await create(request, `projects/${project.id}/members`, { user_id: me.id, permission: "editor" });
+    const context = await browser.newContext({ baseURL, storageState: await friend.storageState() });
+    const theirs = await context.newPage();
+    await open(theirs, project, "List");
+    await theirs.getByText("Paint", { exact: true }).click();
+    const note = field(theirs, "Status Note");
+    await expect(note).toBeEnabled();
+    await note.fill("typed");
+
+    const member = `${API}/projects/${project.id}/members/${me.id}`;
+    await request.put(member, { data: { permission: "viewer" } });
+    await expect(note).toBeDisabled();
+    await expect(note).toHaveValue("old");
+    await expect(detail(theirs).locator(".alert-error")).toContainText("Your draft: typed");
+    const retry = detail(theirs).getByRole("button", { name: "Retry" });
+    await expect(retry).toHaveCount(0);
+
+    await request.put(member, { data: { permission: "editor" } });
+    await retry.click();
+    await expect.poll(async () => (await readTask(request, task)).status_note).toBe("typed");
+    await expect(detail(theirs).locator(".alert-error")).toHaveCount(0);
+    await context.close();
+    await friend.dispose();
+  });
+
   test("without live updates responses refresh untouched fields and stale writes conflict", async ({ page, request }) => {
     const project = await newProject(request);
     const task = await newTask(request, project, "Paint");

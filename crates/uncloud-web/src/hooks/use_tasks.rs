@@ -315,7 +315,8 @@ pub async fn create_task(
     }
 }
 
-pub async fn get_task(id: &str) -> Result<TaskResponse, String> {
+/// `None` when the task was deleted or the user lost access to its project.
+pub async fn get_task(id: &str) -> Result<Option<TaskResponse>, String> {
     let response = api::get(&format!("/tasks/{}", id))
         .send()
         .await
@@ -325,9 +326,10 @@ pub async fn get_task(id: &str) -> Result<TaskResponse, String> {
         response
             .json::<TaskResponse>()
             .await
+            .map(Some)
             .map_err(|e| e.to_string())
-    } else if response.status() == 404 {
-        Err("Task not found".to_string())
+    } else if matches!(response.status(), 403 | 404) {
+        Ok(None)
     } else {
         Err(api::error_text(response).await)
     }

@@ -85,6 +85,10 @@ fn is_edited(comment: &TaskCommentResponse) -> bool {
     !comment.updated_at.is_empty() && comment.updated_at != comment.created_at
 }
 
+fn refresh_failed(reason: &str) -> String {
+    format!("Could not load the latest version of this task. {reason}")
+}
+
 #[component]
 pub fn TaskDetail(
     task_id: String,
@@ -110,6 +114,7 @@ pub fn TaskDetail(
     // A change that could not be saved; `error` is for a task that cannot be
     // shown at all.
     let mut action_error: Signal<Option<String>> = use_signal(|| None);
+    let mut refresh_error: Signal<Option<String>> = use_signal(|| None);
     let mut can_edit = use_signal(|| false);
 
     let mut new_comment = use_signal(String::new);
@@ -214,7 +219,7 @@ pub fn TaskDetail(
                 return;
             }
             match task_res {
-                Ok(t) => {
+                Ok(Some(t)) => {
                     let subs = if t.subtask_count > 0 {
                         use_tasks::list_subtasks(&t.project_id, &t.id).await.ok()
                     } else {
@@ -252,10 +257,18 @@ pub fn TaskDetail(
                                 editing_recurrence.set(false);
                             }
                             members.set(p.members);
+                            refresh_error.set(None);
                         }
-                        Err(e) => action_error.set(Some(e)),
+                        Err(e) => refresh_error.set(Some(refresh_failed(&e))),
                     }
                     task.set(Some(t));
+                }
+                Ok(None) => error.set(Some(
+                    "This task was deleted, or you no longer have access to it.".into(),
+                )),
+                // Replacing the panel would throw away what is being typed.
+                Err(e) if task.peek().as_ref().is_some_and(|t| t.id == tid) => {
+                    refresh_error.set(Some(refresh_failed(&e)))
                 }
                 Err(e) => error.set(Some(e)),
             }
@@ -423,6 +436,7 @@ pub fn TaskDetail(
             div { class: "p-4 flex flex-col gap-4",
 
                 ErrorBanner { error: action_error }
+                ErrorBanner { error: refresh_error }
                 if !can_edit() {
                     p { class: "text-sm text-base-content/60", "You can view this task and comment on it." }
                 }
