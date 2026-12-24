@@ -732,3 +732,113 @@ async fn missing_or_other_account_run_cannot_inherit_payments() {
     assert_eq!(list["items"][0]["account_id"], b);
     app.cleanup().await;
 }
+
+/// Imports made by 0.3.2 and earlier recorded no statement history.
+async fn forget_history(app: &TestApp) {
+    use mongodb::bson::{doc, Document};
+    app.db
+        .collection::<Document>("finance_transactions")
+        .update_many(
+            doc! {},
+            doc! {"$unset": {"statement_rows": "", "merged_imports": ""}},
+        )
+        .await
+        .unwrap();
+}
+
+async fn change_date(app: &TestApp) {
+    let list = get(app, "transactions").await;
+    let id = list["items"][0]["id"].as_str().unwrap();
+    app.server
+        .put(&format!("{F}/transactions/{id}"))
+        .json(&json!({"date": "2026-03-04"}))
+        .await
+        .assert_status_ok();
+}
+
+/// Merges the only imported entry into one entered two days earlier.
+async fn merge_into_earlier_entry(app: &TestApp, account: &str) {
+    let body = json!({"account_id": account, "date": "2026-03-03", "amount_minor": -999, "description": "Train"});
+    let manual = create(app, "transactions", body).await;
+    let found = get(app, "transactions/duplicates?days=3").await;
+    let group = &found["groups"][0];
+    let imported = group["transactions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap())
+        .find(|id| *id != manual)
+        .unwrap();
+    app.server
+        .post(&format!("{F}/transactions/merge"))
+        .json(&json!({"merges": [{"keep_id": manual, "remove_ids": [imported], "days": 3, "revisions": group["revisions"]}]}))
+        .await
+        .assert_status_ok();
+}
+
+#[tokio::test]
+async fn an_older_import_that_was_edited_or_merged_is_still_recognized() {
+    for merged in [false, true] {
+        let app = TestApp::new().await;
+        app.register_and_login("alice").await;
+        let a = account(&app, "Account").await;
+        let wrong = schema_with(&app, "amount_sign_convention", json!("positive_debit")).await;
+        let rows = bank_row("ticket");
+        import(&app, &a, &rows).await;
+        forget_history(&app).await;
+        if merged {
+            merge_into_earlier_entry(&app, &a).await;
+        } else {
+            change_date(&app).await;
+        }
+        let before = get(&app, "transactions").await["items"][0]["date"].clone();
+        for _ in 0..2 {
+            let again = import(&app, &a, &rows).await;
+            assert_eq!(
+                (&again["skipped"], &again["errors"]),
+                (&json!(1), &json!(0))
+            );
+        }
+        // The bank's values are known from now on.
+        assert_reference_conflict(&import_with(&app, &a, &wrong, &rows).await);
+        let after = get(&app, "transactions").await;
+        assert_eq!(after["total"], 1);
+        assert_eq!(after["items"][0]["date"], before);
+        app.cleanup().await;
+    }
+}
+
+#[tokio::test]
+async fn a_bank_reference_alone_does_not_claim_an_edited_older_payment() {
+    let app = TestApp::new().await;
+    app.register_and_login("alice").await;
+    let a = account(&app, "Account").await;
+    let schema = schema_with(&app, "bank_ref_column", json!(6)).await;
+    let row = |day: &str| {
+        format!("DE1;{day}.03.26;{day}.03.26;LASTSCHRIFT;gym;;M7;;;;;Shop;DE2;X;-9,99;EUR;Umsatz gebucht\n")
+    };
+    import_with(&app, &a, &schema, &row("05")).await;
+    forget_history(&app).await;
+    change_date(&app).await;
+    let other = import_with(&app, &a, &schema, &row("12")).await;
+    assert_reference_conflict(&other);
+    assert!(other["error_details"][0]["message"]
+        .as_str()
+        .unwrap()
+        .contains("changed after its import"));
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn a_merged_older_payment_keeps_its_booking_date_for_the_bank_reference() {
+    let app = TestApp::new().await;
+    app.register_and_login("alice").await;
+    let a = account(&app, "Account").await;
+    let schema = schema_with(&app, "bank_ref_column", json!(4)).await;
+    let rows = bank_row("ticket");
+    import_with(&app, &a, &schema, &rows).await;
+    forget_history(&app).await;
+    merge_into_earlier_entry(&app, &a).await;
+    assert_eq!(import_with(&app, &a, &schema, &rows).await["skipped"], 1);
+    app.cleanup().await;
+}

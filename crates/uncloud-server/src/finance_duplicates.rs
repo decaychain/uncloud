@@ -190,6 +190,7 @@ fn entered_by_hand(t: &FinanceTransaction) -> bool {
 fn own_import(t: &FinanceTransaction) -> Option<MergedImport> {
     (!entered_by_hand(t)).then(|| MergedImport {
         source_ref: t.source_ref.clone(),
+        date: Some(t.date.date_naive()),
         import_run_id: t.import_run_id,
     })
 }
@@ -217,6 +218,7 @@ pub fn hand_over(t: &mut FinanceTransaction, applied: &HashSet<ObjectId>) -> boo
                 .as_ref()
                 .map(|p| p.source_ref.clone())
                 .or_else(|| t.source_ref.clone()),
+            date: row.payment.as_ref().map(|p| p.date),
             import_run_id: row.import_run_id,
         }
     } else {

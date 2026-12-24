@@ -104,6 +104,9 @@ pub struct StatementRow {
 pub struct MergedImport {
     #[serde(default)]
     pub source_ref: Option<String>,
+    /// The surviving entry can have another date.
+    #[serde(default)]
+    pub date: Option<chrono::NaiveDate>,
     #[serde(default)]
     pub import_run_id: Option<ObjectId>,
 }

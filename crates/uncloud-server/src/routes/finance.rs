@@ -2244,16 +2244,23 @@ pub async fn import_csv(
         let reference = row.source_ref.clone();
         let values = (row.date.date_naive(), row.amount_minor);
         let existing = known.get(&reference);
-        let previous = seen_refs
-            .get(&reference)
-            .copied()
-            .or_else(|| existing.map(|(_, values)| *values));
+        let changed = existing.is_some_and(|known| known.changed);
+        let previous = seen_refs.get(&reference).copied().or_else(|| {
+            existing
+                .filter(|_| !(changed && row.whole_row_ref))
+                .map(|known| known.values)
+        });
         if previous.is_some_and(|prior| prior != values) {
             errors += 1;
             if error_details.len() < 50 {
+                let message = if changed {
+                    "This reference belongs to an entry with a different date or amount that was changed after its import. If this is the same payment, there is nothing to do. Otherwise choose a unique reference column and import again."
+                } else {
+                    "This reference has a different date or amount. Check the date, sign and reference columns. Correct the schema or revert the incorrect import before retrying."
+                };
                 error_details.push(ImportRowError {
                     line,
-                    message: "This reference has a different date or amount. Check the date, sign and reference columns. Correct the schema or revert the incorrect import before retrying.".into(),
+                    message: message.into(),
                 });
             }
             continue;
@@ -2272,7 +2279,7 @@ pub async fn import_csv(
             line,
             import_run_id: Some(run_id),
         };
-        if let Some((id, _)) = existing {
+        if let Some(KnownPayment { id, .. }) = existing {
             let sighting =
                 bson::to_bson(&position).map_err(|e| AppError::Internal(e.to_string()))?;
             let result = txns
@@ -2335,6 +2342,14 @@ pub async fn import_csv(
 
 type PaymentValues = (chrono::NaiveDate, i64);
 
+struct KnownPayment {
+    id: ObjectId,
+    values: PaymentValues,
+    /// Edited or merged since an import that did not record the bank's values
+    /// yet, so `values` may be the user's.
+    changed: bool,
+}
+
 /// Resolve both primary and merged references under the owner write lock.
 /// Older entries lack original bank values, so compare against the ledger.
 async fn known_payments(
@@ -2342,7 +2357,7 @@ async fn known_payments(
     owner: ObjectId,
     account: ObjectId,
     parsed: &[std::result::Result<ParsedRow, ParseError>],
-) -> Result<HashMap<String, (ObjectId, PaymentValues)>> {
+) -> Result<HashMap<String, KnownPayment>> {
     let refs: Vec<_> = parsed
         .iter()
         .flatten()
@@ -2360,18 +2375,29 @@ async fn known_payments(
             })
             .await?;
         while let Some(t) = existing.try_next().await? {
-            let ledger = (t.id, (t.date.date_naive(), t.amount_minor));
-            for reference in t
-                .source_ref
-                .into_iter()
-                .chain(t.merged_imports.into_iter().filter_map(|m| m.source_ref))
-            {
-                known.insert(reference, ledger);
+            let ledger_date = t.date.date_naive();
+            let merged = t.merged_imports.into_iter().filter_map(|m| {
+                let date = m.date.unwrap_or(ledger_date);
+                m.source_ref.map(|reference| (reference, date))
+            });
+            for (reference, date) in merged.chain(t.source_ref.map(|r| (r, ledger_date))) {
+                known.insert(
+                    reference,
+                    KnownPayment {
+                        id: t.id,
+                        values: (date, t.amount_minor),
+                        changed: t.updated_at != t.created_at,
+                    },
+                );
             }
             for payment in t.statement_rows.into_iter().filter_map(|r| r.payment) {
                 known.insert(
                     payment.source_ref,
-                    (t.id, (payment.date, payment.amount_minor)),
+                    KnownPayment {
+                        id: t.id,
+                        values: (payment.date, payment.amount_minor),
+                        changed: false,
+                    },
                 );
             }
         }
