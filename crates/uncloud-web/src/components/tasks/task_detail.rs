@@ -9,7 +9,7 @@ use uncloud_common::{
 };
 
 use super::task_text::{Draft, TaskText, TextField};
-use super::{label_color_for, permission_in, ErrorBanner, LABEL_PALETTE};
+use super::{label_color_for, permission_in, ErrorBanner, UnsavedText, LABEL_PALETTE};
 use crate::components::file_open_viewer::FileOpenViewer;
 use crate::hooks::use_events::use_events;
 use crate::hooks::use_file_opener::{use_file_opener, FileOpenTarget};
@@ -89,6 +89,18 @@ fn refresh_failed(reason: &str) -> String {
     format!("Could not load the latest version of this task. {reason}")
 }
 
+/// Text that can no longer be saved, for copying.
+#[component]
+fn LostText(label: String, text: String, on_discard: EventHandler<()>) -> Element {
+    rsx! {
+        div { class: "my-4 space-y-2",
+            h3 { class: "font-semibold", "{label} (unsaved)" }
+            p { class: "whitespace-pre-wrap break-words select-text", "{text}" }
+            button { class: "btn btn-sm", onclick: move |_| on_discard.call(()), "Discard draft" }
+        }
+    }
+}
+
 #[component]
 pub fn TaskDetail(
     task_id: String,
@@ -120,18 +132,56 @@ pub fn TaskDetail(
     let mut title_draft = use_signal(|| None::<Draft>);
     let mut note_draft = use_signal(|| None::<Draft>);
     let mut description_draft = use_signal(|| None::<Draft>);
+    let mut new_comment = use_signal(String::new);
+    let mut editing_comment_id: Signal<Option<String>> = use_signal(|| None);
+    let mut comment_edit_draft = use_signal(String::new);
     let mut unavailable = use_signal(|| false);
     let on_unavailable = use_callback(move |()| {
         unavailable.set(true);
         can_edit.set(false);
         task.set(None);
+        let edit_unchanged = comments.peek().iter().any(|c| {
+            editing_comment_id.peek().as_deref() == Some(c.id.as_str())
+                && *comment_edit_draft.peek() == c.body
+        });
+        if edit_unchanged {
+            editing_comment_id.set(None);
+        }
         comments.set(Vec::new());
         subtasks.set(Vec::new());
     });
 
-    let mut new_comment = use_signal(String::new);
-    let mut editing_comment_id: Signal<Option<String>> = use_signal(|| None);
-    let mut comment_edit_draft = use_signal(String::new);
+    let unsaved_text = try_use_context::<UnsavedText>();
+    use_effect(move || {
+        let Some(UnsavedText(mut unsaved)) = unsaved_text else {
+            return;
+        };
+        let has_text = [
+            (TextField::Title, title_draft),
+            (TextField::Note, note_draft),
+            (TextField::Description, description_draft),
+        ]
+        .iter()
+        .any(|(field, draft)| {
+            let draft = draft.read();
+            draft
+                .as_ref()
+                .is_some_and(|d| d.changed_text(*field).is_some())
+        }) || !new_comment.read().trim().is_empty()
+            || editing_comment_id.read().is_some();
+        if *unsaved.peek() != has_text {
+            unsaved.set(has_text);
+        }
+    });
+    use_drop(move || {
+        if let Some(UnsavedText(mut unsaved)) = unsaved_text {
+            // The page may be going away together with the panel.
+            if let Ok(mut unsaved) = unsaved.try_write() {
+                *unsaved = false;
+            }
+        }
+    });
+
     let mut confirm_delete_comment_id: Signal<Option<String>> = use_signal(|| None);
     let mut new_subtask_title = use_signal(String::new);
     let mut adding_subtask = use_signal(|| false);
@@ -365,16 +415,18 @@ pub fn TaskDetail(
             div { class: "fixed inset-0 bg-black/30 z-40", onclick: move |_| on_close.call(()) }
             div {
                 class: "fixed top-0 right-0 h-full w-[28rem] max-w-full bg-base-100 shadow-xl z-50 p-6 overflow-y-auto",
-                style: "padding-top: calc(1.5rem + env(safe-area-inset-top))",
+                style: "padding-top: calc(1.5rem + env(safe-area-inset-top)); padding-bottom: calc(1.5rem + env(safe-area-inset-bottom))",
                 div { class: "alert alert-error", "This task was deleted, or you no longer have access to it." }
                 for (label, field, mut draft) in drafts {
                     if let Some(text) = draft.read().as_ref().and_then(|d| d.changed_text(field)) {
-                        div { key: "{label}", class: "my-4 space-y-2",
-                            h3 { class: "font-semibold", "{label} (unsaved)" }
-                            p { class: "whitespace-pre-wrap break-words select-text", "{text}" }
-                            button { class: "btn btn-sm", onclick: move |_| draft.set(None), "Discard draft" }
-                        }
+                        LostText { key: "{label}", label, text, on_discard: move |_| draft.set(None) }
                     }
+                }
+                if !new_comment.read().trim().is_empty() {
+                    LostText { label: "Comment", text: new_comment(), on_discard: move |_| new_comment.set(String::new()) }
+                }
+                if editing_comment_id.read().is_some() {
+                    LostText { label: "Edited comment", text: comment_edit_draft(), on_discard: move |_| editing_comment_id.set(None) }
                 }
                 button { class: "btn btn-sm mt-4", onclick: move |_| on_close.call(()), "Close" }
             }

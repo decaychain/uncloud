@@ -281,9 +281,17 @@ pub fn TasksAssignedPage() -> Element {
     }
 }
 
+/// Set while the open task panel holds text that exists nowhere else, so that
+/// the project page does not leave and take the panel with it.
+#[derive(Clone, Copy)]
+struct UnsavedText(Signal<bool>);
+
 #[component]
 pub fn TasksProjectPage(project_id: String) -> Element {
     let nav = use_navigator();
+    let unsaved = use_context_provider(|| UnsavedText(Signal::new(false))).0;
+    // Deleted, or the user was removed from it.
+    let mut project_gone = use_signal(|| false);
     let mut view_mode: Signal<ProjectView> =
         use_signal(|| load_view_mode().unwrap_or(ProjectView::Board));
     let mut project_name = use_signal(|| String::new());
@@ -320,7 +328,14 @@ pub fn TasksProjectPage(project_id: String) -> Element {
     let mut pid_sig = use_signal(|| project_id.clone());
     if *pid_sig.peek() != project_id {
         pid_sig.set(project_id.clone());
+        project_gone.set(false);
     }
+
+    use_effect(move || {
+        if project_gone() && !unsaved() {
+            nav.push(crate::router::Route::Tasks {});
+        }
+    });
 
     // Fetch project to get name + default_view, and the project's label catalogue
     use_effect(move || {
@@ -355,13 +370,14 @@ pub fn TasksProjectPage(project_id: String) -> Element {
                 return;
             }
             if let Ok(projects) = use_tasks::list_projects().await {
-                match projects.into_iter().find(|p| p.id == pid) {
+                if pid != *pid_sig.peek() {
+                    return;
+                }
+                let project = projects.into_iter().find(|p| p.id == pid);
+                project_gone.set(project.is_none());
+                match project {
                     Some(project) => show_project(project),
-                    // Deleted, or the user was removed from it.
-                    None => {
-                        nav.push(crate::router::Route::Tasks {});
-                        return;
-                    }
+                    None => return,
                 }
             }
             if let Ok(ls) = use_tasks::list_labels(&pid).await {

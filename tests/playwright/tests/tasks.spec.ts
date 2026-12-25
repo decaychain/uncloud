@@ -206,6 +206,53 @@ test.describe("Tasks", () => {
     await expect(alert).toContainText("This task was deleted");
   });
 
+  test("comments being written survive the deletion of the task", async ({ page, request }) => {
+    const project = await newProject(request);
+    const task = await newTask(request, project, "Paint");
+    await create(request, `${task.id}/comments`, { body: "Blue" });
+    await open(page, project, "List");
+    await page.getByText("Paint", { exact: true }).click();
+    const panel = detail(page);
+    await panel.getByPlaceholder("Write a comment...").fill("unsent comment");
+    await panel.getByRole("button", { name: "Edit", exact: true }).click();
+    await panel.locator("textarea").first().fill("Dark blue");
+    await request.delete(`${API}/${task.id}`);
+    await expect(panel).toContainText("This task was deleted");
+    await expect(panel).toContainText("unsent comment");
+    await expect(panel).toContainText("Dark blue");
+    for (const left of [1, 0]) {
+      await panel.getByRole("button", { name: "Discard draft" }).first().click();
+      await expect(panel.getByRole("button", { name: "Discard draft" })).toHaveCount(left);
+    }
+  });
+
+  for (const how of ["removed from", "deleted"]) {
+    test(`unsaved text stays when the project is ${how === "deleted" ? "deleted" : "lost"}`, async ({ browser, request, baseURL }) => {
+      const friend = await signInFriend(request, baseURL!);
+      const project = await newProject(request);
+      await newTask(request, project, "Paint");
+      const me = await (await friend.get("/api/auth/me")).json();
+      await create(request, `projects/${project.id}/members`, { user_id: me.id, permission: "editor" });
+      const context = await browser.newContext({ baseURL, storageState: await friend.storageState() });
+      const theirs = await context.newPage();
+      await open(theirs, project, "List");
+      await theirs.getByText("Paint", { exact: true }).click();
+      const note = field(theirs, "Status Note");
+      await expect(note).toBeEnabled();
+      await note.fill("unfinished");
+      const path = `${API}/projects/${project.id}`;
+      await request.delete(how === "deleted" ? path : `${path}/members/${me.id}`);
+      await expect(detail(theirs)).toContainText("you no longer have access");
+      await expect(theirs.getByRole("link", { name: "House" })).toHaveCount(0);
+      await expect(detail(theirs)).toContainText("unfinished");
+      await expect(theirs).toHaveURL(new RegExp(`/tasks/project/${project.id}$`));
+      await detail(theirs).getByRole("button", { name: "Close" }).click();
+      await expect(theirs).toHaveURL(/\/tasks$/);
+      await context.close();
+      await friend.dispose();
+    });
+  }
+
   test("project events cannot reopen a deleted task during an outage", async ({ page, request }) => {
     const project = await newProject(request);
     const task = await newTask(request, project, "Paint");
