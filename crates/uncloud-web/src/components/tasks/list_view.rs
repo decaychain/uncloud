@@ -251,8 +251,7 @@ pub fn ListView(
     available_labels: Signal<Vec<TaskLabelResponse>>,
     can_edit: bool,
     open_task: Signal<Option<OpenTask>>,
-    /// Counts the changes made in the task panel.
-    changes: Signal<u32>,
+    changes: Signal<Option<super::PanelChange>>,
 ) -> Element {
     let mut sections: Signal<Vec<TaskSectionResponse>> = use_signal(Vec::new);
     let mut tasks: Signal<Vec<TaskResponse>> = use_signal(Vec::new);
@@ -332,19 +331,7 @@ pub fn ListView(
         label_filter.set(HashSet::new());
     }
 
-    use_effect(move || {
-        if changes() == 0 {
-            return;
-        }
-        let pid = pid_sig.peek().clone();
-        spawn(async move {
-            if let Ok(t) = use_tasks::list_all_tasks(&pid).await {
-                if pid == *pid_sig.peek() {
-                    tasks.set(t);
-                }
-            }
-        });
-    });
+    super::use_panel_changes(changes, pid_sig, tasks, true);
 
     // Live updates: refetch on TaskChanged for the current project.
     use_events(move |evt| {
@@ -899,12 +886,12 @@ pub fn ListView(
                                                             r#type: "text",
                                                             placeholder: "Task title...",
                                                             autofocus: true,
-                                                            readonly: creating_task(),
+                                                            readonly: !can_edit || creating_task(),
                                                             value: "{add_title}",
                                                             oninput: move |e| add_title.set(e.value()),
                                                             onkeydown: move |e: KeyboardEvent| {
                                                                 if *creating_task.peek() { return; }
-                                                                if e.key() == Key::Enter && !e.is_auto_repeating() {
+                                                                if can_edit && e.key() == Key::Enter && !e.is_auto_repeating() {
                                                                     let title = add_title.peek().trim().to_string();
                                                                     if title.is_empty() {
                                                                         adding_to_section.set(None);
@@ -1099,12 +1086,12 @@ pub fn ListView(
                                                     r#type: "text",
                                                     placeholder: "Task title...",
                                                     autofocus: true,
-                                                    readonly: creating_task(),
+                                                    readonly: !can_edit || creating_task(),
                                                     value: "{add_title}",
                                                     oninput: move |e| add_title.set(e.value()),
                                                     onkeydown: move |e: KeyboardEvent| {
                                                         if *creating_task.peek() { return; }
-                                                        if e.key() == Key::Enter && !e.is_auto_repeating() {
+                                                        if can_edit && e.key() == Key::Enter && !e.is_auto_repeating() {
                                                             let title = add_title.peek().trim().to_string();
                                                             if title.is_empty() {
                                                                 adding_to_section.set(None);
@@ -1175,12 +1162,12 @@ pub fn ListView(
                         r#type: "text",
                         autofocus: true,
                         placeholder: "Section name...",
-                        readonly: creating_section(),
+                        readonly: !can_edit || creating_section(),
                         value: "{new_section_name}",
                         oninput: move |e| new_section_name.set(e.value()),
                         onkeydown: move |e: KeyboardEvent| {
                             if *creating_section.peek() { return; }
-                            if e.key() == Key::Enter && !e.is_auto_repeating() {
+                            if can_edit && e.key() == Key::Enter && !e.is_auto_repeating() {
                                 let name = new_section_name.peek().trim().to_string();
                                 if !name.is_empty() {
                                     let pid = pid_sig.peek().clone();

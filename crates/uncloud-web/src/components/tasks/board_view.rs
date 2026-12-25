@@ -126,8 +126,7 @@ pub fn BoardView(
     available_labels: Signal<Vec<TaskLabelResponse>>,
     can_edit: bool,
     open_task: Signal<Option<OpenTask>>,
-    /// Counts the changes made in the task panel.
-    changes: Signal<u32>,
+    changes: Signal<Option<super::PanelChange>>,
 ) -> Element {
     let mut open_task = open_task;
     let mut project: Signal<Option<TaskProjectResponse>> = use_signal(|| None);
@@ -179,19 +178,7 @@ pub fn BoardView(
         label_filter.set(HashSet::new());
     }
 
-    use_effect(move || {
-        if changes() == 0 {
-            return;
-        }
-        let pid = pid_sig.peek().clone();
-        spawn(async move {
-            if let Ok(t) = use_tasks::list_top_level_tasks(&pid).await {
-                if pid == *pid_sig.peek() {
-                    tasks.set(t);
-                }
-            }
-        });
-    });
+    super::use_panel_changes(changes, pid_sig, tasks, false);
 
     // Live updates: refetch tasks when a TaskChanged event for the current
     // project arrives (covers both same-tab actions on shared docs and
@@ -467,12 +454,12 @@ pub fn BoardView(
                                                     r#type: "text",
                                                     placeholder: "Task title...",
                                                     autofocus: true,
-                                                    readonly: creating(),
+                                                    readonly: !can_edit || creating(),
                                                     value: "{add_title}",
                                                     oninput: move |e| add_title.set(e.value()),
                                                     onkeydown: move |e: KeyboardEvent| {
                                                         if *creating.peek() { return; }
-                                                        if e.key() == Key::Enter && !e.is_auto_repeating() {
+                                                        if can_edit && e.key() == Key::Enter && !e.is_auto_repeating() {
                                                             let title = add_title.peek().trim().to_string();
                                                             if title.is_empty() {
                                                                 adding_to.set(None);

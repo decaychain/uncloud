@@ -441,6 +441,66 @@ test.describe("Tasks", () => {
     return { house, other };
   }
 
+  const projectLink = (page: Page, name: string) => page.getByRole("link", { name, exact: true });
+
+  test("a retained panel recovers drafts when its project disappears and the task read fails", async ({ page, request }) => {
+    const { house, other } = await twoProjects(request);
+    const path = `${API}/projects/${house.id}`;
+    const [task] = await (await request.get(`${path}/tasks`)).json();
+    await open(page, house, "List");
+    await page.getByText("House task", { exact: true }).click();
+    const panel = detail(page);
+    await panel.getByPlaceholder("Write a comment...").fill("unfinished");
+    await projectLink(page, "Other").click();
+    await expect(page.getByText("Other task", { exact: true })).toBeVisible();
+
+    await page.route(`**${API}/${task.id}`, (route) => route.fulfill({ status: 502, body: "{}" }));
+    expect((await request.delete(path)).ok()).toBeTruthy();
+    await expect(projectLink(page, "House")).toHaveCount(0);
+    await expect(panel).toContainText("you no longer have access");
+    await expect(panel).toContainText("unfinished");
+    await expect(field(page, "Priority")).toHaveCount(0);
+    await panel.getByRole("button", { name: "Close" }).click();
+    await expect(panel).toHaveCount(0);
+    await expect(page).toHaveURL(new RegExp(`/tasks/project/${other.id}$`));
+    await expect(page.getByText("Other task", { exact: true })).toBeVisible();
+  });
+
+  test("a viewer cannot edit when the next project's metadata fails to load", async ({ request, browser, baseURL }) => {
+    const friend = await signInFriend(request, baseURL!);
+    const context = await browser.newContext({ baseURL, storageState: await friend.storageState() });
+    try {
+      const me = await (await friend.get("/api/auth/me")).json();
+      const { house, other } = await twoProjects(request);
+      for (const project of [house, other]) {
+        await create(request, `projects/${project.id}/members`, { user_id: me.id, permission: "viewer" });
+      }
+      const page = await context.newPage();
+      await open(page, house, "List");
+      await expect(page.getByText("View only")).toBeVisible();
+      await page.route(`**${API}/projects/${other.id}`, (route) => route.fulfill({ status: 502, body: "{}" }));
+      await projectLink(page, "Other").click();
+      await expect(page.getByText("Other task", { exact: true })).toBeVisible();
+      await expect(page.getByText("+ Add task")).toHaveCount(0);
+      await expect(page.getByText("+ New section")).toHaveCount(0);
+
+      // A quick-add field already open when access changes keeps its text.
+      await page.unroute(`**${API}/projects/${other.id}`);
+      const member = `${API}/projects/${other.id}/members/${me.id}`;
+      await request.put(member, { data: { permission: "editor" } });
+      await page.getByText("+ Add task").click();
+      const draft = page.getByPlaceholder("Task title...");
+      await draft.fill("unfinished");
+      await request.put(member, { data: { permission: "viewer" } });
+      await expect(page.getByText("View only")).toBeVisible();
+      await expect(draft).toHaveValue("unfinished");
+      await expect(draft).not.toBeEditable();
+    } finally {
+      await context.close();
+      await friend.dispose();
+    }
+  });
+
   // Holds the answers to matching reads back until released.
   async function holdReads(page: Page, url: RegExp) {
     let release!: () => void;
@@ -454,8 +514,6 @@ test.describe("Tasks", () => {
     });
     return { release, held: () => held };
   }
-
-  const projectLink = (page: Page, name: string) => page.getByRole("link", { name, exact: true });
 
   test("a slow answer does not put another project's name on the page", async ({ page, request }) => {
     const { house, other } = await twoProjects(request);
@@ -483,6 +541,25 @@ test.describe("Tasks", () => {
   });
 
   for (const view of ["Board", "List"] as const) {
+    test(`a confirmed deletion survives a failed task refresh: ${view}`, async ({ page, request }) => {
+      const project = await newProject(request);
+      const task = await newTask(request, project, "Paint");
+      await newTask(request, project, "Keep");
+      await open(page, project, view);
+      const row = page.getByText("Paint", { exact: true });
+      await row.click();
+      await detail(page).getByRole("button", { name: "Delete task" }).click();
+      const path = `${API}/projects/${project.id}/tasks`;
+      await page.route(`**${path}**`, (route) => route.fulfill({ status: 502, body: "{}" }));
+      const refresh = page.waitForResponse((r) => r.url().includes(path) && r.status() === 502);
+      await detail(page).getByRole("button", { name: "Delete", exact: true }).click();
+      await refresh;
+      await expect(detail(page)).toHaveCount(0);
+      expect((await request.get(`${API}/${task.id}`)).status()).toBe(404);
+      await expect(row).toHaveCount(0);
+      await expect(page.getByText("Keep", { exact: true })).toBeVisible();
+    });
+
     test(`a slow reload stays in its project: ${view}`, async ({ page, request }) => {
       const { house } = await twoProjects(request);
       await open(page, house, view);

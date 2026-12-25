@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use uncloud_common::{
     ProjectPermission, ProjectView, ServerEvent, TaskLabelResponse, TaskProjectResponse,
-    TaskResponse,
+    TaskResponse, TaskStatus,
 };
 
 pub use schedule_view::ScheduleView;
@@ -328,6 +328,60 @@ pub struct OpenTask {
     task_id: String,
 }
 
+#[derive(Clone)]
+pub struct PanelChange {
+    project_id: String,
+    deleted_task_id: Option<String>,
+}
+
+fn remove_deleted_task(rows: &mut Vec<TaskResponse>, id: &str) {
+    let Some(index) = rows.iter().position(|t| t.id == id) else {
+        return; // A live refresh already removed it.
+    };
+    let deleted = rows.remove(index);
+    if let Some(parent_id) = deleted.parent_task_id {
+        if let Some(parent) = rows.iter_mut().find(|t| t.id == parent_id) {
+            parent.subtask_count = parent.subtask_count.saturating_sub(1);
+            if deleted.status == TaskStatus::Done {
+                parent.subtask_done_count = parent.subtask_done_count.saturating_sub(1);
+            }
+        }
+    } else {
+        rows.retain(|t| t.parent_task_id.as_deref() != Some(id));
+    }
+}
+
+/// Apply confirmed deletions even if the subsequent refresh fails.
+fn use_panel_changes(
+    changes: Signal<Option<PanelChange>>,
+    pid_sig: Signal<String>,
+    mut tasks: Signal<Vec<TaskResponse>>,
+    include_subtasks: bool,
+) {
+    use_effect(move || {
+        let Some(change) = changes() else { return };
+        let pid = change.project_id;
+        if pid != *pid_sig.peek() {
+            return;
+        }
+        if let Some(id) = change.deleted_task_id {
+            remove_deleted_task(&mut tasks.write(), &id);
+        }
+        spawn(async move {
+            let result = if include_subtasks {
+                use_tasks::list_all_tasks(&pid).await
+            } else {
+                use_tasks::list_top_level_tasks(&pid).await
+            };
+            if let Ok(rows) = result {
+                if pid == *pid_sig.peek() {
+                    tasks.set(rows);
+                }
+            }
+        });
+    });
+}
+
 #[component]
 pub fn TasksProjectPage(project_id: String) -> Element {
     let nav = use_navigator();
@@ -338,6 +392,8 @@ pub fn TasksProjectPage(project_id: String) -> Element {
         unsaved: Signal::new(false),
         project_gone: Signal::new(None),
     });
+    // A retained panel can belong to a different project than the page.
+    let mut page_gone = use_signal(|| false);
     let mut view_mode: Signal<ProjectView> =
         use_signal(|| load_view_mode().unwrap_or(ProjectView::Board));
     let mut project_name = use_signal(|| String::new());
@@ -374,7 +430,7 @@ pub fn TasksProjectPage(project_id: String) -> Element {
     let mut pid_sig = use_signal(|| project_id.clone());
     if *pid_sig.peek() != project_id {
         pid_sig.set(project_id.clone());
-        project_gone.set(None);
+        page_gone.set(false);
         // Until the new project has loaded, nothing may show or edit it under
         // the previous one's name.
         show_settings.set(false);
@@ -385,7 +441,7 @@ pub fn TasksProjectPage(project_id: String) -> Element {
     }
 
     use_effect(move || {
-        if project_gone.read().is_some() && !unsaved() {
+        if page_gone() && !unsaved() {
             nav.push(crate::router::Route::Tasks {});
         }
     });
@@ -395,16 +451,14 @@ pub fn TasksProjectPage(project_id: String) -> Element {
     let mut open_task: Signal<Option<OpenTask>> = use_signal(|| None);
     let mut open_task_refresh = use_signal(|| 0u32);
     let mut open_task_labels: Signal<Vec<TaskLabelResponse>> = use_signal(Vec::new);
-    let mut changes = use_signal(|| 0u32);
-    let mut panel_changed = move || {
-        let next = changes.peek().wrapping_add(1);
-        changes.set(next);
-    };
+    let mut changes: Signal<Option<PanelChange>> = use_signal(|| None);
     // The panel's own request for the labels may fail.
     use_effect(move || {
         if open_task.read().is_some() {
             let labels = available_labels.peek().clone();
             open_task_labels.set(labels);
+        } else {
+            project_gone.set(None);
         }
     });
     use_effect(move || {
@@ -463,19 +517,31 @@ pub fn TasksProjectPage(project_id: String) -> Element {
             return;
         };
         spawn(async move {
-            if pid != *pid_sig.peek() {
+            let panel_matches = || {
+                open_task
+                    .peek()
+                    .as_ref()
+                    .is_some_and(|t| t.project_id == pid)
+            };
+            if pid != *pid_sig.peek() && !panel_matches() {
                 return;
             }
             if let Ok(projects) = use_tasks::list_projects().await {
+                let project = projects.into_iter().find(|p| p.id == pid);
+                if panel_matches() && project.is_none() {
+                    project_gone.set(Some(pid.clone()));
+                }
                 if pid != *pid_sig.peek() {
                     return;
                 }
-                let project = projects.into_iter().find(|p| p.id == pid);
-                project_gone.set(project.is_none().then(|| pid.clone()));
+                page_gone.set(project.is_none());
                 match project {
                     Some(project) => show_project(project),
                     None => return,
                 }
+            }
+            if pid != *pid_sig.peek() {
+                return;
             }
             if let Ok(ls) = use_tasks::list_labels(&pid).await {
                 if pid == *pid_sig.peek() {
@@ -486,7 +552,10 @@ pub fn TasksProjectPage(project_id: String) -> Element {
     });
 
     let is_admin = permission() == Some(ProjectPermission::Admin);
-    let can_edit = permission() != Some(ProjectPermission::Viewer);
+    let can_edit = matches!(
+        permission(),
+        Some(ProjectPermission::Editor | ProjectPermission::Admin)
+    );
 
     rsx! {
         div { class: "p-4",
@@ -515,7 +584,7 @@ pub fn TasksProjectPage(project_id: String) -> Element {
                             }
                         }
                     }
-                    if !can_edit {
+                    if permission() == Some(ProjectPermission::Viewer) {
                         span { class: "badge badge-ghost badge-sm shrink-0", "View only" }
                     }
                 }
@@ -611,11 +680,18 @@ pub fn TasksProjectPage(project_id: String) -> Element {
                         let labels = open_task_labels.peek().clone();
                         available_labels.set(labels);
                     }
-                    panel_changed();
+                    changes.set(Some(PanelChange {
+                        project_id: open.project_id.clone(),
+                        deleted_task_id: None,
+                    }));
                 },
-                on_deleted: move |_| {
-                    open_task.set(None);
-                    panel_changed();
+                on_deleted: move |id| {
+                    if let Some(task) = open_task.write().take() {
+                        changes.set(Some(PanelChange {
+                            project_id: task.project_id,
+                            deleted_task_id: Some(id),
+                        }));
+                    }
                 },
             }
         }
@@ -675,6 +751,24 @@ mod tests {
 
     fn order(tasks: &[TaskResponse]) -> String {
         tasks.iter().map(|t| t.id.as_str()).collect()
+    }
+
+    #[test]
+    fn local_deletion_updates_counts_once_and_removes_children() {
+        let mut parent = task("a", TaskStatus::Todo);
+        parent.subtask_count = 2;
+        parent.subtask_done_count = 1;
+        let mut done = task("b", TaskStatus::Done);
+        let mut todo = task("c", TaskStatus::Todo);
+        done.parent_task_id = Some(parent.id.clone());
+        todo.parent_task_id = Some(parent.id.clone());
+        let mut rows = vec![parent, done, todo, task("d", TaskStatus::Todo)];
+        remove_deleted_task(&mut rows, "b");
+        remove_deleted_task(&mut rows, "b");
+        assert_eq!(rows[0].subtask_count, 1);
+        assert_eq!(rows[0].subtask_done_count, 0);
+        remove_deleted_task(&mut rows, "a");
+        assert_eq!(order(&rows), "d");
     }
 
     #[test]
