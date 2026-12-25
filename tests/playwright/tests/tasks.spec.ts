@@ -226,6 +226,117 @@ test.describe("Tasks", () => {
     }
   });
 
+  test("comment and subtask drafts stay editable after a failed submission", async ({ page, request }) => {
+    const project = await newProject(request);
+    const task = await newTask(request, project, "Paint");
+    await open(page, project, "List");
+    await page.getByText("Paint", { exact: true }).click();
+    const panel = detail(page);
+    const failOnce = (path: string) => page.route(`**${API}/${path}`, route =>
+      route.fulfill({ status: 502, body: "{}" }), { times: 1 });
+    const error = panel.locator(".alert-error");
+
+    const comment = panel.getByPlaceholder("Write a comment...");
+    await comment.fill("Blue");
+    await failOnce(`${task.id}/comments`);
+    await comment.press("Enter");
+    await expect(error).toBeVisible();
+    await expect(comment).toHaveValue("Blue");
+    await comment.press("Enter");
+    await expect(comment).toHaveValue("");
+    await expect(panel.getByText("Blue", { exact: true })).toBeVisible();
+
+    const [saved] = await (await request.get(`${API}/${task.id}/comments`)).json();
+    await panel.getByRole("button", { name: "Edit", exact: true }).click();
+    const edit = panel.locator("textarea").first();
+    await edit.fill("Dark blue");
+    await failOnce(`comments/${saved.id}`);
+    const save = panel.getByRole("button", { name: "Save", exact: true });
+    await save.click();
+    await expect(error).toBeVisible();
+    await expect(edit).toHaveValue("Dark blue");
+    await save.click();
+    await expect(panel.getByText("Dark blue", { exact: true })).toBeVisible();
+
+    await panel.getByRole("button", { name: "+ Add", exact: true }).click();
+    const title = panel.getByPlaceholder("Subtask title...");
+    await title.fill("Buy brushes");
+    await failOnce(`${task.id}/subtasks`);
+    await title.press("Enter");
+    await expect(error).toBeVisible();
+    await expect(title).toHaveValue("Buy brushes");
+    await title.press("Enter");
+    await expect(title).toHaveCount(0);
+    await expect(panel.getByText("Buy brushes", { exact: true })).toBeVisible();
+    await expect(error).toHaveCount(0);
+  });
+
+  for (const kind of ["comment", "edited comment", "subtask"]) {
+    test(`a pending ${kind} survives project deletion`, async ({ page, request }) => {
+      const project = await newProject(request);
+      const task = await newTask(request, project, "Paint");
+      const comment = await create(request, `${task.id}/comments`, { body: "Blue" });
+      await open(page, project, "List");
+      await page.getByText("Paint", { exact: true }).click();
+      const panel = detail(page);
+      const path = kind === "edited comment"
+        ? `${API}/comments/${comment.id}`
+        : `${API}/${task.id}/${kind === "subtask" ? "subtasks" : "comments"}`;
+      const method = kind === "edited comment" ? "PUT" : "POST";
+      let release!: () => void;
+      const wait = new Promise<void>(resolve => { release = resolve; });
+      await page.route(`**${path}`, async route => {
+        if (route.request().method() !== method) return route.continue();
+        await wait;
+        await route.fulfill({ status: 404, body: "{}" });
+      });
+      const started = page.waitForRequest(r => r.url().endsWith(path) && r.method() === method);
+      const finished = page.waitForResponse(r => r.url().endsWith(path) && r.request().method() === method);
+      try {
+        if (kind === "comment") {
+          await panel.getByPlaceholder("Write a comment...").fill("unfinished");
+          await panel.getByRole("button", { name: "Send" }).click();
+        } else if (kind === "edited comment") {
+          await panel.getByRole("button", { name: "Edit", exact: true }).click();
+          await panel.locator("textarea").first().fill("unfinished");
+          await panel.getByRole("button", { name: "Save", exact: true }).click();
+        } else {
+          await panel.getByRole("button", { name: "+ Add", exact: true }).click();
+          const title = panel.getByPlaceholder("Subtask title...");
+          await title.fill("unfinished");
+          await title.press("Enter");
+        }
+        await started;
+        await request.delete(`${API}/projects/${project.id}`);
+        await expect(panel).toContainText("This task was deleted");
+        await expect(panel).toContainText("unfinished");
+      } finally {
+        release();
+      }
+      await finished;
+      await expect(panel).toContainText("unfinished");
+      await panel.getByRole("button", { name: "Discard draft" }).click();
+      await expect(page).toHaveURL(/\/tasks$/);
+    });
+  }
+
+  test("an unfinished subtask survives project loss even if the task refresh fails", async ({ page, request }) => {
+    const project = await newProject(request);
+    const task = await newTask(request, project, "Paint");
+    await open(page, project, "List");
+    await page.getByText("Paint", { exact: true }).click();
+    const panel = detail(page);
+    await panel.getByRole("button", { name: "+ Add", exact: true }).click();
+    await panel.getByPlaceholder("Subtask title...").fill("Buy brushes");
+    await page.route(`**${API}/${task.id}`, route => route.fulfill({ status: 502, body: "{}" }));
+    await request.delete(`${API}/projects/${project.id}`);
+    await expect(panel).toContainText("This task was deleted");
+    await expect(panel).toContainText("Buy brushes");
+    await expect(panel.locator("input")).toHaveCount(0);
+    await panel.getByRole("button", { name: "Close" }).click();
+    await expect(page).toHaveURL(/\/tasks$/);
+  });
+
   for (const how of ["removed from", "deleted"]) {
     test(`unsaved text stays when the project is ${how === "deleted" ? "deleted" : "lost"}`, async ({ browser, request, baseURL }) => {
       const friend = await signInFriend(request, baseURL!);

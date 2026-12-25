@@ -281,17 +281,24 @@ pub fn TasksAssignedPage() -> Element {
     }
 }
 
-/// Set while the open task panel holds text that exists nowhere else, so that
-/// the project page does not leave and take the panel with it.
+/// The project page defers navigation while the panel has drafts. The panel
+/// can also learn of access loss here if its own refresh fails.
 #[derive(Clone, Copy)]
-struct UnsavedText(Signal<bool>);
+struct ProjectPanelState {
+    unsaved: Signal<bool>,
+    project_gone: Signal<bool>,
+}
 
 #[component]
 pub fn TasksProjectPage(project_id: String) -> Element {
     let nav = use_navigator();
-    let unsaved = use_context_provider(|| UnsavedText(Signal::new(false))).0;
-    // Deleted, or the user was removed from it.
-    let mut project_gone = use_signal(|| false);
+    let ProjectPanelState {
+        unsaved,
+        mut project_gone,
+    } = use_context_provider(|| ProjectPanelState {
+        unsaved: Signal::new(false),
+        project_gone: Signal::new(false),
+    });
     let mut view_mode: Signal<ProjectView> =
         use_signal(|| load_view_mode().unwrap_or(ProjectView::Board));
     let mut project_name = use_signal(|| String::new());

@@ -9,7 +9,7 @@ use uncloud_common::{
 };
 
 use super::task_text::{Draft, TaskText, TextField};
-use super::{label_color_for, permission_in, ErrorBanner, UnsavedText, LABEL_PALETTE};
+use super::{label_color_for, permission_in, ErrorBanner, ProjectPanelState, LABEL_PALETTE};
 use crate::components::file_open_viewer::FileOpenViewer;
 use crate::hooks::use_events::use_events;
 use crate::hooks::use_file_opener::{use_file_opener, FileOpenTarget};
@@ -135,8 +135,17 @@ pub fn TaskDetail(
     let mut new_comment = use_signal(String::new);
     let mut editing_comment_id: Signal<Option<String>> = use_signal(|| None);
     let mut comment_edit_draft = use_signal(String::new);
+    let mut new_subtask_title = use_signal(String::new);
+    let mut adding_subtask = use_signal(|| false);
+    // Keep each draft in place until its request succeeds.
+    let mut sending_comment = use_signal(|| false);
+    let mut saving_comment = use_signal(|| false);
+    let mut saving_subtask = use_signal(|| false);
     let mut unavailable = use_signal(|| false);
     let on_unavailable = use_callback(move |()| {
+        if *unavailable.peek() {
+            return;
+        }
         unavailable.set(true);
         can_edit.set(false);
         task.set(None);
@@ -151,9 +160,16 @@ pub fn TaskDetail(
         subtasks.set(Vec::new());
     });
 
-    let unsaved_text = try_use_context::<UnsavedText>();
+    let panel = try_use_context::<ProjectPanelState>();
     use_effect(move || {
-        let Some(UnsavedText(mut unsaved)) = unsaved_text else {
+        if let Some(ProjectPanelState { project_gone, .. }) = panel {
+            if project_gone() {
+                on_unavailable.call(());
+            }
+        }
+    });
+    use_effect(move || {
+        let Some(ProjectPanelState { mut unsaved, .. }) = panel else {
             return;
         };
         let has_text = [
@@ -168,13 +184,14 @@ pub fn TaskDetail(
                 .as_ref()
                 .is_some_and(|d| d.changed_text(*field).is_some())
         }) || !new_comment.read().trim().is_empty()
-            || editing_comment_id.read().is_some();
+            || editing_comment_id.read().is_some()
+            || !new_subtask_title.read().trim().is_empty();
         if *unsaved.peek() != has_text {
             unsaved.set(has_text);
         }
     });
     use_drop(move || {
-        if let Some(UnsavedText(mut unsaved)) = unsaved_text {
+        if let Some(ProjectPanelState { mut unsaved, .. }) = panel {
             // The page may be going away together with the panel.
             if let Ok(mut unsaved) = unsaved.try_write() {
                 *unsaved = false;
@@ -183,8 +200,6 @@ pub fn TaskDetail(
     });
 
     let mut confirm_delete_comment_id: Signal<Option<String>> = use_signal(|| None);
-    let mut new_subtask_title = use_signal(String::new);
-    let mut adding_subtask = use_signal(|| false);
 
     // Attachments: file metadata cache keyed by file id, populated lazily as
     // we resolve each id on the task or after a successful attach.
@@ -233,6 +248,14 @@ pub fn TaskDetail(
         title_draft.set(None);
         note_draft.set(None);
         description_draft.set(None);
+        new_comment.set(String::new());
+        editing_comment_id.set(None);
+        comment_edit_draft.set(String::new());
+        new_subtask_title.set(String::new());
+        adding_subtask.set(false);
+        sending_comment.set(false);
+        saving_comment.set(false);
+        saving_subtask.set(false);
         unavailable.set(false);
         task.set(None);
         loading.set(true);
@@ -376,34 +399,32 @@ pub fn TaskDetail(
         });
     });
 
-    let do_post_comment = {
-        let task_id = task_id.clone();
-        move || {
-            let body = new_comment.peek().trim().to_string();
-            if body.is_empty() {
+    let post_comment = use_callback(move |()| {
+        let body = new_comment.peek().trim().to_string();
+        if body.is_empty() || *sending_comment.peek() {
+            return;
+        }
+        let tid = tid_sig.peek().clone();
+        sending_comment.set(true);
+        spawn(async move {
+            let result = use_tasks::create_comment(&tid, &body).await;
+            if tid != *tid_sig.peek() {
                 return;
             }
-            let tid = task_id.clone();
-            new_comment.set(String::new());
-            spawn(async move {
-                match use_tasks::create_comment(&tid, &body).await {
-                    Ok(c) => {
-                        action_error.set(None);
-                        let known = comments.peek().iter().any(|known| known.id == c.id);
-                        if !known {
-                            comments.write().push(c);
-                        }
-                    }
-                    Err(e) => {
-                        action_error.set(Some(e));
-                        if new_comment.peek().is_empty() {
-                            new_comment.set(body);
-                        }
+            sending_comment.set(false);
+            match result {
+                Ok(c) => {
+                    new_comment.set(String::new());
+                    action_error.set(None);
+                    let known = comments.peek().iter().any(|known| known.id == c.id);
+                    if !*unavailable.peek() && !known {
+                        comments.write().push(c);
                     }
                 }
-            });
-        }
-    };
+                Err(e) => action_error.set(Some(e)),
+            }
+        });
+    });
 
     if unavailable() {
         let drafts = [
@@ -421,6 +442,9 @@ pub fn TaskDetail(
                     if let Some(text) = draft.read().as_ref().and_then(|d| d.changed_text(field)) {
                         LostText { key: "{label}", label, text, on_discard: move |_| draft.set(None) }
                     }
+                }
+                if !new_subtask_title.read().trim().is_empty() {
+                    LostText { label: "Subtask title", text: new_subtask_title(), on_discard: move |_| new_subtask_title.set(String::new()) }
                 }
                 if !new_comment.read().trim().is_empty() {
                     LostText { label: "Comment", text: new_comment(), on_discard: move |_| new_comment.set(String::new()) }
@@ -487,9 +511,6 @@ pub fn TaskDetail(
         (TaskPriority::Medium, "Medium"),
         (TaskPriority::Low, "Low"),
     ];
-
-    let (mut post_comment_a, mut post_comment_b) =
-        (do_post_comment.clone(), do_post_comment.clone());
 
     let tid_status = task_id.clone();
     let tid_subtask = task_id.clone();
@@ -1253,19 +1274,20 @@ pub fn TaskDetail(
                                     r#type: "text",
                                     placeholder: "Subtask title...",
                                     autofocus: true,
+                                    disabled: saving_subtask(),
                                     value: "{new_subtask_title}",
                                     oninput: move |e| new_subtask_title.set(e.value()),
                                     onkeydown: move |e: KeyboardEvent| {
                                         if e.key() == Key::Enter {
+                                            if *saving_subtask.peek() { return; }
                                             let title = new_subtask_title.peek().trim().to_string();
                                             if title.is_empty() {
                                                 adding_subtask.set(false);
                                                 return;
                                             }
                                             let tid = tid_subtask.clone();
-                                            let typed = title.clone();
-                                            new_subtask_title.set(String::new());
-                                            adding_subtask.set(false);spawn(async move {
+                                            saving_subtask.set(true);
+                                            spawn(async move {
                                                 let req = CreateTaskRequest {
                                                     title,
                                                     parent_task_id: Some(tid.clone()),
@@ -1279,8 +1301,14 @@ pub fn TaskDetail(
                                                     recurrence_rule: None,
                                                     position: None,
                                                 };
-                                                match use_tasks::create_subtask(&tid, &req).await {
+                                                let result = use_tasks::create_subtask(&tid, &req).await;
+                                                if tid != *tid_sig.peek() { return; }
+                                                saving_subtask.set(false);
+                                                match result {
                                                     Ok(sub) => {
+                                                        new_subtask_title.set(String::new());
+                                                        adding_subtask.set(false);
+                                                        if *unavailable.peek() { return; }
                                                         action_error.set(None);
                                                         let known = subtasks.peek().iter().any(|s| s.id == sub.id);
                                                         if !known {
@@ -1291,11 +1319,7 @@ pub fn TaskDetail(
                                                         }
                                                         on_updated.call(());
                                                     }
-                                                    Err(e) => {
-                                                        action_error.set(Some(e));
-                                                        new_subtask_title.set(typed);
-                                                        adding_subtask.set(true);
-                                                    }
+                                                    Err(e) => action_error.set(Some(e)),
                                                 }
                                             });
                                         } else if e.key() == Key::Escape {
@@ -1504,7 +1528,7 @@ pub fn TaskDetail(
                                             if edited {
                                                 span { class: "text-xs text-base-content/40 italic", "(edited)" }
                                             }
-                                            if is_mine && !is_editing && !is_pending_delete {
+                                            if is_mine && !is_editing && !is_pending_delete && !saving_comment() {
                                                 div { class: "ml-auto flex gap-1",
                                                     button {
                                                         class: "btn btn-ghost btn-xs",
@@ -1530,11 +1554,13 @@ pub fn TaskDetail(
                                             textarea {
                                                 class: "textarea textarea-bordered textarea-sm w-full text-sm",
                                                 rows: 3,
+                                                disabled: saving_comment(),
                                                 value: "{comment_edit_draft}",
                                                 oninput: move |e| comment_edit_draft.set(e.value()),
                                             }
                                             div { class: "flex gap-2 mt-2 justify-end",
                                                 button {
+                                                    disabled: saving_comment(),
                                                     class: "btn btn-ghost btn-xs",
                                                     onclick: move |_| {
                                                         editing_comment_id.set(None);
@@ -1543,19 +1569,26 @@ pub fn TaskDetail(
                                                     "Cancel"
                                                 }
                                                 button {
+                                                    disabled: saving_comment(),
                                                     class: "btn btn-primary btn-xs",
                                                     onclick: move |_| {
                                                         let cid = cid_save.clone();
                                                         let new_body =
                                                             comment_edit_draft.peek().trim().to_string();
-                                                        if new_body.is_empty() {
+                                                        if new_body.is_empty() || *saving_comment.peek() {
                                                             return;
                                                         }
-                                                        editing_comment_id.set(None);
-                                                        comment_edit_draft.set(String::new());
+                                                        saving_comment.set(true);
+                                                        let tid = tid_sig.peek().clone();
                                                         spawn(async move {
-                                                            match use_tasks::update_comment(&cid, &new_body).await {
+                                                            let result = use_tasks::update_comment(&cid, &new_body).await;
+                                                            if tid != *tid_sig.peek() { return; }
+                                                            saving_comment.set(false);
+                                                            match result {
                                                                 Ok(updated) => {
+                                                                    editing_comment_id.set(None);
+                                                                    comment_edit_draft.set(String::new());
+                                                                    action_error.set(None);
                                                                     let mut cw = comments.write();
                                                                     if let Some(c) = cw.iter_mut().find(|c| c.id == updated.id) {
                                                                         *c = updated;
@@ -1612,17 +1645,19 @@ pub fn TaskDetail(
                                 class: "input input-bordered input-sm flex-1",
                                 r#type: "text",
                                 placeholder: "Write a comment...",
+                                disabled: sending_comment(),
                                 value: "{new_comment}",
                                 oninput: move |e| new_comment.set(e.value()),
                                 onkeydown: move |e: KeyboardEvent| {
                                     if e.key() == Key::Enter {
-                                        post_comment_a();
+                                        post_comment.call(());
                                     }
                                 },
                             }
                             button {
                                 class: "btn btn-primary btn-sm",
-                                onclick: move |_| post_comment_b(),
+                                disabled: sending_comment(),
+                                onclick: move |_| post_comment.call(()),
                                 "Send"
                             }
                         }
