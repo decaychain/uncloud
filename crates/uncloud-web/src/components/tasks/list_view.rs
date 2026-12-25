@@ -11,7 +11,7 @@ use crate::hooks::use_events::use_events;
 use crate::hooks::use_tasks;
 
 use super::label_color_for;
-use super::task_detail::TaskDetail;
+use super::OpenTask;
 use super::{
     add_new_task, count_tasks, task_matches_label_filter, with_task_at, ErrorBanner, LabelFilterBar,
 };
@@ -250,6 +250,9 @@ pub fn ListView(
     project_id: String,
     available_labels: Signal<Vec<TaskLabelResponse>>,
     can_edit: bool,
+    open_task: Signal<Option<OpenTask>>,
+    /// Counts the changes made in the task panel.
+    changes: Signal<u32>,
 ) -> Element {
     let mut sections: Signal<Vec<TaskSectionResponse>> = use_signal(Vec::new);
     let mut tasks: Signal<Vec<TaskResponse>> = use_signal(Vec::new);
@@ -279,10 +282,6 @@ pub fn ListView(
     // Done tasks and the section waiting for the user to confirm their removal.
     let mut clear_target: Signal<Option<Vec<String>>> = use_signal(|| None);
     let mut delete_section_target: Signal<Option<(String, String)>> = use_signal(|| None);
-
-    // Task detail slide-over
-    let mut detail_task_id: Signal<Option<String>> = use_signal(|| None);
-    let mut detail_refresh: Signal<u32> = use_signal(|| 0);
 
     // Drag state
     let mut drag_task_id: Signal<Option<String>> = use_signal(|| None);
@@ -318,7 +317,7 @@ pub fn ListView(
     });
 
     // Label filter (OR semantics — empty = no filter)
-    let label_filter: Signal<HashSet<String>> = use_signal(HashSet::new);
+    let mut label_filter: Signal<HashSet<String>> = use_signal(HashSet::new);
 
     // Section management
     let mut renaming_section_id: Signal<Option<String>> = use_signal(|| None);
@@ -329,14 +328,28 @@ pub fn ListView(
     let mut pid_sig = use_signal(|| project_id.clone());
     if *pid_sig.peek() != project_id {
         pid_sig.set(project_id.clone());
+        // Labels belong to a project; another one's would hide everything here.
+        label_filter.set(HashSet::new());
     }
 
-    // Live updates: refetch on TaskChanged for the current project. Bumps
-    // detail_refresh too when the open task is the one that changed.
+    use_effect(move || {
+        if changes() == 0 {
+            return;
+        }
+        let pid = pid_sig.peek().clone();
+        spawn(async move {
+            if let Ok(t) = use_tasks::list_all_tasks(&pid).await {
+                if pid == *pid_sig.peek() {
+                    tasks.set(t);
+                }
+            }
+        });
+    });
+
+    // Live updates: refetch on TaskChanged for the current project.
     use_events(move |evt| {
         if let ServerEvent::TaskChanged {
-            project_id: ev_pid,
-            task_id,
+            project_id: ev_pid, ..
         } = evt
         {
             if ev_pid == *pid_sig.peek() {
@@ -354,12 +367,6 @@ pub fn ListView(
                         }
                     }
                 });
-                if let Some(tid) = task_id {
-                    if detail_task_id.peek().as_ref() == Some(&tid) {
-                        let next = detail_refresh.peek().wrapping_add(1);
-                        detail_refresh.set(next);
-                    }
-                }
             }
         }
     });
@@ -546,7 +553,9 @@ pub fn ListView(
                                 if let Ok(s) =
                                     use_tasks::list_sections(&pid).await
                                 {
-                                    sections.set(s);
+                                    if pid == *pid_sig.peek() {
+                                        sections.set(s);
+                                    }
                                 }
                             }
                         });
@@ -602,7 +611,9 @@ pub fn ListView(
                         }
                         action_error.set(result.err());
                         if let Ok(t) = use_tasks::list_all_tasks(&pid).await {
-                            tasks.set(t);
+                            if pid == *pid_sig.peek() {
+                                tasks.set(t);
+                            }
                         }
                     });
                 },
@@ -852,7 +863,8 @@ pub fn ListView(
                                                                     &avail_labels,
                                                                     0,
                                                                     tasks,
-                                                                    detail_task_id,
+                                                                    pid_sig,
+                                                                    open_task,
                                                                     drag_task_id,
                                                                     expanded_parents,
                                                                     flashing_dates,
@@ -1050,7 +1062,8 @@ pub fn ListView(
                                                     &avail_labels,
                                                     0,
                                                     tasks,
-                                                    detail_task_id,
+                                                    pid_sig,
+                                                    open_task,
                                                     drag_task_id,
                                                     expanded_parents,
                                                             flashing_dates,
@@ -1224,7 +1237,9 @@ pub fn ListView(
                         spawn(async move {
                             action_error.set(use_tasks::delete_done_tasks(&ids).await.err());
                             if let Ok(t) = use_tasks::list_all_tasks(&pid).await {
-                                tasks.set(t);
+                                if pid == *pid_sig.peek() {
+                                    tasks.set(t);
+                                }
                             }
                         });
                     },
@@ -1255,28 +1270,6 @@ pub fn ListView(
                     on_close: move |_| delete_section_target.set(None),
                 }
             }
-
-            // Task detail slide-over
-            if let Some(tid) = detail_task_id.read().clone() {
-                TaskDetail {
-                    task_id: tid,
-                    refresh_key: *detail_refresh.read(),
-                    available_labels,
-                    on_close: move |_| { detail_task_id.set(None); },
-                    on_updated: move |_| {
-                        let pid = pid_sig.peek().clone();
-                        spawn(async move {
-                            if let Ok(t) = use_tasks::list_all_tasks(&pid).await {
-                                tasks.set(t);
-                            }
-                        });
-                    },
-                    on_deleted: move |id: String| {
-                        tasks.write().retain(|t| t.id != id);
-                        detail_task_id.set(None);
-                    },
-                }
-            }
         }
 }
 
@@ -1288,7 +1281,8 @@ fn render_task_row(
     available_labels: &[TaskLabelResponse],
     depth: usize,
     mut tasks: Signal<Vec<TaskResponse>>,
-    mut detail_task_id: Signal<Option<String>>,
+    pid_sig: Signal<String>,
+    mut open_task: Signal<Option<OpenTask>>,
     mut drag_task_id: Signal<Option<String>>,
     mut expanded_parents: Signal<HashSet<String>>,
     mut flashing_dates: Signal<HashSet<String>>,
@@ -1353,7 +1347,9 @@ fn render_task_row(
                 // One change can touch several tasks: a repeating one moves its
                 // date and reopens its subtasks, a subtask counts for its parent.
                 if let Ok(all) = use_tasks::list_all_tasks(&project_id).await {
-                    tasks.set(all);
+                    if project_id == *pid_sig.peek() {
+                        tasks.set(all);
+                    }
                 }
                 // The new date is all there is to see when a repeating task is
                 // completed.
@@ -1475,7 +1471,10 @@ fn render_task_row(
                             "text-sm line-clamp-2 sm:line-clamp-1 break-words cursor-pointer hover:text-primary"
                         },
                         onclick: move |_| {
-                            detail_task_id.set(Some(task_id_click.clone()));
+                            open_task.set(Some(OpenTask {
+                                project_id: pid_sig.peek().clone(),
+                                task_id: task_id_click.clone(),
+                            }));
                                 },
                                 "{title}"
                             }
@@ -1576,7 +1575,8 @@ fn render_task_row(
                                 available_labels,
                                 depth + 1,
                                 tasks,
-                                detail_task_id,
+                                pid_sig,
+                                open_task,
                                 drag_task_id,
                                 expanded_parents,
                                                             flashing_dates,

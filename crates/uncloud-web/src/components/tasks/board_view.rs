@@ -10,7 +10,7 @@ use crate::hooks::use_events::use_events;
 use crate::hooks::use_tasks;
 
 use super::board_card::BoardCard;
-use super::task_detail::TaskDetail;
+use super::OpenTask;
 use super::{add_new_task, task_matches_label_filter, with_task_at, ErrorBanner, LabelFilterBar};
 use crate::components::confirm_dialog::ConfirmDialog;
 
@@ -125,7 +125,11 @@ pub fn BoardView(
     project_id: String,
     available_labels: Signal<Vec<TaskLabelResponse>>,
     can_edit: bool,
+    open_task: Signal<Option<OpenTask>>,
+    /// Counts the changes made in the task panel.
+    changes: Signal<u32>,
 ) -> Element {
+    let mut open_task = open_task;
     let mut project: Signal<Option<TaskProjectResponse>> = use_signal(|| None);
     let mut tasks: Signal<Vec<TaskResponse>> = use_signal(Vec::new);
     let mut loading = use_signal(|| true);
@@ -143,10 +147,6 @@ pub fn BoardView(
 
     // Done tasks waiting for the user to confirm their removal.
     let mut clear_target: Signal<Option<Vec<String>>> = use_signal(|| None);
-
-    // Task detail slide-over
-    let mut detail_task_id: Signal<Option<String>> = use_signal(|| None);
-    let mut detail_refresh: Signal<u32> = use_signal(|| 0);
 
     // Drag state
     let mut drag_task_id: Signal<Option<String>> = use_signal(|| None);
@@ -168,23 +168,37 @@ pub fn BoardView(
     });
 
     // Label filter (OR semantics — empty = no filter)
-    let label_filter: Signal<HashSet<String>> = use_signal(HashSet::new);
+    let mut label_filter: Signal<HashSet<String>> = use_signal(HashSet::new);
 
     // Store project_id in a signal so closures can read it without moving a String,
     // and so the fetch effect re-runs when the route prop changes.
     let mut pid_sig = use_signal(|| project_id.clone());
     if *pid_sig.peek() != project_id {
         pid_sig.set(project_id.clone());
+        // Labels belong to a project; another one's would hide everything here.
+        label_filter.set(HashSet::new());
     }
+
+    use_effect(move || {
+        if changes() == 0 {
+            return;
+        }
+        let pid = pid_sig.peek().clone();
+        spawn(async move {
+            if let Ok(t) = use_tasks::list_top_level_tasks(&pid).await {
+                if pid == *pid_sig.peek() {
+                    tasks.set(t);
+                }
+            }
+        });
+    });
 
     // Live updates: refetch tasks when a TaskChanged event for the current
     // project arrives (covers both same-tab actions on shared docs and
-    // changes from other devices). Bumps detail_refresh too when the open
-    // task is the one that changed, so the slide-over re-fetches.
+    // changes from other devices).
     use_events(move |evt| {
         if let ServerEvent::TaskChanged {
-            project_id: ev_pid,
-            task_id,
+            project_id: ev_pid, ..
         } = evt
         {
             if ev_pid == *pid_sig.peek() {
@@ -196,12 +210,6 @@ pub fn BoardView(
                         }
                     }
                 });
-                if let Some(tid) = task_id {
-                    if detail_task_id.peek().as_ref() == Some(&tid) {
-                        let next = detail_refresh.peek().wrapping_add(1);
-                        detail_refresh.set(next);
-                    }
-                }
             }
         }
     });
@@ -318,7 +326,9 @@ pub fn BoardView(
                     }
                     action_error.set(result.err());
                     if let Ok(t) = use_tasks::list_top_level_tasks(&pid).await {
-                        tasks.set(t);
+                        if pid == *pid_sig.peek() {
+                            tasks.set(t);
+                        }
                     }
                 });
             },
@@ -538,7 +548,10 @@ pub fn BoardView(
                                                 dragging: is_dragging_card,
                                                 draggable: can_edit,
                                                 on_click: move |_: String| {
-                                                    detail_task_id.set(Some(task_id_click.clone()));
+                                                    open_task.set(Some(OpenTask {
+                                                        project_id: pid_sig.peek().clone(),
+                                                        task_id: task_id_click.clone(),
+                                                    }));
                                                 },
                                                 on_drag_start: move |_: String| {
                                                     drag_task_id.set(Some(task_id_drag.clone()));
@@ -577,33 +590,13 @@ pub fn BoardView(
                     spawn(async move {
                         action_error.set(use_tasks::delete_done_tasks(&ids).await.err());
                         if let Ok(t) = use_tasks::list_top_level_tasks(&pid).await {
-                            tasks.set(t);
+                            if pid == *pid_sig.peek() {
+                                tasks.set(t);
+                            }
                         }
                     });
                 },
                 on_close: move |_| clear_target.set(None),
-            }
-        }
-
-        // Task detail slide-over
-        if let Some(tid) = detail_task_id.read().clone() {
-            TaskDetail {
-                task_id: tid,
-                refresh_key: *detail_refresh.read(),
-                available_labels,
-                on_close: move |_| { detail_task_id.set(None); },
-                on_updated: move |_| {
-                    let pid = pid_sig.peek().clone();
-                    spawn(async move {
-                        if let Ok(t) = use_tasks::list_top_level_tasks(&pid).await {
-                            tasks.set(t);
-                        }
-                    });
-                },
-                on_deleted: move |id: String| {
-                    tasks.write().retain(|t| t.id != id);
-                    detail_task_id.set(None);
-                },
             }
         }
     }

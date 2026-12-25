@@ -23,6 +23,7 @@ use crate::hooks::use_events::use_events;
 use crate::hooks::use_tasks;
 use crate::state::AuthState;
 use project_settings::ProjectSettings;
+use task_detail::TaskDetail;
 
 // Sidebar navigation reuses the view. Keep the original signals alive so a
 // pending save can finish (or leave a retryable draft) in its own project.
@@ -316,7 +317,15 @@ pub fn TasksAssignedPage() -> Element {
 #[derive(Clone, Copy)]
 struct ProjectPanelState {
     unsaved: Signal<bool>,
-    project_gone: Signal<bool>,
+    /// Deleted, or the user was removed from it.
+    project_gone: Signal<Option<String>>,
+}
+
+/// The task shown in the panel and the project it was opened from.
+#[derive(Clone, PartialEq)]
+pub struct OpenTask {
+    project_id: String,
+    task_id: String,
 }
 
 #[component]
@@ -327,7 +336,7 @@ pub fn TasksProjectPage(project_id: String) -> Element {
         mut project_gone,
     } = use_context_provider(|| ProjectPanelState {
         unsaved: Signal::new(false),
-        project_gone: Signal::new(false),
+        project_gone: Signal::new(None),
     });
     let mut view_mode: Signal<ProjectView> =
         use_signal(|| load_view_mode().unwrap_or(ProjectView::Board));
@@ -365,12 +374,60 @@ pub fn TasksProjectPage(project_id: String) -> Element {
     let mut pid_sig = use_signal(|| project_id.clone());
     if *pid_sig.peek() != project_id {
         pid_sig.set(project_id.clone());
-        project_gone.set(false);
+        project_gone.set(None);
+        // Until the new project has loaded, nothing may show or edit it under
+        // the previous one's name.
+        show_settings.set(false);
+        permission.set(None);
+        project_name.set(String::new());
+        project_members.set(Vec::new());
+        available_labels.set(Vec::new());
     }
 
     use_effect(move || {
-        if project_gone() && !unsaved() {
+        if project_gone.read().is_some() && !unsaved() {
             nav.push(crate::router::Route::Tasks {});
+        }
+    });
+
+    // The panel lives here because the views drop their content while another
+    // project loads, and unsaved text would go with it.
+    let mut open_task: Signal<Option<OpenTask>> = use_signal(|| None);
+    let mut open_task_refresh = use_signal(|| 0u32);
+    let mut open_task_labels: Signal<Vec<TaskLabelResponse>> = use_signal(Vec::new);
+    let mut changes = use_signal(|| 0u32);
+    let mut panel_changed = move || {
+        let next = changes.peek().wrapping_add(1);
+        changes.set(next);
+    };
+    // The panel's own request for the labels may fail.
+    use_effect(move || {
+        if open_task.read().is_some() {
+            let labels = available_labels.peek().clone();
+            open_task_labels.set(labels);
+        }
+    });
+    use_effect(move || {
+        let has_text = unsaved();
+        let left = open_task
+            .read()
+            .as_ref()
+            .is_some_and(|t| t.project_id != *pid_sig.read());
+        if left && !has_text {
+            open_task.set(None);
+        }
+    });
+    use_events(move |evt| {
+        if let ServerEvent::TaskChanged {
+            task_id: Some(id), ..
+        } = evt
+        {
+            spawn(async move {
+                if open_task.peek().as_ref().is_some_and(|t| t.task_id == id) {
+                    let next = open_task_refresh.peek().wrapping_add(1);
+                    open_task_refresh.set(next);
+                }
+            });
         }
     });
 
@@ -378,16 +435,19 @@ pub fn TasksProjectPage(project_id: String) -> Element {
     use_effect(move || {
         let pid = pid_sig.read().clone();
         spawn(async move {
-            if let Ok(p) = use_tasks::get_project(&pid).await {
+            let project = use_tasks::get_project(&pid).await;
+            if pid != *pid_sig.peek() {
+                return;
+            }
+            if let Ok(p) = project {
                 if load_view_mode().is_none() {
                     view_mode.set(p.default_view.clone());
                 }
                 show_project(p);
             }
-            if let Ok(ls) = use_tasks::list_labels(&pid).await {
-                available_labels.set(ls);
-            } else {
-                available_labels.set(Vec::new());
+            let labels = use_tasks::list_labels(&pid).await;
+            if pid == *pid_sig.peek() {
+                available_labels.set(labels.unwrap_or_default());
             }
         });
     });
@@ -411,14 +471,16 @@ pub fn TasksProjectPage(project_id: String) -> Element {
                     return;
                 }
                 let project = projects.into_iter().find(|p| p.id == pid);
-                project_gone.set(project.is_none());
+                project_gone.set(project.is_none().then(|| pid.clone()));
                 match project {
                     Some(project) => show_project(project),
                     None => return,
                 }
             }
             if let Ok(ls) = use_tasks::list_labels(&pid).await {
-                available_labels.set(ls);
+                if pid == *pid_sig.peek() {
+                    available_labels.set(ls);
+                }
             }
         });
     });
@@ -522,6 +584,8 @@ pub fn TasksProjectPage(project_id: String) -> Element {
                         project_id: project_id.clone(),
                         available_labels,
                         can_edit,
+                        open_task,
+                        changes,
                     }
                 },
                 _ => rsx! {
@@ -529,7 +593,29 @@ pub fn TasksProjectPage(project_id: String) -> Element {
                         project_id: project_id.clone(),
                         available_labels,
                         can_edit,
+                        open_task,
+                        changes,
                     }
+                },
+            }
+        }
+
+        if let Some(open) = open_task() {
+            TaskDetail {
+                task_id: open.task_id,
+                refresh_key: open_task_refresh(),
+                available_labels: open_task_labels,
+                on_close: move |_| open_task.set(None),
+                on_updated: move |_| {
+                    if open.project_id == *pid_sig.peek() {
+                        let labels = open_task_labels.peek().clone();
+                        available_labels.set(labels);
+                    }
+                    panel_changed();
+                },
+                on_deleted: move |_| {
+                    open_task.set(None);
+                    panel_changed();
                 },
             }
         }

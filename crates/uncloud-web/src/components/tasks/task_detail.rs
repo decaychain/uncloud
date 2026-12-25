@@ -163,7 +163,12 @@ pub fn TaskDetail(
     let panel = try_use_context::<ProjectPanelState>();
     use_effect(move || {
         if let Some(ProjectPanelState { project_gone, .. }) = panel {
-            if project_gone() {
+            // The panel can outlive a switch to another project.
+            let gone = project_gone
+                .read()
+                .as_ref()
+                .is_some_and(|gone| task.peek().as_ref().is_none_or(|t| t.project_id == *gone));
+            if gone {
                 on_unavailable.call(());
             }
         }

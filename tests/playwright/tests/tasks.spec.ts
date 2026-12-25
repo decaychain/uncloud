@@ -433,6 +433,130 @@ test.describe("Tasks", () => {
     }
   }
 
+  async function twoProjects(request: APIRequestContext) {
+    const house = await newProject(request);
+    const other = await create(request, "projects", { name: "Other" });
+    await newTask(request, house, "House task");
+    await newTask(request, other, "Other task");
+    return { house, other };
+  }
+
+  // Holds the answers to matching reads back until released.
+  async function holdReads(page: Page, url: RegExp) {
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => { release = resolve; });
+    let held = 0;
+    await page.route(url, async (route) => {
+      if (route.request().method() !== "GET") return route.continue();
+      held += 1;
+      await released;
+      await route.continue();
+    });
+    return { release, held: () => held };
+  }
+
+  const projectLink = (page: Page, name: string) => page.getByRole("link", { name, exact: true });
+
+  test("a slow answer does not put another project's name on the page", async ({ page, request }) => {
+    const { house, other } = await twoProjects(request);
+    const reads = await holdReads(page, new RegExp(`/projects/${house.id}$`));
+    await page.goto(`/tasks/project/${house.id}`);
+    await expect.poll(reads.held).toBeGreaterThan(0);
+    await projectLink(page, "Other").click();
+    await expect(page.getByRole("heading", { name: "Other", exact: true })).toBeVisible();
+    const late = page.waitForResponse((r) => r.url().endsWith(`/projects/${house.id}`));
+    reads.release();
+    await (await late).finished();
+    await page.waitForTimeout(300);
+    await expect(page.getByRole("heading", { name: "Other", exact: true })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "House", exact: true })).toHaveCount(0);
+
+    // Nor may the previous project's name and settings stay while one loads.
+    await page.unrouteAll({ behavior: "wait" });
+    const next = await holdReads(page, new RegExp(`/projects/${house.id}$`));
+    await projectLink(page, "House").click();
+    await expect.poll(next.held).toBeGreaterThan(0);
+    await expect(page.getByRole("heading", { name: "Other", exact: true })).toHaveCount(0);
+    next.release();
+    await expect(page.getByRole("heading", { name: "House", exact: true })).toBeVisible();
+    expect((await (await request.get(`${API}/projects/${other.id}`)).json()).name).toBe("Other");
+  });
+
+  for (const view of ["Board", "List"] as const) {
+    test(`a slow reload stays in its project: ${view}`, async ({ page, request }) => {
+      const { house } = await twoProjects(request);
+      await open(page, house, view);
+      await page.getByText("House task", { exact: true }).click();
+      await expect(field(page, "Priority")).toBeEnabled();
+      const url = new RegExp(`/projects/${house.id}/tasks`);
+      const reads = await holdReads(page, url);
+      await field(page, "Priority").selectOption("high");
+      await expect.poll(reads.held).toBeGreaterThan(0);
+      await projectLink(page, "Other").click();
+      await expect(page.getByText("Other task", { exact: true })).toBeVisible();
+      await expect(detail(page)).toHaveCount(0);
+      const late = page.waitForResponse((r) => url.test(r.url()));
+      reads.release();
+      await (await late).finished();
+      await page.waitForTimeout(300);
+      await expect(page.getByText("Other task", { exact: true })).toBeVisible();
+      await expect(page.getByText("House task", { exact: true })).toHaveCount(0);
+    });
+
+    test(`unsaved text stays open when switching projects: ${view}`, async ({ page, request }) => {
+      const { house, other } = await twoProjects(request);
+      await create(request, `projects/${other.id}/labels`, { name: "Garden", color: "#3B82F6" });
+      await open(page, house, view);
+      await page.getByText("House task", { exact: true }).click();
+      const comment = detail(page).getByPlaceholder("Write a comment...");
+      await comment.fill("unfinished");
+      await projectLink(page, "Other").click();
+      await expect(page.getByText("Other task", { exact: true })).toBeVisible();
+      await expect(comment).toHaveValue("unfinished");
+      await expect(detail(page).getByRole("heading", { name: "House task" })).toBeVisible();
+
+      // It still follows its own project.
+      const [task] = await (await request.get(`${API}/projects/${house.id}/tasks`)).json();
+      await request.put(`${API}/${task.id}`, { data: { priority: "high" } });
+      await expect(field(page, "Priority")).toHaveValue("high");
+
+      await comment.press("Enter");
+      await expect(detail(page)).toHaveCount(0);
+      const comments = await (await request.get(`${API}/${task.id}/comments`)).json();
+      expect(comments.map((c: any) => c.body)).toEqual(["unfinished"]);
+      await page.getByRole("button", { name: "Labels" }).click();
+      await expect(page.getByRole("button", { name: "Garden" })).toBeVisible();
+    });
+
+    test(`labels survive a failed request in the panel: ${view}`, async ({ page, request }) => {
+      const project = await newProject(request);
+      await create(request, `projects/${project.id}/labels`, { name: "Garden", color: "#3B82F6" });
+      await newTask(request, project, "House task");
+      await open(page, project, view);
+      await page.getByRole("button", { name: "Labels" }).click();
+      await expect(page.getByRole("button", { name: "Garden" })).toBeVisible();
+      await page.route(new RegExp(`/projects/${project.id}/labels$`), (route) => route.abort());
+      await page.getByText("House task", { exact: true }).click();
+      await expect(field(page, "Priority")).toBeEnabled();
+      const saved = page.waitForResponse((r) => r.request().method() === "PUT");
+      await field(page, "Priority").selectOption("high");
+      await (await saved).finished();
+      await page.waitForTimeout(300);
+      await expect(page.getByRole("button", { name: "Garden" })).toBeVisible();
+    });
+
+    test(`a label filter ends with its project: ${view}`, async ({ page, request }) => {
+      const { house } = await twoProjects(request);
+      await create(request, `projects/${house.id}/labels`, { name: "Garden", color: "#3B82F6" });
+      await open(page, house, view);
+      await page.getByRole("button", { name: "Labels" }).click();
+      await page.getByRole("button", { name: "Garden" }).click();
+      await expect(page.getByText("House task", { exact: true })).toHaveCount(0);
+      await projectLink(page, "Other").click();
+      await expect(page.getByText("Other task", { exact: true })).toBeVisible();
+    });
+  }
+
   test("the cursor stays in the field while a comment or subtask is sent", async ({ page, request }) => {
     const project = await newProject(request);
     const task = await newTask(request, project, "Paint");
