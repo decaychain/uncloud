@@ -131,13 +131,16 @@ pub fn BoardView(
     let mut loading = use_signal(|| true);
     let mut error: Signal<Option<String>> = use_signal(|| None);
 
-    // Which column is showing the quick-add input
-    let mut adding_to: Signal<Option<TaskStatus>> = use_signal(|| None);
-    let mut add_title = use_signal(String::new);
-    // A second Enter during a slow request would add the task again.
-    let mut creating = use_signal(|| false);
+    let (draft, mut action_error) = super::use_project_state(&project_id, || {
+        (
+            super::QuickAdd::<Option<TaskStatus>>::default(),
+            Signal::new(None),
+        )
+    });
+    let mut adding_to = draft.target;
+    let mut add_title = draft.text;
+    let mut creating = draft.pending;
 
-    let mut action_error: Signal<Option<String>> = use_signal(|| None);
     // Done tasks waiting for the user to confirm their removal.
     let mut clear_target: Signal<Option<Vec<String>>> = use_signal(|| None);
 
@@ -188,7 +191,9 @@ pub fn BoardView(
                 let pid = ev_pid.clone();
                 spawn(async move {
                     if let Ok(t) = use_tasks::list_top_level_tasks(&pid).await {
-                        tasks.set(t);
+                        if pid == *pid_sig.peek() {
+                            tasks.set(t);
+                        }
                     }
                 });
                 if let Some(tid) = task_id {
@@ -212,6 +217,9 @@ pub fn BoardView(
                 use_tasks::get_project(&pid),
                 use_tasks::list_top_level_tasks(&pid),
             );
+            if pid != *pid_sig.peek() {
+                return;
+            }
 
             match proj_res {
                 Ok(p) => project.set(Some(p)),
@@ -425,7 +433,9 @@ pub fn BoardView(
                                         button {
                                             class: "btn btn-ghost btn-xs btn-circle",
                                             title: "Add a task",
+                                            disabled: creating(),
                                             onclick: move |_| {
+                                                if *creating.peek() { return; }
                                                 adding_to.set(Some(col_status_add.clone()));
                                                 add_title.set(String::new());
                                             },
@@ -479,7 +489,9 @@ pub fn BoardView(
                                                                 creating.set(false);
                                                                 match result {
                                                                     Ok(task) => {
-                                                                        add_new_task(&mut tasks.write(), task);
+                                                                        if pid == *pid_sig.peek() {
+                                                                            add_new_task(&mut tasks.write(), task);
+                                                                        }
                                                                         action_error.set(None);
                                                                         adding_to.set(None);
                                                                         add_title.set(String::new());

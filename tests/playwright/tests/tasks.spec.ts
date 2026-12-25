@@ -319,7 +319,10 @@ test.describe("Tasks", () => {
       const project = await newProject(request);
       const kind = place === "new section" ? "sections" : "tasks";
       const path = `${API}/projects/${project.id}/${kind}`;
-      if (place === "section") await create(request, `projects/${project.id}/sections`, { name: "Kitchen" });
+      if (place === "section" || place === "list") {
+        await create(request, `projects/${project.id}/sections`, { name: "Kitchen" });
+        await newTask(request, project, "Unsectioned task");
+      }
       await open(page, project, place === "board" ? "Board" : "List");
 
       let posts = 0;
@@ -336,6 +339,8 @@ test.describe("Tasks", () => {
         board: page.getByTitle("Add a task").first(),
         "new section": page.getByText("+ New section"),
       }[place]!;
+      const competing = place === "board" ? page.getByTitle("Add a task").last()
+        : place === "new section" ? null : page.getByText("+ Add task").first();
       await add.click();
       const input = page.getByPlaceholder(kind === "tasks" ? "Task title..." : "Section name...");
       await input.click();
@@ -346,6 +351,7 @@ test.describe("Tasks", () => {
         await page.keyboard.down("Enter");
         await sent;
         await expect(input).not.toBeEditable();
+        if (competing) await expect(competing).toBeDisabled();
         await page.keyboard.up("Enter");
         await page.keyboard.press("Enter");
         await page.keyboard.press("Escape");
@@ -354,6 +360,7 @@ test.describe("Tasks", () => {
         if (attempt === 1) {
           await expect(page.locator(".alert-error")).toBeVisible();
           await expect(input).toBeEditable();
+          if (competing) await expect(competing).toBeEnabled();
           await expect(input).toBeFocused();
           await expect(input).toHaveValue("Milk");
           await page.keyboard.down("Enter");
@@ -368,6 +375,62 @@ test.describe("Tasks", () => {
       if (place === "section") expect(added[0].section_id).toBeTruthy();
       await expect(page.locator(".alert-error")).toHaveCount(0);
     });
+  }
+
+  for (const place of ["Board", "List", "new section"] as const) {
+    for (const fail of [true, false]) {
+      test(`quick-add stays in its project on ${fail ? "failure" : "success"}: ${place}`, async ({ page, request }) => {
+        const project = await newProject(request);
+        const other = await create(request, "projects", { name: "Other" });
+        await newTask(request, other, "Other task");
+        const section = place === "new section";
+        const path = `${API}/projects/${project.id}/${section ? "sections" : "tasks"}`;
+        await open(page, project, section ? "List" : place);
+
+        let release!: () => void;
+        const pending = new Promise<void>((resolve) => { release = resolve; });
+        let first = true;
+        await page.route(`**${path}`, async (route) => {
+          if (!first || route.request().method() !== "POST") return route.continue();
+          first = false;
+          await pending;
+          await (fail ? route.fulfill({ status: 502, body: "{}" }) : route.continue());
+        });
+        const add = section ? page.getByText("+ New section")
+          : place === "Board" ? page.getByTitle("Add a task").first() : page.getByText("+ Add task").last();
+        const input = page.getByPlaceholder(section ? "Section name..." : "Task title...");
+        await add.click();
+        await input.fill("House draft");
+        const saved = page.waitForResponse((r) => r.request().method() === "POST" && r.url().endsWith(path));
+        await input.press("Enter");
+        try {
+          await expect(input).not.toBeEditable();
+          await page.getByRole("link", { name: "Other", exact: true }).click();
+          await expect(page.getByText("Other task", { exact: true })).toBeVisible();
+          await expect(input).toHaveCount(0);
+          await add.click();
+          await input.fill("Other draft");
+        } finally {
+          release();
+        }
+        await (await saved).finished();
+        await expect(input).toHaveValue("Other draft");
+        await expect(page.getByText("House draft", { exact: true })).toHaveCount(0);
+        await expect(page.locator(".alert-error")).toHaveCount(0);
+
+        await page.getByRole("link", { name: "House", exact: true }).click();
+        if (fail) {
+          await expect(page.locator(".alert-error")).toBeVisible();
+          await expect(input).toHaveValue("House draft");
+          await expect(input).toBeEditable();
+          await input.press("Enter");
+        }
+        await expect(page.getByText("House draft", { exact: true })).toBeVisible();
+        await expect(input).toHaveCount(0);
+        const rows = await (await request.get(path)).json();
+        expect(rows.filter((x: any) => (x.title ?? x.name) === "House draft")).toHaveLength(1);
+      });
+    }
   }
 
   test("the cursor stays in the field while a comment or subtask is sent", async ({ page, request }) => {

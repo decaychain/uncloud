@@ -9,7 +9,9 @@ mod task_text;
 
 use dioxus::prelude::*;
 use gloo_storage::{LocalStorage, Storage};
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use uncloud_common::{
     ProjectPermission, ProjectView, ServerEvent, TaskLabelResponse, TaskProjectResponse,
     TaskResponse,
@@ -21,6 +23,34 @@ use crate::hooks::use_events::use_events;
 use crate::hooks::use_tasks;
 use crate::state::AuthState;
 use project_settings::ProjectSettings;
+
+// Sidebar navigation reuses the view. Keep the original signals alive so a
+// pending save can finish (or leave a retryable draft) in its own project.
+fn use_project_state<T: Clone + 'static>(project_id: &str, init: impl FnOnce() -> T) -> T {
+    let states = use_hook(|| Rc::new(RefCell::new(HashMap::new())));
+    let mut states = states.borrow_mut();
+    states
+        .entry(project_id.to_owned())
+        .or_insert_with(init)
+        .clone()
+}
+
+#[derive(Clone)]
+struct QuickAdd<T: 'static> {
+    target: Signal<T>,
+    text: Signal<String>,
+    pending: Signal<bool>,
+}
+
+impl<T: Default + 'static> Default for QuickAdd<T> {
+    fn default() -> Self {
+        Self {
+            target: Signal::new(T::default()),
+            text: Signal::new(String::new()),
+            pending: Signal::new(false),
+        }
+    }
+}
 
 /// Fixed palette for task labels. New labels are constrained to these so the
 /// visual language stays consistent across the app.

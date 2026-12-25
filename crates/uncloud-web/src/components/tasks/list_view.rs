@@ -262,14 +262,20 @@ pub fn ListView(
     // Expanded subtask parents
     let expanded_parents: Signal<HashSet<String>> = use_signal(HashSet::new);
 
-    // Add-task input: which section is active, and the draft text
-    let mut adding_to_section: Signal<Option<String>> = use_signal(|| None);
-    let mut add_title = use_signal(String::new);
-    // A second Enter during a slow request would add the same thing again.
-    let mut creating_task = use_signal(|| false);
-    let mut creating_section = use_signal(|| false);
+    let (draft, section_draft, mut action_error) = super::use_project_state(&project_id, || {
+        (
+            super::QuickAdd::<Option<String>>::default(),
+            super::QuickAdd::<bool>::default(),
+            Signal::new(None),
+        )
+    });
+    let mut adding_section = section_draft.target;
+    let mut new_section_name = section_draft.text;
+    let mut creating_section = section_draft.pending;
+    let mut adding_to_section = draft.target;
+    let mut add_title = draft.text;
+    let mut creating_task = draft.pending;
 
-    let mut action_error: Signal<Option<String>> = use_signal(|| None);
     // Done tasks and the section waiting for the user to confirm their removal.
     let mut clear_target: Signal<Option<Vec<String>>> = use_signal(|| None);
     let mut delete_section_target: Signal<Option<(String, String)>> = use_signal(|| None);
@@ -315,8 +321,6 @@ pub fn ListView(
     let label_filter: Signal<HashSet<String>> = use_signal(HashSet::new);
 
     // Section management
-    let mut adding_section = use_signal(|| false);
-    let mut new_section_name = use_signal(String::new);
     let mut renaming_section_id: Signal<Option<String>> = use_signal(|| None);
     let mut rename_section_draft = use_signal(String::new);
 
@@ -339,10 +343,15 @@ pub fn ListView(
                 let pid = ev_pid.clone();
                 spawn(async move {
                     if let Ok(secs) = use_tasks::list_sections(&pid).await {
+                        if pid != *pid_sig.peek() {
+                            return;
+                        }
                         sections.set(secs);
                     }
                     if let Ok(t) = use_tasks::list_all_tasks(&pid).await {
-                        tasks.set(t);
+                        if pid == *pid_sig.peek() {
+                            tasks.set(t);
+                        }
                     }
                 });
                 if let Some(tid) = task_id {
@@ -366,6 +375,9 @@ pub fn ListView(
                 use_tasks::list_sections(&pid),
                 use_tasks::list_all_tasks(&pid),
             );
+            if pid != *pid_sig.peek() {
+                return;
+            }
 
             match sec_res {
                 Ok(s) => sections.set(s),
@@ -907,7 +919,9 @@ pub fn ListView(
                                                                         creating_task.set(false);
                                                                         match result {
                                                                             Ok(task) => {
-                                                                                add_new_task(&mut tasks.write(), task);
+                                                                                if pid == *pid_sig.peek() {
+                                                                                    add_new_task(&mut tasks.write(), task);
+                                                                                }
                                                                                 action_error.set(None);
                                                                                 adding_to_section.set(None);
                                                                                 add_title.set(String::new());
@@ -925,7 +939,9 @@ pub fn ListView(
                                                 } else if can_edit {
                                                     button {
                                                         class: "btn btn-ghost btn-xs mt-1 ml-2 text-base-content/50",
+                                                        disabled: creating_task(),
                                                         onclick: move |_| {
+                                                            if *creating_task.peek() { return; }
                                                             adding_to_section.set(Some(sec_id_add.clone()));
                                                             add_title.set(String::new());
                                                         },
@@ -1101,7 +1117,9 @@ pub fn ListView(
                                                                 creating_task.set(false);
                                                                 match result {
                                                                     Ok(task) => {
-                                                                        add_new_task(&mut tasks.write(), task);
+                                                                        if pid == *pid_sig.peek() {
+                                                                            add_new_task(&mut tasks.write(), task);
+                                                                        }
                                                                         action_error.set(None);
                                                                         adding_to_section.set(None);
                                                                         add_title.set(String::new());
@@ -1119,7 +1137,9 @@ pub fn ListView(
                                         } else if can_edit {
                                             button {
                                                 class: "btn btn-ghost btn-xs mt-1 ml-2 text-base-content/50",
+                                                disabled: creating_task(),
                                                 onclick: move |_| {
+                                                    if *creating_task.peek() { return; }
                                                     adding_to_section.set(Some(UNSECTIONED_ID.to_string()));
                                                     add_title.set(String::new());
                                                 },
@@ -1162,7 +1182,7 @@ pub fn ListView(
                                         match result {
                                             Ok(section) => {
                                                 let known = sections.peek().iter().any(|s| s.id == section.id);
-                                                if !known {
+                                                if pid == *pid_sig.peek() && !known {
                                                     sections.write().push(section);
                                                 }
                                                 action_error.set(None);
