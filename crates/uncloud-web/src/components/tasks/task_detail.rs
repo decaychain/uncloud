@@ -1279,7 +1279,7 @@ pub fn TaskDetail(
                                     oninput: move |e| new_subtask_title.set(e.value()),
                                     onkeydown: move |e: KeyboardEvent| {
                                         if *saving_subtask.peek() { return; }
-                                        if e.key() == Key::Enter {
+                                        if e.key() == Key::Enter && !e.is_auto_repeating() {
                                             let title = new_subtask_title.peek().trim().to_string();
                                             if title.is_empty() {
                                                 adding_subtask.set(false);
@@ -1650,7 +1650,7 @@ pub fn TaskDetail(
                                 value: "{new_comment}",
                                 oninput: move |e| new_comment.set(e.value()),
                                 onkeydown: move |e: KeyboardEvent| {
-                                    if e.key() == Key::Enter {
+                                    if e.key() == Key::Enter && !e.is_auto_repeating() {
                                         post_comment.call(());
                                     }
                                 },

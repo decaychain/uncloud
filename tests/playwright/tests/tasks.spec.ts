@@ -271,6 +271,49 @@ test.describe("Tasks", () => {
     await expect(error).toHaveCount(0);
   });
 
+  for (const kind of ["comments", "subtasks"]) {
+    test(`holding Enter cannot duplicate ${kind} after a lost response`, async ({ page, request }) => {
+      const project = await newProject(request);
+      const task = await newTask(request, project, "Paint");
+      const path = `${API}/${task.id}/${kind}`;
+      await open(page, project, "List");
+      await page.getByText("Paint", { exact: true }).click();
+      const panel = detail(page);
+      if (kind === "subtasks") {
+        await panel.getByRole("button", { name: "+ Add", exact: true }).click();
+      }
+      const input = panel.getByPlaceholder(kind === "comments" ? "Write a comment..." : "Subtask title...");
+      await input.fill("Buy brushes");
+
+      let posts = 0;
+      await page.route(`**${path}`, async route => {
+        if (route.request().method() !== "POST") return route.continue();
+        if (++posts > 1) return route.continue();
+        // Let the server commit the first submission but lose its response.
+        const response = await route.fetch();
+        expect(response.status()).toBe(201);
+        await route.abort();
+      });
+      await page.keyboard.down("Enter");
+      await expect(panel.locator(".alert-error")).toBeVisible();
+      await expect(input).toBeFocused();
+      await expect(input).toBeEditable();
+      // A second keydown without keyup sets KeyboardEvent.repeat.
+      await page.keyboard.down("Enter");
+      await page.keyboard.up("Enter");
+
+      // A fresh press should still submit a deliberate follow-up.
+      await input.fill("Buy paint");
+      await input.press("Enter");
+      await expect(panel.getByText("Buy paint", { exact: true })).toBeVisible();
+      expect(posts).toBe(2);
+      const count = kind === "comments"
+        ? (await (await request.get(path)).json()).length
+        : (await readTask(request, task)).subtask_count;
+      expect(count).toBe(2);
+    });
+  }
+
   test("the cursor stays in the field while a comment or subtask is sent", async ({ page, request }) => {
     const project = await newProject(request);
     const task = await newTask(request, project, "Paint");
