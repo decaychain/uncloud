@@ -252,7 +252,7 @@ pub fn BoardView(
                     }
                     action_error.set(result.err());
                     if pid == *pid_sig.peek() {
-                        load.refresh();
+                        load.written();
                     }
                 });
             },
@@ -515,7 +515,7 @@ pub fn BoardView(
                     spawn(async move {
                         action_error.set(use_tasks::delete_done_tasks(&ids).await.err());
                         if pid == *pid_sig.peek() {
-                            load.refresh();
+                            load.written();
                         }
                     });
                 },

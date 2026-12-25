@@ -568,6 +568,26 @@ test.describe("Tasks", () => {
     return { release, held: () => held };
   }
 
+  test("the default view applies although a change arrives while loading", async ({ page, request }) => {
+    const project = await create(request, "projects", { name: "Lister", default_view: "list" });
+    await page.goto("/tasks");
+    await page.evaluate(() => localStorage.removeItem("tasks-view-mode"));
+    const reads = await holdReads(page, new RegExp(`/projects/${project.id}$`));
+    await projectLink(page, "Lister").click();
+    await expect.poll(reads.held).toBe(1);
+    await create(request, `projects/${project.id}/labels`, { name: "Garden", color: "#3B82F6" });
+    await expect(page.getByRole("heading", { name: "Lister", exact: true })).toBeVisible();
+    await expect(page.getByText("+ New section")).toBeVisible();
+    reads.release();
+    await page.waitForTimeout(300);
+    await expect(page.getByText("+ New section")).toBeVisible();
+
+    // A later change of the default leaves an open view alone.
+    await request.put(`${API}/projects/${project.id}`, { data: { default_view: "board", name: "Renamed" } });
+    await expect(page.getByRole("heading", { name: "Renamed", exact: true })).toBeVisible();
+    await expect(page.getByText("+ New section")).toBeVisible();
+  });
+
   test("a slow answer does not put another project's name on the page", async ({ page, request }) => {
     const { house, other } = await twoProjects(request);
     const reads = await holdReads(page, new RegExp(`/projects/${house.id}$`));
@@ -660,6 +680,66 @@ test.describe("Tasks", () => {
       await expect(page.getByText("Later task", { exact: true })).toBeVisible();
       await expect(page.getByRole("alert")).toHaveCount(0);
       expect(reads).toBe(2);
+    });
+
+    test(`a busy project loads and updates on a slow connection: ${view}`, async ({ page, request }) => {
+      const { house, other } = await twoProjects(request);
+      await open(page, house, view);
+      await expect(page.getByText("House task", { exact: true })).toBeVisible();
+      let running = 0;
+      let most = 0;
+      await page.route(`**${API}/projects/${other.id}/tasks**`, async (route) => {
+        most = Math.max(most, ++running);
+        const response = await route.fetch();
+        await new Promise((resolve) => setTimeout(resolve, 700));
+        running -= 1;
+        await route.fulfill({ response });
+      });
+      let busy = true;
+      let added = 0;
+      const changes = (async () => {
+        while (busy) {
+          await newTask(request, other, `Bulk ${added++}`);
+          await new Promise((resolve) => setTimeout(resolve, 250));
+        }
+      })();
+      try {
+        await projectLink(page, "Other").click();
+        await expect(page.getByText("Other task", { exact: true })).toBeVisible({ timeout: 3000 });
+        const next = `Bulk ${added}`;
+        await expect(page.getByText(next, { exact: true })).toBeVisible({ timeout: 4000 });
+      } finally {
+        busy = false;
+        await changes;
+      }
+      await expect(page.getByText(`Bulk ${added - 1}`, { exact: true })).toBeVisible();
+      expect(most).toBe(1);
+    });
+
+    test(`a good answer counts although the next one fails: ${view}`, async ({ page, request }) => {
+      const { other } = await twoProjects(request);
+      await open(page, other, view);
+      await expect(page.getByText("Other task", { exact: true })).toBeVisible();
+      let reads = 0;
+      let release!: () => void;
+      const pending = new Promise<void>((resolve) => { release = resolve; });
+      await page.route(`**${API}/projects/${other.id}/tasks**`, async (route) => {
+        reads += 1;
+        if (reads > 1) return route.fulfill({ status: 502, body: "{}" });
+        const response = await route.fetch();
+        await pending;
+        await route.fulfill({ response });
+      });
+      await newTask(request, other, "First");
+      await expect.poll(() => reads).toBe(1);
+      await newTask(request, other, "Second");
+      await page.waitForTimeout(300);
+      release();
+      await expect(page.getByText("First", { exact: true })).toBeVisible();
+      await expect.poll(() => reads).toBe(2);
+      await page.waitForTimeout(300);
+      await expect(page.getByText("First", { exact: true })).toBeVisible();
+      await expect(page.getByRole("alert")).toHaveCount(0);
     });
 
     test(`a project that failed to load can be retried: ${view}`, async ({ page, request }) => {

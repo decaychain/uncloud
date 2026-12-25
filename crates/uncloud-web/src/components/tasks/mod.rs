@@ -331,9 +331,9 @@ pub struct OpenTask {
 /// Loading a project's tasks, shared by the page and the view it shows.
 #[derive(Clone, Copy, PartialEq)]
 pub struct ProjectLoad {
-    /// One sequence for initial loads, retries, live events and panel changes.
+    /// Counts the reasons to read again. A read under way still counts.
     attempt: Signal<u32>,
-    /// Local edits can supersede an in-flight read without needing a new one.
+    /// Counts what was changed here. A read started before that is outdated.
     edits: Signal<u32>,
     /// Why the view has nothing to show.
     error: Signal<Option<String>>,
@@ -349,6 +349,27 @@ impl ProjectLoad {
         let next = self.attempt.peek().wrapping_add(1);
         self.attempt.set(next);
     }
+
+    /// Something was saved here: older answers must not bring the old state back.
+    fn written(self) {
+        self.edited();
+        self.refresh();
+    }
+}
+
+/// A read that takes longer no longer keeps newer ones waiting.
+const READ_STUCK_MS: f64 = 30_000.0;
+
+#[derive(Clone, Copy, PartialEq)]
+struct Reading {
+    id: u32,
+    attempt: u32,
+    edits: u32,
+    since: f64,
+}
+
+fn now() -> f64 {
+    js_sys::Date::now()
 }
 
 #[derive(Clone)]
@@ -375,7 +396,7 @@ fn remove_deleted_task(rows: &mut Vec<TaskResponse>, id: &str) {
 }
 
 /// The list needs sections and subtasks, the board only top-level tasks.
-/// All refreshes share the same sequence so older snapshots cannot win.
+/// Only one read runs at a time so older snapshots cannot win.
 fn use_project_tasks(
     load: ProjectLoad,
     changes: Signal<Option<PanelChange>>,
@@ -390,11 +411,14 @@ fn use_project_tasks(
     } = load;
     let mut loading = use_signal(|| true);
     let mut loaded = use_signal(|| false);
+    let mut reading: Signal<Option<Reading>> = use_signal(|| None);
+    let mut readers = use_signal(|| 0u32);
     let mut previous = use_signal(|| pid_sig.peek().clone());
     if *previous.peek() != *pid_sig.peek() {
         previous.set(pid_sig.peek().clone());
         loaded.set(false);
         loading.set(true);
+        reading.set(None);
     }
 
     use_effect(move || {
@@ -405,46 +429,72 @@ fn use_project_tasks(
         if let Some(id) = change.deleted_task_id {
             remove_deleted_task(&mut tasks.write(), &id);
         }
-        load.refresh();
+        load.written();
     });
 
     use_effect(move || {
         let pid = pid_sig.read().clone();
-        let this_attempt = attempt();
-        let before = *edits.peek();
+        attempt();
         if !*loaded.peek() {
             loading.set(true);
             error.set(None);
         }
+        // Starting over on every change would never show anything while they
+        // arrive faster than the server answers. The running read takes care
+        // of them afterwards, unless its answer is of no use anymore.
+        let running = *reading.peek();
+        if running.is_some_and(|r| r.edits == *edits.peek() && now() - r.since < READ_STUCK_MS) {
+            return;
+        }
+        let id = readers.peek().wrapping_add(1);
+        readers.set(id);
+        let start = move || Reading {
+            id,
+            attempt: *attempt.peek(),
+            edits: *edits.peek(),
+            since: now(),
+        };
+        reading.set(Some(start()));
         spawn(async move {
-            let (rows, groups) = if sections.is_some() {
-                futures::join!(
-                    use_tasks::list_all_tasks(&pid),
-                    use_tasks::list_sections(&pid)
-                )
-            } else {
-                (use_tasks::list_top_level_tasks(&pid).await, Ok(Vec::new()))
-            };
-            if pid != *pid_sig.peek() || this_attempt != *attempt.peek() {
-                return;
-            }
-            if *loaded.peek() && before != *edits.peek() {
-                // Reconcile concurrent remote changes with the local edit.
-                load.refresh();
-                return;
-            }
-            match (rows, groups) {
-                (Ok(rows), Ok(groups)) => {
-                    if let Some(mut sections) = sections {
-                        sections.set(groups);
-                    }
-                    tasks.set(rows);
-                    loaded.set(true);
+            loop {
+                let (rows, groups) = if sections.is_some() {
+                    futures::join!(
+                        use_tasks::list_all_tasks(&pid),
+                        use_tasks::list_sections(&pid)
+                    )
+                } else {
+                    (use_tasks::list_top_level_tasks(&pid).await, Ok(Vec::new()))
+                };
+                let Some(this) = (*reading.peek()).filter(|r| r.id == id) else {
+                    return;
+                };
+                if pid != *pid_sig.peek() {
+                    return;
                 }
-                (Err(e), _) | (_, Err(e)) if !*loaded.peek() => error.set(Some(e)),
-                _ => {}
+                let again = this.attempt != *attempt.peek();
+                if this.edits == *edits.peek() {
+                    match (rows, groups) {
+                        (Ok(rows), Ok(groups)) => {
+                            if let Some(mut sections) = sections {
+                                sections.set(groups);
+                            }
+                            tasks.set(rows);
+                            loaded.set(true);
+                            loading.set(false);
+                        }
+                        (Err(e), _) | (_, Err(e)) if !*loaded.peek() && !again => {
+                            error.set(Some(e));
+                            loading.set(false);
+                        }
+                        _ => {}
+                    }
+                    if !again {
+                        reading.set(None);
+                        return;
+                    }
+                }
+                reading.set(Some(start()));
             }
-            loading.set(false);
         });
     });
     loading()
@@ -504,6 +554,10 @@ pub fn TasksProjectPage(project_id: String) -> Element {
     };
     let mut show_project = move |p: TaskProjectResponse| {
         project_error.set(None);
+        // Later changes of the default must not switch the view while in use.
+        if permission.peek().is_none() && load_view_mode().is_none() {
+            view_mode.set(p.default_view.clone());
+        }
         permission.set(permission_in(&p, &my_id()));
         project_name.set(p.name);
         project_color.set(p.color.unwrap_or_else(|| "#3B82F6".to_string()));
@@ -598,12 +652,7 @@ pub fn TasksProjectPage(project_id: String) -> Element {
             }
             project_loading.set(false);
             match project {
-                Ok(p) => {
-                    if load_view_mode().is_none() {
-                        view_mode.set(p.default_view.clone());
-                    }
-                    show_project(p);
-                }
+                Ok(p) => show_project(p),
                 // A live update may have brought the project in the meantime.
                 Err(e) if permission.peek().is_none() => project_error.set(Some(e)),
                 Err(_) => {}
@@ -788,7 +837,7 @@ pub fn TasksProjectPage(project_id: String) -> Element {
                     button {
                         class: "btn btn-sm",
                         disabled: project_loading(),
-                        onclick: move |_| { retry_project(); load.refresh(); },
+                        onclick: move |_| { retry_project(); load.written(); },
                         "Retry"
                     }
                 }

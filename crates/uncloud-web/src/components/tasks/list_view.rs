@@ -475,7 +475,7 @@ pub fn ListView(
                             if let Err(e) = use_tasks::reorder_sections(&pid, &refs).await {
                                 action_error.set(Some(e));
                                 if pid == *pid_sig.peek() {
-                                    load.refresh();
+                                    load.written();
                                 }
                             }
                         });
@@ -532,7 +532,7 @@ pub fn ListView(
                         }
                         action_error.set(result.err());
                         if pid == *pid_sig.peek() {
-                            load.refresh();
+                            load.written();
                         }
                     });
                 },
@@ -1160,7 +1160,7 @@ pub fn ListView(
                         spawn(async move {
                             action_error.set(use_tasks::delete_done_tasks(&ids).await.err());
                             if pid == *pid_sig.peek() {
-                                load.refresh();
+                                load.written();
                             }
                         });
                     },
@@ -1269,7 +1269,7 @@ fn render_task_row(
                 // One change can touch several tasks: a repeating one moves its
                 // date and reopens its subtasks, a subtask counts for its parent.
                 if project_id == *pid_sig.peek() {
-                    load.refresh();
+                    load.written();
                 }
                 // The new date is all there is to see when a repeating task is
                 // completed.
