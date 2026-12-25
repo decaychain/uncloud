@@ -501,6 +501,59 @@ test.describe("Tasks", () => {
     }
   });
 
+  // Capture the server response before the change, then deliver it afterwards.
+  async function holdSnapshot(page: Page, path: string) {
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    let held = false;
+    await page.route(path, async (route) => {
+      const response = await route.fetch();
+      held = true;
+      await pending;
+      await route.fulfill({ response });
+    }, { times: 1 });
+    return { release, held: () => held };
+  }
+
+  test("a delayed retry cannot restore editing after a live demotion", async ({ browser, request, baseURL }) => {
+    const friend = await signInFriend(request, baseURL!);
+    const context = await browser.newContext({ baseURL, storageState: await friend.storageState() });
+    try {
+      const me = await (await friend.get("/api/auth/me")).json();
+      const { house, other } = await twoProjects(request);
+      for (const project of [house, other]) {
+        await create(request, `projects/${project.id}/members`, { user_id: me.id, permission: "editor" });
+      }
+      const page = await context.newPage();
+      await open(page, house, "List");
+      const add = page.getByText("+ Add task");
+      await expect(add).toBeVisible();
+      const path = `${API}/projects/${other.id}`;
+      await page.route(`**${path}/tasks**`, (r) => r.fulfill({ status: 502, body: "{}" }), { times: 1 });
+      await projectLink(page, "Other").click();
+      await expect(page.getByRole("heading", { name: "Other", exact: true })).toBeVisible();
+      const snapshot = await holdSnapshot(page, `**${path}`);
+      const late = page.waitForResponse((r) => r.url().endsWith(path));
+      try {
+        await page.getByRole("button", { name: "Retry" }).click();
+        await expect.poll(snapshot.held).toBe(true);
+        await expect(add).toBeVisible();
+        await request.put(`${path}/members/${me.id}`, { data: { permission: "viewer" } });
+        await expect(page.getByText("View only")).toBeVisible();
+        await expect(add).toHaveCount(0);
+      } finally {
+        snapshot.release();
+      }
+      await (await late).finished();
+      await page.waitForTimeout(300);
+      await expect(page.getByText("View only")).toBeVisible();
+      await expect(add).toHaveCount(0);
+    } finally {
+      await context.close();
+      await friend.dispose();
+    }
+  });
+
   // Holds the answers to matching reads back until released.
   async function holdReads(page: Page, url: RegExp) {
     let release!: () => void;
@@ -558,6 +611,55 @@ test.describe("Tasks", () => {
       expect((await request.get(`${API}/${task.id}`)).status()).toBe(404);
       await expect(row).toHaveCount(0);
       await expect(page.getByText("Keep", { exact: true })).toBeVisible();
+    });
+
+    test(`a delayed retry cannot resurrect a deleted task without live events: ${view}`, async ({ page, request }) => {
+      const { house, other } = await twoProjects(request);
+      await page.route("**/api/events*", (route) => route.abort());
+      await open(page, house, view);
+      await expect(page.getByText("House task", { exact: true })).toBeVisible();
+      const path = `${API}/projects/${other.id}`;
+      await page.route(`**${path}`, (r) => r.fulfill({ status: 502, body: "{}" }), { times: 1 });
+      await projectLink(page, "Other").click();
+      const row = page.getByText("Other task", { exact: true });
+      await expect(row).toBeVisible();
+      const snapshot = await holdSnapshot(page, `**${path}/tasks**`);
+      try {
+        await page.getByRole("button", { name: "Retry" }).click();
+        await expect.poll(snapshot.held).toBe(true);
+        await expect(page.getByRole("alert")).toHaveCount(0);
+        await row.click();
+        await detail(page).getByRole("button", { name: "Delete task" }).click();
+        const refreshed = page.waitForResponse((r) => r.url().includes(`${path}/tasks`));
+        await detail(page).getByRole("button", { name: "Delete", exact: true }).click();
+        await (await refreshed).finished();
+        await expect(row).toHaveCount(0);
+      } catch (error) {
+        snapshot.release();
+        throw error;
+      }
+      const late = page.waitForResponse((r) => r.url().includes(`${path}/tasks`));
+      snapshot.release();
+      await (await late).finished();
+      await page.waitForTimeout(300);
+      await expect(row).toHaveCount(0);
+    });
+
+    test(`one live event makes one recovery request for tasks: ${view}`, async ({ page, request }) => {
+      const { house, other } = await twoProjects(request);
+      await open(page, house, view);
+      await expect(page.getByText("House task", { exact: true })).toBeVisible();
+      let reads = 0;
+      await page.route(`**${API}/projects/${other.id}/tasks**`, (route) => {
+        reads += 1;
+        return reads === 2 ? route.continue() : route.fulfill({ status: 502, body: "{}" });
+      });
+      await projectLink(page, "Other").click();
+      await expect(page.getByRole("alert")).toContainText("Could not load the tasks");
+      await newTask(request, other, "Later task");
+      await expect(page.getByText("Later task", { exact: true })).toBeVisible();
+      await expect(page.getByRole("alert")).toHaveCount(0);
+      expect(reads).toBe(2);
     });
 
     test(`a project that failed to load can be retried: ${view}`, async ({ page, request }) => {

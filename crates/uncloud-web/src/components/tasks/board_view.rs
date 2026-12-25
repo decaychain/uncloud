@@ -1,12 +1,10 @@
 use dioxus::prelude::*;
 use std::collections::HashSet;
 use uncloud_common::{
-    CreateTaskRequest, ServerEvent, TaskLabelResponse, TaskResponse, TaskStatus,
-    UpdateTaskStatusRequest,
+    CreateTaskRequest, TaskLabelResponse, TaskResponse, TaskStatus, UpdateTaskStatusRequest,
 };
 
 use crate::hooks::use_drag_cleanup::use_drag_cleanup;
-use crate::hooks::use_events::use_events;
 use crate::hooks::use_tasks;
 
 use super::board_card::BoardCard;
@@ -131,9 +129,6 @@ pub fn BoardView(
 ) -> Element {
     let mut open_task = open_task;
     let mut tasks: Signal<Vec<TaskResponse>> = use_signal(Vec::new);
-    let mut loading = use_signal(|| true);
-    let mut loaded = use_signal(|| false);
-    let ProjectLoad { attempt, mut error } = load;
 
     let (draft, mut action_error) = super::use_project_state(&project_id, || {
         (
@@ -177,60 +172,9 @@ pub fn BoardView(
         pid_sig.set(project_id.clone());
         // Labels belong to a project; another one's would hide everything here.
         label_filter.set(HashSet::new());
-        loaded.set(false);
     }
 
-    super::use_panel_changes(changes, pid_sig, tasks, false);
-
-    // Live updates: refetch tasks when a TaskChanged event for the current
-    // project arrives (covers both same-tab actions on shared docs and
-    // changes from other devices).
-    use_events(move |evt| {
-        if let ServerEvent::TaskChanged {
-            project_id: ev_pid, ..
-        } = evt
-        {
-            if ev_pid == *pid_sig.peek() {
-                let pid = ev_pid.clone();
-                spawn(async move {
-                    if let Ok(t) = use_tasks::list_top_level_tasks(&pid).await {
-                        if pid == *pid_sig.peek() {
-                            tasks.set(t);
-                        }
-                    }
-                });
-            }
-        }
-    });
-
-    // Initial fetch (re-runs when pid_sig changes, i.e. user navigated to a different project)
-    use_effect(move || {
-        let pid = pid_sig.read().clone();
-        let this_attempt = attempt();
-        spawn(async move {
-            if !*loaded.peek() {
-                loading.set(true);
-                error.set(None);
-            }
-
-            let result = use_tasks::list_top_level_tasks(&pid).await;
-            if pid != *pid_sig.peek() || this_attempt != *attempt.peek() {
-                return;
-            }
-            match result {
-                Ok(t) => {
-                    tasks.set(t);
-                    loaded.set(true);
-                }
-                Err(e) if !*loaded.peek() => error.set(Some(e)),
-                Err(_) => {}
-            }
-
-            loading.set(false);
-        });
-    });
-
-    if *loading.read() {
+    if super::use_project_tasks(load, changes, pid_sig, tasks, None) {
         return rsx! {
             div { class: "flex items-center justify-center h-64",
                 span { class: "loading loading-spinner loading-lg" }
@@ -239,7 +183,7 @@ pub fn BoardView(
     }
 
     // The page shows the message, together with its own failures.
-    if error.read().is_some() {
+    if load.error.read().is_some() {
         return rsx! {};
     }
 
@@ -294,6 +238,7 @@ pub fn BoardView(
                 if !status_changed && tasks.peek().iter().map(|t| &t.id).eq(ids.iter()) {
                     return;
                 }
+                load.edited();
                 tasks.set(reordered);
                 spawn(async move {
                     let mut result = Ok(());
@@ -306,10 +251,8 @@ pub fn BoardView(
                         result = use_tasks::reorder_tasks(&pid, &refs).await;
                     }
                     action_error.set(result.err());
-                    if let Ok(t) = use_tasks::list_top_level_tasks(&pid).await {
-                        if pid == *pid_sig.peek() {
-                            tasks.set(t);
-                        }
+                    if pid == *pid_sig.peek() {
+                        load.refresh();
                     }
                 });
             },
@@ -481,6 +424,7 @@ pub fn BoardView(
                                                                 match result {
                                                                     Ok(task) => {
                                                                         if pid == *pid_sig.peek() {
+                                                                            load.edited();
                                                                             add_new_task(&mut tasks.write(), task);
                                                                         }
                                                                         action_error.set(None);
@@ -570,10 +514,8 @@ pub fn BoardView(
                     let pid = pid_sig.peek().clone();
                     spawn(async move {
                         action_error.set(use_tasks::delete_done_tasks(&ids).await.err());
-                        if let Ok(t) = use_tasks::list_top_level_tasks(&pid).await {
-                            if pid == *pid_sig.peek() {
-                                tasks.set(t);
-                            }
+                        if pid == *pid_sig.peek() {
+                            load.refresh();
                         }
                     });
                 },

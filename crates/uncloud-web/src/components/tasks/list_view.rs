@@ -1,13 +1,12 @@
 use dioxus::prelude::*;
 use std::collections::HashSet;
 use uncloud_common::{
-    CreateTaskRequest, CreateTaskSectionRequest, ServerEvent, TaskLabelResponse, TaskPriority,
-    TaskResponse, TaskSectionResponse, TaskStatus, UpdateTaskRequest, UpdateTaskSectionRequest,
+    CreateTaskRequest, CreateTaskSectionRequest, TaskLabelResponse, TaskPriority, TaskResponse,
+    TaskSectionResponse, TaskStatus, UpdateTaskRequest, UpdateTaskSectionRequest,
     UpdateTaskStatusRequest,
 };
 
 use crate::hooks::use_drag_cleanup::use_drag_cleanup;
-use crate::hooks::use_events::use_events;
 use crate::hooks::use_tasks;
 
 use super::label_color_for;
@@ -256,9 +255,6 @@ pub fn ListView(
 ) -> Element {
     let mut sections: Signal<Vec<TaskSectionResponse>> = use_signal(Vec::new);
     let mut tasks: Signal<Vec<TaskResponse>> = use_signal(Vec::new);
-    let mut loading = use_signal(|| true);
-    let mut loaded = use_signal(|| false);
-    let ProjectLoad { attempt, mut error } = load;
 
     // Collapsed section tracking
     let mut collapsed: Signal<HashSet<String>> = use_signal(HashSet::new);
@@ -331,69 +327,9 @@ pub fn ListView(
         pid_sig.set(project_id.clone());
         // Labels belong to a project; another one's would hide everything here.
         label_filter.set(HashSet::new());
-        loaded.set(false);
     }
 
-    super::use_panel_changes(changes, pid_sig, tasks, true);
-
-    // Live updates: refetch on TaskChanged for the current project.
-    use_events(move |evt| {
-        if let ServerEvent::TaskChanged {
-            project_id: ev_pid, ..
-        } = evt
-        {
-            if ev_pid == *pid_sig.peek() {
-                let pid = ev_pid.clone();
-                spawn(async move {
-                    if let Ok(secs) = use_tasks::list_sections(&pid).await {
-                        if pid != *pid_sig.peek() {
-                            return;
-                        }
-                        sections.set(secs);
-                    }
-                    if let Ok(t) = use_tasks::list_all_tasks(&pid).await {
-                        if pid == *pid_sig.peek() {
-                            tasks.set(t);
-                        }
-                    }
-                });
-            }
-        }
-    });
-
-    // Initial fetch (re-runs when pid_sig changes)
-    use_effect(move || {
-        let pid = pid_sig.read().clone();
-        let this_attempt = attempt();
-        spawn(async move {
-            if !*loaded.peek() {
-                loading.set(true);
-                error.set(None);
-            }
-
-            let (sec_res, tasks_res) = futures::join!(
-                use_tasks::list_sections(&pid),
-                use_tasks::list_all_tasks(&pid),
-            );
-            if pid != *pid_sig.peek() || this_attempt != *attempt.peek() {
-                return;
-            }
-
-            match (sec_res, tasks_res) {
-                (Ok(s), Ok(t)) => {
-                    sections.set(s);
-                    tasks.set(t);
-                    loaded.set(true);
-                }
-                (Err(e), _) | (_, Err(e)) if !*loaded.peek() => error.set(Some(e)),
-                _ => {}
-            }
-
-            loading.set(false);
-        });
-    });
-
-    if *loading.read() {
+    if super::use_project_tasks(load, changes, pid_sig, tasks, Some(sections)) {
         return rsx! {
             div { class: "flex items-center justify-center h-64",
                 span { class: "loading loading-spinner loading-lg" }
@@ -402,7 +338,7 @@ pub fn ListView(
     }
 
     // The page shows the message, together with its own failures.
-    if error.read().is_some() {
+    if load.error.read().is_some() {
         return rsx! {};
     }
 
@@ -530,6 +466,7 @@ pub fn ListView(
                         all.insert(safe_idx, dragged);
                         let new_ids: Vec<String> =
                             all.iter().map(|s| s.id.clone()).collect();
+                        load.edited();
                         sections.set(all);
                         let pid = pid_sig.peek().clone();
                         spawn(async move {
@@ -537,12 +474,8 @@ pub fn ListView(
                                 new_ids.iter().map(|s| s.as_str()).collect();
                             if let Err(e) = use_tasks::reorder_sections(&pid, &refs).await {
                                 action_error.set(Some(e));
-                                if let Ok(s) =
-                                    use_tasks::list_sections(&pid).await
-                                {
-                                    if pid == *pid_sig.peek() {
-                                        sections.set(s);
-                                    }
+                                if pid == *pid_sig.peek() {
+                                    load.refresh();
                                 }
                             }
                         });
@@ -582,6 +515,7 @@ pub fn ListView(
                     if !section_changed && tasks.peek().iter().map(|t| &t.id).eq(ids.iter()) {
                         return;
                     }
+                    load.edited();
                     tasks.set(reordered);
                     spawn(async move {
                         let mut result = Ok(());
@@ -597,10 +531,8 @@ pub fn ListView(
                             result = use_tasks::reorder_tasks(&pid, &refs).await;
                         }
                         action_error.set(result.err());
-                        if let Ok(t) = use_tasks::list_all_tasks(&pid).await {
-                            if pid == *pid_sig.peek() {
-                                tasks.set(t);
-                            }
+                        if pid == *pid_sig.peek() {
+                            load.refresh();
                         }
                     });
                 },
@@ -761,6 +693,7 @@ pub fn ListView(
                                                                         Ok(updated) => {
                                                                             let mut sw = sections.write();
                                                                             if let Some(s) = sw.iter_mut().find(|s| s.id == updated.id) {
+                                                                                load.edited();
                                                                                 *s = updated;
                                                                             }
                                                                         }
@@ -849,8 +782,8 @@ pub fn ListView(
                                                                     &all_tasks,
                                                                     &avail_labels,
                                                                     0,
-                                                                    tasks,
                                                                     pid_sig,
+                                                                    load,
                                                                     open_task,
                                                                     drag_task_id,
                                                                     expanded_parents,
@@ -919,6 +852,7 @@ pub fn ListView(
                                                                         match result {
                                                                             Ok(task) => {
                                                                                 if pid == *pid_sig.peek() {
+                                                                                    load.edited();
                                                                                     add_new_task(&mut tasks.write(), task);
                                                                                 }
                                                                                 action_error.set(None);
@@ -1048,8 +982,8 @@ pub fn ListView(
                                                     &all_tasks,
                                                     &avail_labels,
                                                     0,
-                                                    tasks,
                                                     pid_sig,
+                                                    load,
                                                     open_task,
                                                     drag_task_id,
                                                     expanded_parents,
@@ -1118,6 +1052,7 @@ pub fn ListView(
                                                                 match result {
                                                                     Ok(task) => {
                                                                         if pid == *pid_sig.peek() {
+                                                                            load.edited();
                                                                             add_new_task(&mut tasks.write(), task);
                                                                         }
                                                                         action_error.set(None);
@@ -1183,6 +1118,7 @@ pub fn ListView(
                                             Ok(section) => {
                                                 let known = sections.peek().iter().any(|s| s.id == section.id);
                                                 if pid == *pid_sig.peek() && !known {
+                                                    load.edited();
                                                     sections.write().push(section);
                                                 }
                                                 action_error.set(None);
@@ -1223,10 +1159,8 @@ pub fn ListView(
                         let pid = pid_sig.peek().clone();
                         spawn(async move {
                             action_error.set(use_tasks::delete_done_tasks(&ids).await.err());
-                            if let Ok(t) = use_tasks::list_all_tasks(&pid).await {
-                                if pid == *pid_sig.peek() {
-                                    tasks.set(t);
-                                }
+                            if pid == *pid_sig.peek() {
+                                load.refresh();
                             }
                         });
                     },
@@ -1246,6 +1180,7 @@ pub fn ListView(
                                 action_error.set(Some(e));
                                 return;
                             }
+                            load.edited();
                             sections.write().retain(|s| s.id != id);
                             for task in tasks.write().iter_mut() {
                                 if task.section_id.as_deref() == Some(id.as_str()) {
@@ -1267,8 +1202,8 @@ fn render_task_row(
     all_tasks: &[TaskResponse],
     available_labels: &[TaskLabelResponse],
     depth: usize,
-    mut tasks: Signal<Vec<TaskResponse>>,
     pid_sig: Signal<String>,
+    load: ProjectLoad,
     mut open_task: Signal<Option<OpenTask>>,
     mut drag_task_id: Signal<Option<String>>,
     mut expanded_parents: Signal<HashSet<String>>,
@@ -1333,10 +1268,8 @@ fn render_task_row(
                 action_error.set(None);
                 // One change can touch several tasks: a repeating one moves its
                 // date and reopens its subtasks, a subtask counts for its parent.
-                if let Ok(all) = use_tasks::list_all_tasks(&project_id).await {
-                    if project_id == *pid_sig.peek() {
-                        tasks.set(all);
-                    }
+                if project_id == *pid_sig.peek() {
+                    load.refresh();
                 }
                 // The new date is all there is to see when a repeating task is
                 // completed.
@@ -1561,8 +1494,8 @@ fn render_task_row(
                                 all_tasks,
                                 available_labels,
                                 depth + 1,
-                                tasks,
                                 pid_sig,
+                                load,
                                 open_task,
                                 drag_task_id,
                                 expanded_parents,

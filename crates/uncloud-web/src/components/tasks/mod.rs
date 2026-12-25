@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use uncloud_common::{
     ProjectPermission, ProjectView, ServerEvent, TaskLabelResponse, TaskProjectResponse,
-    TaskResponse, TaskStatus,
+    TaskResponse, TaskSectionResponse, TaskStatus,
 };
 
 pub use schedule_view::ScheduleView;
@@ -331,10 +331,24 @@ pub struct OpenTask {
 /// Loading a project's tasks, shared by the page and the view it shows.
 #[derive(Clone, Copy, PartialEq)]
 pub struct ProjectLoad {
-    /// Counts the retries; a new one makes page and view load again.
+    /// One sequence for initial loads, retries, live events and panel changes.
     attempt: Signal<u32>,
+    /// Local edits can supersede an in-flight read without needing a new one.
+    edits: Signal<u32>,
     /// Why the view has nothing to show.
     error: Signal<Option<String>>,
+}
+
+impl ProjectLoad {
+    fn edited(mut self) {
+        let next = self.edits.peek().wrapping_add(1);
+        self.edits.set(next);
+    }
+
+    fn refresh(mut self) {
+        let next = self.attempt.peek().wrapping_add(1);
+        self.attempt.set(next);
+    }
 }
 
 #[derive(Clone)]
@@ -360,35 +374,80 @@ fn remove_deleted_task(rows: &mut Vec<TaskResponse>, id: &str) {
     }
 }
 
-/// Apply confirmed deletions even if the subsequent refresh fails.
-fn use_panel_changes(
+/// The list needs sections and subtasks, the board only top-level tasks.
+/// All refreshes share the same sequence so older snapshots cannot win.
+fn use_project_tasks(
+    load: ProjectLoad,
     changes: Signal<Option<PanelChange>>,
     pid_sig: Signal<String>,
     mut tasks: Signal<Vec<TaskResponse>>,
-    include_subtasks: bool,
-) {
+    sections: Option<Signal<Vec<TaskSectionResponse>>>,
+) -> bool {
+    let ProjectLoad {
+        attempt,
+        edits,
+        mut error,
+    } = load;
+    let mut loading = use_signal(|| true);
+    let mut loaded = use_signal(|| false);
+    let mut previous = use_signal(|| pid_sig.peek().clone());
+    if *previous.peek() != *pid_sig.peek() {
+        previous.set(pid_sig.peek().clone());
+        loaded.set(false);
+        loading.set(true);
+    }
+
     use_effect(move || {
         let Some(change) = changes() else { return };
-        let pid = change.project_id;
-        if pid != *pid_sig.peek() {
+        if change.project_id != *pid_sig.peek() {
             return;
         }
         if let Some(id) = change.deleted_task_id {
             remove_deleted_task(&mut tasks.write(), &id);
         }
+        load.refresh();
+    });
+
+    use_effect(move || {
+        let pid = pid_sig.read().clone();
+        let this_attempt = attempt();
+        let before = *edits.peek();
+        if !*loaded.peek() {
+            loading.set(true);
+            error.set(None);
+        }
         spawn(async move {
-            let result = if include_subtasks {
-                use_tasks::list_all_tasks(&pid).await
+            let (rows, groups) = if sections.is_some() {
+                futures::join!(
+                    use_tasks::list_all_tasks(&pid),
+                    use_tasks::list_sections(&pid)
+                )
             } else {
-                use_tasks::list_top_level_tasks(&pid).await
+                (use_tasks::list_top_level_tasks(&pid).await, Ok(Vec::new()))
             };
-            if let Ok(rows) = result {
-                if pid == *pid_sig.peek() {
-                    tasks.set(rows);
-                }
+            if pid != *pid_sig.peek() || this_attempt != *attempt.peek() {
+                return;
             }
+            if *loaded.peek() && before != *edits.peek() {
+                // Reconcile concurrent remote changes with the local edit.
+                load.refresh();
+                return;
+            }
+            match (rows, groups) {
+                (Ok(rows), Ok(groups)) => {
+                    if let Some(mut sections) = sections {
+                        sections.set(groups);
+                    }
+                    tasks.set(rows);
+                    loaded.set(true);
+                }
+                (Err(e), _) | (_, Err(e)) if !*loaded.peek() => error.set(Some(e)),
+                _ => {}
+            }
+            loading.set(false);
         });
     });
+    loading()
 }
 
 #[component]
@@ -414,18 +473,25 @@ pub fn TasksProjectPage(project_id: String) -> Element {
     let mut show_settings = use_signal(|| false);
     let load = ProjectLoad {
         attempt: use_signal(|| 0),
+        edits: use_signal(|| 0),
         error: use_signal(|| None),
     };
-    let ProjectLoad {
-        mut attempt,
-        error: mut view_error,
-    } = load;
+    let mut view_error = load.error;
+    let mut project_attempt = use_signal(|| 0u32);
+    // A project GET and a live membership lookup can both supply permissions.
+    // Order them by request start, even when the responses arrive in reverse.
+    let mut metadata_revision = use_signal(|| 0u32);
+    let mut begin_metadata = move || {
+        let next = metadata_revision.peek().wrapping_add(1);
+        metadata_revision.set(next);
+        next
+    };
     // Why the project itself is missing. Without it nobody may edit.
     let mut project_error: Signal<Option<String>> = use_signal(|| None);
     let mut project_loading = use_signal(|| false);
-    let mut retry = move || {
-        let next = attempt.peek().wrapping_add(1);
-        attempt.set(next);
+    let mut retry_project = move || {
+        let next = project_attempt.peek().wrapping_add(1);
+        project_attempt.set(next);
     };
     let auth_state = use_context::<Signal<AuthState>>();
     let my_id = move || {
@@ -456,6 +522,8 @@ pub fn TasksProjectPage(project_id: String) -> Element {
     if *pid_sig.peek() != project_id {
         pid_sig.set(project_id.clone());
         page_gone.set(false);
+        load.refresh();
+        retry_project();
         // Until the new project has loaded, nothing may show or edit it under
         // the previous one's name.
         show_settings.set(false);
@@ -515,11 +583,16 @@ pub fn TasksProjectPage(project_id: String) -> Element {
     // Fetch project to get name + default_view, and the project's label catalogue
     use_effect(move || {
         let pid = pid_sig.read().clone();
-        let this_attempt = attempt();
+        let this_attempt = project_attempt();
+        let revision = begin_metadata();
+        project_loading.set(true);
         spawn(async move {
-            project_loading.set(true);
             let project = use_tasks::get_project(&pid).await;
-            let stale = || pid != *pid_sig.peek() || this_attempt != *attempt.peek();
+            let stale = || {
+                pid != *pid_sig.peek()
+                    || this_attempt != *project_attempt.peek()
+                    || revision != *metadata_revision.peek()
+            };
             if stale() {
                 return;
             }
@@ -543,57 +616,64 @@ pub fn TasksProjectPage(project_id: String) -> Element {
         });
     });
 
-    // A change that arrives shows that the server can be reached again.
-    use_events(move |evt| {
-        if let ServerEvent::TaskChanged { project_id, .. } = evt {
-            spawn(async move {
-                let failed = project_error.peek().is_some() || view_error.peek().is_some();
-                if failed && project_id == *pid_sig.peek() {
-                    retry();
-                }
-            });
-        }
-    });
-
-    // Live updates. Changes to the project itself, its sections, labels and
-    // members come without a task.
+    // A live refresh also recovers a failed view. Only retry metadata
+    // separately for task events, since project events load it below.
     use_events(move |evt| {
         let ServerEvent::TaskChanged {
             project_id: pid,
-            task_id: None,
+            task_id,
         } = evt
         else {
             return;
         };
         spawn(async move {
+            if pid == *pid_sig.peek() {
+                load.refresh();
+                if task_id.is_some() && project_error.peek().is_some() && !*project_loading.peek() {
+                    retry_project();
+                }
+            }
+            if task_id.is_some() {
+                return;
+            }
             let panel_matches = || {
                 open_task
                     .peek()
                     .as_ref()
                     .is_some_and(|t| t.project_id == pid)
             };
-            if pid != *pid_sig.peek() && !panel_matches() {
+            let current = pid == *pid_sig.peek();
+            if !current && !panel_matches() {
                 return;
             }
-            if let Ok(projects) = use_tasks::list_projects().await {
+            let revision = current.then(begin_metadata);
+            let projects = use_tasks::list_projects().await;
+            if current && revision != Some(*metadata_revision.peek()) && pid == *pid_sig.peek() {
+                return;
+            }
+            if let Ok(projects) = projects {
                 let project = projects.into_iter().find(|p| p.id == pid);
                 if panel_matches() && project.is_none() {
                     project_gone.set(Some(pid.clone()));
                 }
-                if pid != *pid_sig.peek() {
+                if !current || pid != *pid_sig.peek() {
                     return;
                 }
+                project_loading.set(false);
                 page_gone.set(project.is_none());
                 match project {
                     Some(project) => show_project(project),
                     None => return,
                 }
-            }
-            if pid != *pid_sig.peek() {
+            } else if !current || pid != *pid_sig.peek() {
+                return;
+            } else if *project_loading.peek() || project_error.peek().is_some() {
+                // The live lookup superseded a pending or failed project GET.
+                retry_project();
                 return;
             }
             if let Ok(ls) = use_tasks::list_labels(&pid).await {
-                if pid == *pid_sig.peek() {
+                if pid == *pid_sig.peek() && revision == Some(*metadata_revision.peek()) {
                     available_labels.set(ls);
                 }
             }
@@ -708,7 +788,7 @@ pub fn TasksProjectPage(project_id: String) -> Element {
                     button {
                         class: "btn btn-sm",
                         disabled: project_loading(),
-                        onclick: move |_| retry(),
+                        onclick: move |_| { retry_project(); load.refresh(); },
                         "Retry"
                     }
                 }
