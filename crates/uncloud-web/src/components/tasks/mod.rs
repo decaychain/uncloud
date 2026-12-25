@@ -328,6 +328,15 @@ pub struct OpenTask {
     task_id: String,
 }
 
+/// Loading a project's tasks, shared by the page and the view it shows.
+#[derive(Clone, Copy, PartialEq)]
+pub struct ProjectLoad {
+    /// Counts the retries; a new one makes page and view load again.
+    attempt: Signal<u32>,
+    /// Why the view has nothing to show.
+    error: Signal<Option<String>>,
+}
+
 #[derive(Clone)]
 pub struct PanelChange {
     project_id: String,
@@ -403,6 +412,21 @@ pub fn TasksProjectPage(project_id: String) -> Element {
         use_signal(Vec::new);
     let mut permission: Signal<Option<ProjectPermission>> = use_signal(|| None);
     let mut show_settings = use_signal(|| false);
+    let load = ProjectLoad {
+        attempt: use_signal(|| 0),
+        error: use_signal(|| None),
+    };
+    let ProjectLoad {
+        mut attempt,
+        error: mut view_error,
+    } = load;
+    // Why the project itself is missing. Without it nobody may edit.
+    let mut project_error: Signal<Option<String>> = use_signal(|| None);
+    let mut project_loading = use_signal(|| false);
+    let mut retry = move || {
+        let next = attempt.peek().wrapping_add(1);
+        attempt.set(next);
+    };
     let auth_state = use_context::<Signal<AuthState>>();
     let my_id = move || {
         auth_state
@@ -413,6 +437,7 @@ pub fn TasksProjectPage(project_id: String) -> Element {
             .unwrap_or_default()
     };
     let mut show_project = move |p: TaskProjectResponse| {
+        project_error.set(None);
         permission.set(permission_in(&p, &my_id()));
         project_name.set(p.name);
         project_color.set(p.color.unwrap_or_else(|| "#3B82F6".to_string()));
@@ -435,6 +460,8 @@ pub fn TasksProjectPage(project_id: String) -> Element {
         // the previous one's name.
         show_settings.set(false);
         permission.set(None);
+        project_error.set(None);
+        view_error.set(None);
         project_name.set(String::new());
         project_members.set(Vec::new());
         available_labels.set(Vec::new());
@@ -488,22 +515,44 @@ pub fn TasksProjectPage(project_id: String) -> Element {
     // Fetch project to get name + default_view, and the project's label catalogue
     use_effect(move || {
         let pid = pid_sig.read().clone();
+        let this_attempt = attempt();
         spawn(async move {
+            project_loading.set(true);
             let project = use_tasks::get_project(&pid).await;
-            if pid != *pid_sig.peek() {
+            let stale = || pid != *pid_sig.peek() || this_attempt != *attempt.peek();
+            if stale() {
                 return;
             }
-            if let Ok(p) = project {
-                if load_view_mode().is_none() {
-                    view_mode.set(p.default_view.clone());
+            project_loading.set(false);
+            match project {
+                Ok(p) => {
+                    if load_view_mode().is_none() {
+                        view_mode.set(p.default_view.clone());
+                    }
+                    show_project(p);
                 }
-                show_project(p);
+                // A live update may have brought the project in the meantime.
+                Err(e) if permission.peek().is_none() => project_error.set(Some(e)),
+                Err(_) => {}
             }
-            let labels = use_tasks::list_labels(&pid).await;
-            if pid == *pid_sig.peek() {
-                available_labels.set(labels.unwrap_or_default());
+            if let Ok(labels) = use_tasks::list_labels(&pid).await {
+                if !stale() {
+                    available_labels.set(labels);
+                }
             }
         });
+    });
+
+    // A change that arrives shows that the server can be reached again.
+    use_events(move |evt| {
+        if let ServerEvent::TaskChanged { project_id, .. } = evt {
+            spawn(async move {
+                let failed = project_error.peek().is_some() || view_error.peek().is_some();
+                if failed && project_id == *pid_sig.peek() {
+                    retry();
+                }
+            });
+        }
     });
 
     // Live updates. Changes to the project itself, its sections, labels and
@@ -551,6 +600,13 @@ pub fn TasksProjectPage(project_id: String) -> Element {
         });
     });
 
+    let load_failure = if let Some(reason) = project_error() {
+        Some(format!(
+            "Could not load this project. It cannot be edited until it has loaded. {reason}"
+        ))
+    } else {
+        view_error().map(|reason| format!("Could not load the tasks of this project. {reason}"))
+    };
     let is_admin = permission() == Some(ProjectPermission::Admin);
     let can_edit = matches!(
         permission(),
@@ -646,6 +702,17 @@ pub fn TasksProjectPage(project_id: String) -> Element {
                     }
                 }
             }
+            if let Some(message) = load_failure {
+                div { class: "alert alert-error text-sm mb-3 py-2", role: "alert",
+                    span { class: "flex-1 break-words", "{message}" }
+                    button {
+                        class: "btn btn-sm",
+                        disabled: project_loading(),
+                        onclick: move |_| retry(),
+                        "Retry"
+                    }
+                }
+            }
             // Render the appropriate view
             match *view_mode.read() {
                 ProjectView::List => rsx! {
@@ -655,6 +722,7 @@ pub fn TasksProjectPage(project_id: String) -> Element {
                         can_edit,
                         open_task,
                         changes,
+                        load,
                     }
                 },
                 _ => rsx! {
@@ -664,6 +732,7 @@ pub fn TasksProjectPage(project_id: String) -> Element {
                         can_edit,
                         open_task,
                         changes,
+                        load,
                     }
                 },
             }

@@ -560,6 +560,80 @@ test.describe("Tasks", () => {
       await expect(page.getByText("Keep", { exact: true })).toBeVisible();
     });
 
+    test(`a project that failed to load can be retried: ${view}`, async ({ page, request }) => {
+      const { house, other } = await twoProjects(request);
+      await open(page, house, view);
+      const project = `**${API}/projects/${other.id}`;
+      const tasks = `**${API}/projects/${other.id}/tasks**`;
+      const fail = (route: any) => route.fulfill({ status: 502, body: "{}" });
+      const alert = page.getByRole("alert");
+      const add = page.getByRole("button", { name: "+ Add task" }).or(page.getByTitle("Add a task")).first();
+      await expect(add).toBeVisible();
+
+      await page.route(project, fail);
+      await projectLink(page, "Other").click();
+      await expect(alert).toContainText("Could not load this project");
+      await expect(alert).toContainText("HTTP 502");
+      await expect(page.getByText("Other task", { exact: true })).toBeVisible();
+      await expect(add).toHaveCount(0);
+
+      // Another failure keeps the message and the tasks.
+      const again = page.waitForResponse((r) => r.url().endsWith(`/projects/${other.id}`));
+      await alert.getByRole("button", { name: "Retry" }).click();
+      await (await again).finished();
+      await expect(alert.getByRole("button", { name: "Retry" })).toBeEnabled();
+      await expect(page.getByText("Other task", { exact: true })).toBeVisible();
+
+      await page.unroute(project);
+      await alert.getByRole("button", { name: "Retry" }).click();
+      await expect(alert).toHaveCount(0);
+      await expect(page.getByRole("heading", { name: "Other", exact: true })).toBeVisible();
+      await expect(add).toBeVisible();
+
+      // Everything failing is still one message.
+      await projectLink(page, "House").click();
+      await expect(page.getByText("House task", { exact: true })).toBeVisible();
+      await page.route(project, fail);
+      await page.route(tasks, fail);
+      await projectLink(page, "Other").click();
+      await expect(alert).toHaveCount(1);
+      await expect(page.getByText("Other task", { exact: true })).toHaveCount(0);
+      await page.unroute(project);
+      await alert.getByRole("button", { name: "Retry" }).click();
+      await expect(alert).toContainText("Could not load the tasks");
+      await page.unroute(tasks);
+      await alert.getByRole("button", { name: "Retry" }).click();
+      await expect(alert).toHaveCount(0);
+      await expect(page.getByText("Other task", { exact: true })).toBeVisible();
+      await expect(add).toBeVisible();
+
+      // The message does not follow to another project.
+      await projectLink(page, "House").click();
+      await expect(page.getByText("House task", { exact: true })).toBeVisible();
+      await page.route(project, fail);
+      await projectLink(page, "Other").click();
+      await expect(alert).toHaveCount(1);
+      await projectLink(page, "House").click();
+      await expect(page.getByText("House task", { exact: true })).toBeVisible();
+      await expect(alert).toHaveCount(0);
+      await expect(add).toBeVisible();
+    });
+
+    test(`the next change loads a project that failed: ${view}`, async ({ page, request }) => {
+      const { house, other } = await twoProjects(request);
+      await open(page, house, view);
+      const paths = [`**${API}/projects/${other.id}`, `**${API}/projects/${other.id}/tasks**`];
+      for (const path of paths) await page.route(path, (route) => route.fulfill({ status: 502, body: "{}" }));
+      await projectLink(page, "Other").click();
+      await expect(page.getByRole("alert")).toHaveCount(1);
+      for (const path of paths) await page.unroute(path);
+      await newTask(request, other, "Later task");
+      await expect(page.getByText("Later task", { exact: true })).toBeVisible();
+      await expect(page.getByText("Other task", { exact: true })).toBeVisible();
+      await expect(page.getByRole("alert")).toHaveCount(0);
+      await expect(page.getByRole("heading", { name: "Other", exact: true })).toBeVisible();
+    });
+
     test(`a slow reload stays in its project: ${view}`, async ({ page, request }) => {
       const { house } = await twoProjects(request);
       await open(page, house, view);

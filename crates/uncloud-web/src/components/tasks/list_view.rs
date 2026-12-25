@@ -11,10 +11,10 @@ use crate::hooks::use_events::use_events;
 use crate::hooks::use_tasks;
 
 use super::label_color_for;
-use super::OpenTask;
 use super::{
     add_new_task, count_tasks, task_matches_label_filter, with_task_at, ErrorBanner, LabelFilterBar,
 };
+use super::{OpenTask, ProjectLoad};
 use crate::components::confirm_dialog::ConfirmDialog;
 
 // ── Helpers ──
@@ -252,11 +252,13 @@ pub fn ListView(
     can_edit: bool,
     open_task: Signal<Option<OpenTask>>,
     changes: Signal<Option<super::PanelChange>>,
+    load: ProjectLoad,
 ) -> Element {
     let mut sections: Signal<Vec<TaskSectionResponse>> = use_signal(Vec::new);
     let mut tasks: Signal<Vec<TaskResponse>> = use_signal(Vec::new);
     let mut loading = use_signal(|| true);
-    let mut error: Signal<Option<String>> = use_signal(|| None);
+    let mut loaded = use_signal(|| false);
+    let ProjectLoad { attempt, mut error } = load;
 
     // Collapsed section tracking
     let mut collapsed: Signal<HashSet<String>> = use_signal(HashSet::new);
@@ -329,6 +331,7 @@ pub fn ListView(
         pid_sig.set(project_id.clone());
         // Labels belong to a project; another one's would hide everything here.
         label_filter.set(HashSet::new());
+        loaded.set(false);
     }
 
     super::use_panel_changes(changes, pid_sig, tasks, true);
@@ -361,29 +364,29 @@ pub fn ListView(
     // Initial fetch (re-runs when pid_sig changes)
     use_effect(move || {
         let pid = pid_sig.read().clone();
+        let this_attempt = attempt();
         spawn(async move {
-            loading.set(true);
-            error.set(None);
+            if !*loaded.peek() {
+                loading.set(true);
+                error.set(None);
+            }
 
             let (sec_res, tasks_res) = futures::join!(
                 use_tasks::list_sections(&pid),
                 use_tasks::list_all_tasks(&pid),
             );
-            if pid != *pid_sig.peek() {
+            if pid != *pid_sig.peek() || this_attempt != *attempt.peek() {
                 return;
             }
 
-            match sec_res {
-                Ok(s) => sections.set(s),
-                Err(e) => error.set(Some(e)),
-            }
-            match tasks_res {
-                Ok(t) => tasks.set(t),
-                Err(e) => {
-                    if error.peek().is_none() {
-                        error.set(Some(e));
-                    }
+            match (sec_res, tasks_res) {
+                (Ok(s), Ok(t)) => {
+                    sections.set(s);
+                    tasks.set(t);
+                    loaded.set(true);
                 }
+                (Err(e), _) | (_, Err(e)) if !*loaded.peek() => error.set(Some(e)),
+                _ => {}
             }
 
             loading.set(false);
@@ -398,12 +401,9 @@ pub fn ListView(
         };
     }
 
-    if let Some(err) = error.read().as_ref() {
-        return rsx! {
-            div { class: "alert alert-error",
-                span { "{err}" }
-            }
-        };
+    // The page shows the message, together with its own failures.
+    if error.read().is_some() {
+        return rsx! {};
     }
 
     let section_list = sections.read().clone();

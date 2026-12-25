@@ -1,8 +1,8 @@
 use dioxus::prelude::*;
 use std::collections::HashSet;
 use uncloud_common::{
-    CreateTaskRequest, ServerEvent, TaskLabelResponse, TaskProjectResponse, TaskResponse,
-    TaskStatus, UpdateTaskStatusRequest,
+    CreateTaskRequest, ServerEvent, TaskLabelResponse, TaskResponse, TaskStatus,
+    UpdateTaskStatusRequest,
 };
 
 use crate::hooks::use_drag_cleanup::use_drag_cleanup;
@@ -10,8 +10,8 @@ use crate::hooks::use_events::use_events;
 use crate::hooks::use_tasks;
 
 use super::board_card::BoardCard;
-use super::OpenTask;
 use super::{add_new_task, task_matches_label_filter, with_task_at, ErrorBanner, LabelFilterBar};
+use super::{OpenTask, ProjectLoad};
 use crate::components::confirm_dialog::ConfirmDialog;
 
 /// Column definition for the Kanban board.
@@ -127,12 +127,13 @@ pub fn BoardView(
     can_edit: bool,
     open_task: Signal<Option<OpenTask>>,
     changes: Signal<Option<super::PanelChange>>,
+    load: ProjectLoad,
 ) -> Element {
     let mut open_task = open_task;
-    let mut project: Signal<Option<TaskProjectResponse>> = use_signal(|| None);
     let mut tasks: Signal<Vec<TaskResponse>> = use_signal(Vec::new);
     let mut loading = use_signal(|| true);
-    let mut error: Signal<Option<String>> = use_signal(|| None);
+    let mut loaded = use_signal(|| false);
+    let ProjectLoad { attempt, mut error } = load;
 
     let (draft, mut action_error) = super::use_project_state(&project_id, || {
         (
@@ -176,6 +177,7 @@ pub fn BoardView(
         pid_sig.set(project_id.clone());
         // Labels belong to a project; another one's would hide everything here.
         label_filter.set(HashSet::new());
+        loaded.set(false);
     }
 
     super::use_panel_changes(changes, pid_sig, tasks, false);
@@ -204,29 +206,24 @@ pub fn BoardView(
     // Initial fetch (re-runs when pid_sig changes, i.e. user navigated to a different project)
     use_effect(move || {
         let pid = pid_sig.read().clone();
+        let this_attempt = attempt();
         spawn(async move {
-            loading.set(true);
-            error.set(None);
+            if !*loaded.peek() {
+                loading.set(true);
+                error.set(None);
+            }
 
-            let (proj_res, tasks_res) = futures::join!(
-                use_tasks::get_project(&pid),
-                use_tasks::list_top_level_tasks(&pid),
-            );
-            if pid != *pid_sig.peek() {
+            let result = use_tasks::list_top_level_tasks(&pid).await;
+            if pid != *pid_sig.peek() || this_attempt != *attempt.peek() {
                 return;
             }
-
-            match proj_res {
-                Ok(p) => project.set(Some(p)),
-                Err(e) => error.set(Some(e)),
-            }
-            match tasks_res {
-                Ok(t) => tasks.set(t),
-                Err(e) => {
-                    if error.peek().is_none() {
-                        error.set(Some(e));
-                    }
+            match result {
+                Ok(t) => {
+                    tasks.set(t);
+                    loaded.set(true);
                 }
+                Err(e) if !*loaded.peek() => error.set(Some(e)),
+                Err(_) => {}
             }
 
             loading.set(false);
@@ -241,12 +238,9 @@ pub fn BoardView(
         };
     }
 
-    if let Some(err) = error.read().as_ref() {
-        return rsx! {
-            div { class: "alert alert-error",
-                span { "{err}" }
-            }
-        };
+    // The page shows the message, together with its own failures.
+    if error.read().is_some() {
+        return rsx! {};
     }
 
     let container_class = if drag_task_id.read().is_some() {

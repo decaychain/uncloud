@@ -262,8 +262,8 @@ fn error_message(status: u16, body: &str) -> String {
     let message = serde_json::from_str::<serde_json::Value>(body)
         .ok()
         .and_then(|json| json.get("error")?.as_str().map(str::to_string))
-        // A proxy answers with a whole HTML page.
-        .or_else(|| (!body.trim_start().starts_with('<')).then(|| body.trim().to_string()))
+        // A proxy answers with a whole HTML page, or JSON of its own.
+        .or_else(|| (!body.trim_start().starts_with(['<', '{'])).then(|| body.trim().to_string()))
         .unwrap_or_default();
     let message = ["Bad request: ", "Validation error: ", "Conflict: "]
         .iter()
@@ -283,7 +283,10 @@ mod tests {
     #[test]
     fn error_messages_are_unwrapped() {
         for (body, expected) in [
-            (r#"{"error":"Bad request: Name is required"}"#, "Name is required"),
+            (
+                r#"{"error":"Bad request: Name is required"}"#,
+                "Name is required",
+            ),
             (r#"{"error":"Not found: Folder"}"#, "Not found: Folder"),
             ("plain text", "plain text"),
             (
@@ -291,6 +294,7 @@ mod tests {
                 "The server answered with an error (HTTP 502).",
             ),
             ("", "The server answered with an error (HTTP 502)."),
+            ("{}", "The server answered with an error (HTTP 502)."),
         ] {
             assert_eq!(error_message(502, body), expected);
         }
