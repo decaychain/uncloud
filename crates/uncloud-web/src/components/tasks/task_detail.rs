@@ -1274,12 +1274,12 @@ pub fn TaskDetail(
                                     r#type: "text",
                                     placeholder: "Subtask title...",
                                     autofocus: true,
-                                    disabled: saving_subtask(),
+                                    readonly: saving_subtask(),
                                     value: "{new_subtask_title}",
                                     oninput: move |e| new_subtask_title.set(e.value()),
                                     onkeydown: move |e: KeyboardEvent| {
+                                        if *saving_subtask.peek() { return; }
                                         if e.key() == Key::Enter {
-                                            if *saving_subtask.peek() { return; }
                                             let title = new_subtask_title.peek().trim().to_string();
                                             if title.is_empty() {
                                                 adding_subtask.set(false);
@@ -1645,7 +1645,8 @@ pub fn TaskDetail(
                                 class: "input input-bordered input-sm flex-1",
                                 r#type: "text",
                                 placeholder: "Write a comment...",
-                                disabled: sending_comment(),
+                                // A disabled field would lose the focus.
+                                readonly: sending_comment(),
                                 value: "{new_comment}",
                                 oninput: move |e| new_comment.set(e.value()),
                                 onkeydown: move |e: KeyboardEvent| {

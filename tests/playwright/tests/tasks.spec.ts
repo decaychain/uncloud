@@ -271,6 +271,53 @@ test.describe("Tasks", () => {
     await expect(error).toHaveCount(0);
   });
 
+  test("the cursor stays in the field while a comment or subtask is sent", async ({ page, request }) => {
+    const project = await newProject(request);
+    const task = await newTask(request, project, "Paint");
+    await open(page, project, "List");
+    await page.getByText("Paint", { exact: true }).click();
+    const panel = detail(page);
+    let release = () => {};
+    let status = 0;
+    await page.route(new RegExp(`${API}/${task.id}/(comments|subtasks)$`), async (route) => {
+      if (route.request().method() !== "POST") return route.continue();
+      await new Promise<void>((resolve) => { release = resolve; });
+      await (status ? route.fulfill({ status, body: "{}" }) : route.continue());
+    });
+    const sending = () => page.waitForRequest((r) => r.method() === "POST" && r.url().includes(task.id));
+
+    const comment = panel.getByPlaceholder("Write a comment...");
+    await comment.click();
+    for (const text of ["First", "Second"]) {
+      await page.keyboard.type(text);
+      const sent = sending();
+      await page.keyboard.press("Enter");
+      await sent;
+      await expect(comment).not.toBeEditable();
+      await page.keyboard.type("lost");
+      await expect(comment).toHaveValue(text);
+      release();
+      await expect(comment).toHaveValue("");
+      await expect(comment).toBeEditable();
+      await expect(comment).toBeFocused();
+    }
+
+    status = 502;
+    await panel.getByRole("button", { name: "+ Add", exact: true }).click();
+    const title = panel.getByPlaceholder("Subtask title...");
+    await title.click();
+    await page.keyboard.type("Buy brushes");
+    const sent = sending();
+    await page.keyboard.press("Enter");
+    await sent;
+    await expect(title).not.toBeEditable();
+    await page.keyboard.press("Escape");
+    release();
+    await expect(panel.locator(".alert-error")).toBeVisible();
+    await expect(title).toHaveValue("Buy brushes");
+    await expect(title).toBeFocused();
+  });
+
   for (const kind of ["comment", "edited comment", "subtask"]) {
     test(`a pending ${kind} survives project deletion`, async ({ page, request }) => {
       const project = await newProject(request);
