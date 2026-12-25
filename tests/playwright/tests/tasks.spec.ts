@@ -568,6 +568,90 @@ test.describe("Tasks", () => {
     return { release, held: () => held };
   }
 
+  test("a queued update replaces a stalled read without another event", async ({ page, request }) => {
+    const { house, other } = await twoProjects(request);
+    await page.clock.install();
+    await open(page, house, "List");
+    await expect(page.getByText("House task", { exact: true })).toBeVisible();
+    const path = `${API}/projects/${other.id}`;
+    const first = await holdSnapshot(page, `**${path}/tasks**`);
+    try {
+      await projectLink(page, "Other").click();
+      await expect.poll(first.held).toBe(true);
+      await newTask(request, other, "Queued");
+      // Seeing the rename confirms the live events arrived before time advances.
+      await request.put(path, { data: { name: "Renamed" } });
+      await expect(page.getByRole("heading", { name: "Renamed" })).toBeVisible();
+      await page.clock.fastForward(31_000);
+      await expect(page.getByText("Queued", { exact: true })).toBeVisible();
+    } finally {
+      first.release();
+    }
+    await page.waitForTimeout(300);
+    await expect(page.getByText("Queued", { exact: true })).toBeVisible();
+    await expect(page.getByRole("alert")).toHaveCount(0);
+  });
+
+  test("a stalled initial load retries once and then waits for Retry", async ({ page, request }) => {
+    const { house, other } = await twoProjects(request);
+    await page.clock.install();
+    await open(page, house, "Board");
+    await expect(page.getByText("House task", { exact: true })).toBeVisible();
+    const reads = await holdReads(page, new RegExp(`/projects/${other.id}/tasks`));
+    const retry = page.getByRole("button", { name: "Retry" });
+    try {
+      await projectLink(page, "Other").click();
+      await expect.poll(reads.held).toBe(1);
+      await page.clock.fastForward(31_000);
+      await expect.poll(reads.held).toBe(2);
+      await expect(page.getByRole("alert")).toContainText("timed out");
+      await page.clock.fastForward(31_000);
+      await expect(retry).toBeEnabled();
+      expect(reads.held()).toBe(2);
+    } finally {
+      reads.release();
+    }
+    await retry.click();
+    await expect(page.getByText("Other task", { exact: true })).toBeVisible();
+    await expect(page.getByRole("alert")).toHaveCount(0);
+  });
+
+  test("busy project metadata still loads permissions and the default view", async ({ page, request }) => {
+    const project = await create(request, "projects", { name: "Lister", default_view: "list" });
+    await page.goto("/tasks");
+    await expect(projectLink(page, "Lister")).toBeVisible();
+    await page.evaluate(() => localStorage.removeItem("tasks-view-mode"));
+    const path = `${API}/projects/${project.id}`;
+    const initial = await holdSnapshot(page, `**${path}`);
+    await page.route(`**${API}/projects`, async (route) => {
+      const response = await route.fetch();
+      await new Promise((resolve) => setTimeout(resolve, 650));
+      await route.fulfill({ response });
+    });
+    await projectLink(page, "Lister").click();
+    await expect.poll(initial.held).toBe(true);
+    let busy = true;
+    const changes = (async () => {
+      let count = 0;
+      while (busy) {
+        await create(request, `projects/${project.id}/labels`, { name: `Label ${count++}`, color: "#3B82F6" });
+        await new Promise((resolve) => setTimeout(resolve, 200));
+      }
+    })();
+    try {
+      await expect(page.getByRole("heading", { name: "Lister" })).toBeVisible({ timeout: 3500 });
+      await expect(page.getByText("+ New section")).toBeVisible();
+      await page.getByRole("button", { name: "Labels", exact: true }).click();
+      await expect(page.getByRole("button", { name: "Label 0", exact: true })).toBeVisible();
+    } finally {
+      busy = false;
+      initial.release();
+      await changes;
+    }
+    await request.put(path, { data: { name: "Latest" } });
+    await expect(page.getByRole("heading", { name: "Latest" })).toBeVisible();
+  });
+
   test("the default view applies although a change arrives while loading", async ({ page, request }) => {
     const project = await create(request, "projects", { name: "Lister", default_view: "list" });
     await page.goto("/tasks");
@@ -680,6 +764,28 @@ test.describe("Tasks", () => {
       await expect(page.getByText("Later task", { exact: true })).toBeVisible();
       await expect(page.getByRole("alert")).toHaveCount(0);
       expect(reads).toBe(2);
+    });
+
+    test(`busy failed reads keep Retry visible until recovery: ${view}`, async ({ page, request }) => {
+      const { house, other } = await twoProjects(request);
+      await open(page, house, view);
+      await expect(page.getByText("House task", { exact: true })).toBeVisible();
+      let failures = 0;
+      let failing = true;
+      await page.route(`**${API}/projects/${other.id}/tasks**`, async (route) => {
+        if (!failing) return route.continue();
+        await newTask(request, other, `Update ${++failures}`);
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        await route.fulfill({ status: 502, body: "{}" });
+      });
+      await projectLink(page, "Other").click();
+      const alert = page.getByRole("alert");
+      await expect.poll(() => failures).toBeGreaterThan(2);
+      await expect(alert).toContainText("HTTP 502");
+      await expect(alert.getByRole("button", { name: "Retry" })).toBeEnabled();
+      failing = false;
+      await expect(page.getByText("Other task", { exact: true })).toBeVisible();
+      await expect(alert).toHaveCount(0);
     });
 
     test(`a busy project loads and updates on a slow connection: ${view}`, async ({ page, request }) => {

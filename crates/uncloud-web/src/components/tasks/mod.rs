@@ -357,19 +357,34 @@ impl ProjectLoad {
     }
 }
 
-/// A read that takes longer no longer keeps newer ones waiting.
-const READ_STUCK_MS: f64 = 30_000.0;
+// Wake even when no further events arrive. Dropping the losing future also
+// prevents a late response from updating the view after the next read.
+async fn bounded_read<T>(read: impl std::future::Future<Output = T>) -> Option<T> {
+    use futures::future::{select, Either};
+    let timeout = gloo_timers::future::TimeoutFuture::new(30_000);
+    futures::pin_mut!(read);
+    match select(read, timeout).await {
+        Either::Left((result, _)) => Some(result),
+        Either::Right(_) => None,
+    }
+}
+
+fn timed_out() -> String {
+    "The request timed out.".into()
+}
 
 #[derive(Clone, Copy, PartialEq)]
 struct Reading {
     id: u32,
     attempt: u32,
     edits: u32,
-    since: f64,
 }
 
-fn now() -> f64 {
-    js_sys::Date::now()
+#[derive(Clone, Copy, PartialEq)]
+enum RefreshState {
+    Idle,
+    Running,
+    Queued,
 }
 
 #[derive(Clone)]
@@ -435,15 +450,16 @@ fn use_project_tasks(
     use_effect(move || {
         let pid = pid_sig.read().clone();
         attempt();
-        if !*loaded.peek() {
-            loading.set(true);
+        // Clear any error from a previous view on mount. After a failure
+        // keep Retry available until a background read actually succeeds.
+        if *loading.peek() {
             error.set(None);
         }
         // Starting over on every change would never show anything while they
         // arrive faster than the server answers. The running read takes care
         // of them afterwards, unless its answer is of no use anymore.
         let running = *reading.peek();
-        if running.is_some_and(|r| r.edits == *edits.peek() && now() - r.since < READ_STUCK_MS) {
+        if running.is_some_and(|r| r.edits == *edits.peek()) {
             return;
         }
         let id = readers.peek().wrapping_add(1);
@@ -452,29 +468,37 @@ fn use_project_tasks(
             id,
             attempt: *attempt.peek(),
             edits: *edits.peek(),
-            since: now(),
         };
         reading.set(Some(start()));
         spawn(async move {
+            let mut retried_timeout = false;
             loop {
-                let (rows, groups) = if sections.is_some() {
-                    futures::join!(
-                        use_tasks::list_all_tasks(&pid),
-                        use_tasks::list_sections(&pid)
-                    )
-                } else {
-                    (use_tasks::list_top_level_tasks(&pid).await, Ok(Vec::new()))
-                };
+                let result = bounded_read(async {
+                    if sections.is_some() {
+                        futures::try_join!(
+                            use_tasks::list_all_tasks(&pid),
+                            use_tasks::list_sections(&pid)
+                        )
+                    } else {
+                        Ok((use_tasks::list_top_level_tasks(&pid).await?, Vec::new()))
+                    }
+                })
+                .await;
                 let Some(this) = (*reading.peek()).filter(|r| r.id == id) else {
                     return;
                 };
                 if pid != *pid_sig.peek() {
                     return;
                 }
-                let again = this.attempt != *attempt.peek();
+                // Allow one replacement even without a queued change. A
+                // persistent outage must not start an endless retry loop.
+                let replace = result.is_none() && !retried_timeout;
+                retried_timeout = result.is_none();
+                let again = replace || this.attempt != *attempt.peek();
                 if this.edits == *edits.peek() {
-                    match (rows, groups) {
-                        (Ok(rows), Ok(groups)) => {
+                    match result.unwrap_or_else(|| Err(timed_out())) {
+                        Ok((rows, groups)) => {
+                            error.set(None);
                             if let Some(mut sections) = sections {
                                 sections.set(groups);
                             }
@@ -482,7 +506,7 @@ fn use_project_tasks(
                             loaded.set(true);
                             loading.set(false);
                         }
-                        (Err(e), _) | (_, Err(e)) if !*loaded.peek() && !again => {
+                        Err(e) if !*loaded.peek() => {
                             error.set(Some(e));
                             loading.set(false);
                         }
@@ -530,6 +554,7 @@ pub fn TasksProjectPage(project_id: String) -> Element {
     let mut project_attempt = use_signal(|| 0u32);
     // A project GET and a live membership lookup can both supply permissions.
     // Order them by request start, even when the responses arrive in reverse.
+    let mut membership = use_signal(|| RefreshState::Idle);
     let mut metadata_revision = use_signal(|| 0u32);
     let mut begin_metadata = move || {
         let next = metadata_revision.peek().wrapping_add(1);
@@ -634,14 +659,47 @@ pub fn TasksProjectPage(project_id: String) -> Element {
         }
     });
 
+    // Refresh labels independently so slow label reads cannot hold up
+    // permission changes, and frequent membership reads cannot starve labels.
+    let mut label_read = use_signal(|| RefreshState::Idle);
+    let mut refresh_labels = move || {
+        if *label_read.peek() != RefreshState::Idle {
+            label_read.set(RefreshState::Queued);
+            return;
+        }
+        let pid = pid_sig.peek().clone();
+        let attempt = *project_attempt.peek();
+        label_read.set(RefreshState::Running);
+        spawn(async move {
+            loop {
+                let labels = bounded_read(use_tasks::list_labels(&pid)).await;
+                if pid != *pid_sig.peek() || attempt != *project_attempt.peek() {
+                    return;
+                }
+                if let Some(Ok(labels)) = labels {
+                    available_labels.set(labels);
+                }
+                if *label_read.peek() != RefreshState::Queued {
+                    label_read.set(RefreshState::Idle);
+                    return;
+                }
+                label_read.set(RefreshState::Running);
+            }
+        });
+    };
+
     // Fetch project to get name + default_view, and the project's label catalogue
     use_effect(move || {
         let pid = pid_sig.read().clone();
         let this_attempt = project_attempt();
+        membership.set(RefreshState::Idle);
+        label_read.set(RefreshState::Idle);
         let revision = begin_metadata();
         project_loading.set(true);
         spawn(async move {
-            let project = use_tasks::get_project(&pid).await;
+            let project = bounded_read(use_tasks::get_project(&pid))
+                .await
+                .unwrap_or_else(|| Err(timed_out()));
             let stale = || {
                 pid != *pid_sig.peek()
                     || this_attempt != *project_attempt.peek()
@@ -657,11 +715,7 @@ pub fn TasksProjectPage(project_id: String) -> Element {
                 Err(e) if permission.peek().is_none() => project_error.set(Some(e)),
                 Err(_) => {}
             }
-            if let Ok(labels) = use_tasks::list_labels(&pid).await {
-                if !stale() {
-                    available_labels.set(labels);
-                }
-            }
+            refresh_labels();
         });
     });
 
@@ -691,40 +745,62 @@ pub fn TasksProjectPage(project_id: String) -> Element {
                     .as_ref()
                     .is_some_and(|t| t.project_id == pid)
             };
-            let current = pid == *pid_sig.peek();
-            if !current && !panel_matches() {
-                return;
-            }
-            let revision = current.then(begin_metadata);
-            let projects = use_tasks::list_projects().await;
-            if current && revision != Some(*metadata_revision.peek()) && pid == *pid_sig.peek() {
-                return;
-            }
-            if let Ok(projects) = projects {
-                let project = projects.into_iter().find(|p| p.id == pid);
-                if panel_matches() && project.is_none() {
-                    project_gone.set(Some(pid.clone()));
+            if pid != *pid_sig.peek() {
+                // A retained panel can still lose access to its old project.
+                if panel_matches() {
+                    if let Some(Ok(projects)) = bounded_read(use_tasks::list_projects()).await {
+                        if panel_matches() && !projects.iter().any(|p| p.id == pid) {
+                            project_gone.set(Some(pid));
+                        }
+                    }
                 }
-                if !current || pid != *pid_sig.peek() {
+                return;
+            }
+
+            // The first event supersedes a pending GET immediately. Subsequent
+            // events queue one more lookup instead of starving the current one.
+            if *membership.peek() != RefreshState::Idle {
+                membership.set(RefreshState::Queued);
+                return;
+            }
+            loop {
+                membership.set(RefreshState::Running);
+                let revision = begin_metadata();
+                let projects = bounded_read(use_tasks::list_projects()).await;
+                if revision != *metadata_revision.peek() && pid == *pid_sig.peek() {
                     return;
                 }
-                project_loading.set(false);
-                page_gone.set(project.is_none());
-                match project {
-                    Some(project) => show_project(project),
-                    None => return,
+                if let Some(Ok(projects)) = projects {
+                    let project = projects.into_iter().find(|p| p.id == pid);
+                    if panel_matches() && project.is_none() {
+                        project_gone.set(Some(pid.clone()));
+                    }
+                    if pid != *pid_sig.peek() {
+                        return;
+                    }
+                    project_loading.set(false);
+                    page_gone.set(project.is_none());
+                    match project {
+                        Some(project) => show_project(project),
+                        None => {
+                            membership.set(RefreshState::Idle);
+                            return;
+                        }
+                    }
+                } else if pid != *pid_sig.peek() {
+                    return;
+                } else if *project_loading.peek() || project_error.peek().is_some() {
+                    membership.set(RefreshState::Idle);
+                    retry_project();
+                    return;
                 }
-            } else if !current || pid != *pid_sig.peek() {
-                return;
-            } else if *project_loading.peek() || project_error.peek().is_some() {
-                // The live lookup superseded a pending or failed project GET.
-                retry_project();
-                return;
-            }
-            if let Ok(ls) = use_tasks::list_labels(&pid).await {
-                if pid == *pid_sig.peek() && revision == Some(*metadata_revision.peek()) {
-                    available_labels.set(ls);
+
+                refresh_labels();
+                if *membership.peek() == RefreshState::Queued {
+                    continue;
                 }
+                membership.set(RefreshState::Idle);
+                return;
             }
         });
     });
