@@ -265,6 +265,9 @@ pub fn ListView(
     // Add-task input: which section is active, and the draft text
     let mut adding_to_section: Signal<Option<String>> = use_signal(|| None);
     let mut add_title = use_signal(String::new);
+    // A second Enter during a slow request would add the same thing again.
+    let mut creating_task = use_signal(|| false);
+    let mut creating_section = use_signal(|| false);
 
     let mut action_error: Signal<Option<String>> = use_signal(|| None);
     // Done tasks and the section waiting for the user to confirm their removal.
@@ -872,10 +875,12 @@ pub fn ListView(
                                                             r#type: "text",
                                                             placeholder: "Task title...",
                                                             autofocus: true,
+                                                            readonly: creating_task(),
                                                             value: "{add_title}",
                                                             oninput: move |e| add_title.set(e.value()),
                                                             onkeydown: move |e: KeyboardEvent| {
-                                                                if e.key() == Key::Enter {
+                                                                if *creating_task.peek() { return; }
+                                                                if e.key() == Key::Enter && !e.is_auto_repeating() {
                                                                     let title = add_title.peek().trim().to_string();
                                                                     if title.is_empty() {
                                                                         adding_to_section.set(None);
@@ -883,6 +888,7 @@ pub fn ListView(
                                                                     }
                                                                     let pid = pid_sig.peek().clone();
                                                                     let sid = sec_id_submit.clone();
+                                                                    creating_task.set(true);
                                                                     spawn(async move {
                                                                         let req = CreateTaskRequest {
                                                                             title,
@@ -897,7 +903,9 @@ pub fn ListView(
                                                                             recurrence_rule: None,
                                                                             position: None,
                                                                         };
-                                                                        match use_tasks::create_task(&pid, &req).await {
+                                                                        let result = use_tasks::create_task(&pid, &req).await;
+                                                                        creating_task.set(false);
+                                                                        match result {
                                                                             Ok(task) => {
                                                                                 add_new_task(&mut tasks.write(), task);
                                                                                 action_error.set(None);
@@ -1062,16 +1070,19 @@ pub fn ListView(
                                                     r#type: "text",
                                                     placeholder: "Task title...",
                                                     autofocus: true,
+                                                    readonly: creating_task(),
                                                     value: "{add_title}",
                                                     oninput: move |e| add_title.set(e.value()),
                                                     onkeydown: move |e: KeyboardEvent| {
-                                                        if e.key() == Key::Enter {
+                                                        if *creating_task.peek() { return; }
+                                                        if e.key() == Key::Enter && !e.is_auto_repeating() {
                                                             let title = add_title.peek().trim().to_string();
                                                             if title.is_empty() {
                                                                 adding_to_section.set(None);
                                                                 return;
                                                             }
                                                             let pid = pid_sig.peek().clone();
+                                                            creating_task.set(true);
                                                             spawn(async move {
                                                                 let req = CreateTaskRequest {
                                                                     title,
@@ -1086,7 +1097,9 @@ pub fn ListView(
                                                                     recurrence_rule: None,
                                                                     position: None,
                                                                 };
-                                                                match use_tasks::create_task(&pid, &req).await {
+                                                                let result = use_tasks::create_task(&pid, &req).await;
+                                                                creating_task.set(false);
+                                                                match result {
                                                                     Ok(task) => {
                                                                         add_new_task(&mut tasks.write(), task);
                                                                         action_error.set(None);
@@ -1129,19 +1142,24 @@ pub fn ListView(
                         r#type: "text",
                         autofocus: true,
                         placeholder: "Section name...",
+                        readonly: creating_section(),
                         value: "{new_section_name}",
                         oninput: move |e| new_section_name.set(e.value()),
                         onkeydown: move |e: KeyboardEvent| {
-                            if e.key() == Key::Enter {
+                            if *creating_section.peek() { return; }
+                            if e.key() == Key::Enter && !e.is_auto_repeating() {
                                 let name = new_section_name.peek().trim().to_string();
                                 if !name.is_empty() {
                                     let pid = pid_sig.peek().clone();
+                                    creating_section.set(true);
                                     spawn(async move {
                                         let req = CreateTaskSectionRequest {
                                             name,
                                             position: None,
                                         };
-                                        match use_tasks::create_section(&pid, &req).await {
+                                        let result = use_tasks::create_section(&pid, &req).await;
+                                        creating_section.set(false);
+                                        match result {
                                             Ok(section) => {
                                                 let known = sections.peek().iter().any(|s| s.id == section.id);
                                                 if !known {

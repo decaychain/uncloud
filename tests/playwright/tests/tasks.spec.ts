@@ -314,6 +314,62 @@ test.describe("Tasks", () => {
     });
   }
 
+  for (const place of ["list", "section", "board", "new section"]) {
+    test(`pressing Enter again does not add twice: ${place}`, async ({ page, request }) => {
+      const project = await newProject(request);
+      const kind = place === "new section" ? "sections" : "tasks";
+      const path = `${API}/projects/${project.id}/${kind}`;
+      if (place === "section") await create(request, `projects/${project.id}/sections`, { name: "Kitchen" });
+      await open(page, project, place === "board" ? "Board" : "List");
+
+      let posts = 0;
+      let release = () => {};
+      await page.route(`**${path}`, async (route) => {
+        if (route.request().method() !== "POST") return route.continue();
+        posts += 1;
+        await new Promise<void>((resolve) => { release = resolve; });
+        await (posts === 1 ? route.fulfill({ status: 502, body: "{}" }) : route.continue());
+      });
+      const add = {
+        list: page.getByText("+ Add task").last(),
+        section: page.getByText("+ Add task").first(),
+        board: page.getByTitle("Add a task").first(),
+        "new section": page.getByText("+ New section"),
+      }[place]!;
+      await add.click();
+      const input = page.getByPlaceholder(kind === "tasks" ? "Task title..." : "Section name...");
+      await input.click();
+      await page.keyboard.type("Milk");
+
+      for (const attempt of [1, 2]) {
+        const sent = page.waitForRequest((r) => r.method() === "POST" && r.url().endsWith(path));
+        await page.keyboard.down("Enter");
+        await sent;
+        await expect(input).not.toBeEditable();
+        await page.keyboard.up("Enter");
+        await page.keyboard.press("Enter");
+        await page.keyboard.press("Escape");
+        await page.keyboard.down("Enter");
+        release();
+        if (attempt === 1) {
+          await expect(page.locator(".alert-error")).toBeVisible();
+          await expect(input).toBeEditable();
+          await expect(input).toBeFocused();
+          await expect(input).toHaveValue("Milk");
+          await page.keyboard.down("Enter");
+        } else {
+          await expect(input).toHaveCount(0);
+        }
+        await page.keyboard.up("Enter");
+        expect(posts).toBe(attempt);
+      }
+      const added = (await (await request.get(path)).json()).filter((x: any) => (x.title ?? x.name) === "Milk");
+      expect(added).toHaveLength(1);
+      if (place === "section") expect(added[0].section_id).toBeTruthy();
+      await expect(page.locator(".alert-error")).toHaveCount(0);
+    });
+  }
+
   test("the cursor stays in the field while a comment or subtask is sent", async ({ page, request }) => {
     const project = await newProject(request);
     const task = await newTask(request, project, "Paint");

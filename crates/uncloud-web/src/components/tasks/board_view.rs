@@ -134,6 +134,8 @@ pub fn BoardView(
     // Which column is showing the quick-add input
     let mut adding_to: Signal<Option<TaskStatus>> = use_signal(|| None);
     let mut add_title = use_signal(String::new);
+    // A second Enter during a slow request would add the task again.
+    let mut creating = use_signal(|| false);
 
     let mut action_error: Signal<Option<String>> = use_signal(|| None);
     // Done tasks waiting for the user to confirm their removal.
@@ -445,10 +447,12 @@ pub fn BoardView(
                                                     r#type: "text",
                                                     placeholder: "Task title...",
                                                     autofocus: true,
+                                                    readonly: creating(),
                                                     value: "{add_title}",
                                                     oninput: move |e| add_title.set(e.value()),
                                                     onkeydown: move |e: KeyboardEvent| {
-                                                        if e.key() == Key::Enter {
+                                                        if *creating.peek() { return; }
+                                                        if e.key() == Key::Enter && !e.is_auto_repeating() {
                                                             let title = add_title.peek().trim().to_string();
                                                             if title.is_empty() {
                                                                 adding_to.set(None);
@@ -456,6 +460,7 @@ pub fn BoardView(
                                                             }
                                                             let pid = pid_sig.peek().clone();
                                                             let status = col_status_s.clone();
+                                                            creating.set(true);
                                                             spawn(async move {
                                                                 let req = CreateTaskRequest {
                                                                     title,
@@ -470,7 +475,9 @@ pub fn BoardView(
                                                                     recurrence_rule: None,
                                                                     position: None,
                                                                 };
-                                                                match use_tasks::create_task(&pid, &req).await {
+                                                                let result = use_tasks::create_task(&pid, &req).await;
+                                                                creating.set(false);
+                                                                match result {
                                                                     Ok(task) => {
                                                                         add_new_task(&mut tasks.write(), task);
                                                                         action_error.set(None);
