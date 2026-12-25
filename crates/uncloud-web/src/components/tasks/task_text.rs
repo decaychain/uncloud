@@ -48,9 +48,15 @@ impl TextField {
 }
 
 #[derive(Clone)]
-struct Draft {
+pub(super) struct Draft {
     original: String,
     text: String,
+}
+
+impl Draft {
+    pub(super) fn changed_text(&self, field: TextField) -> Option<&str> {
+        (field.normalize(&self.text) != field.normalize(&self.original)).then_some(&self.text)
+    }
 }
 
 /// Idle fields render directly from the task. An edit owns its original value
@@ -59,10 +65,11 @@ struct Draft {
 pub(super) fn TaskText(
     field: TextField,
     mut task: Signal<Option<TaskResponse>>,
+    mut draft: Signal<Option<Draft>>,
     can_edit: bool,
+    on_unavailable: EventHandler<()>,
     on_updated: EventHandler<()>,
 ) -> Element {
-    let mut draft = use_signal(|| None::<Draft>);
     let mut editing = use_signal(|| false);
     let mut saving = use_signal(|| false);
     let mut failure = use_signal(|| None::<String>);
@@ -130,11 +137,18 @@ pub(super) fn TaskText(
                 Err(message) => {
                     // A missed event can leave the panel behind the server.
                     // Keep the draft even when the network is still down.
-                    let mut arrived = false;
-                    if let Ok(Some(latest)) = use_tasks::get_task(&current.id).await {
-                        arrived = field.value(&latest) == pending.text;
-                        task.set(Some(latest));
-                    }
+                    let arrived = match use_tasks::get_task(&current.id).await {
+                        Ok(Some(latest)) => {
+                            let matches = field.value(&latest) == pending.text;
+                            task.set(Some(latest));
+                            matches
+                        }
+                        Ok(None) => {
+                            on_unavailable.call(());
+                            return;
+                        }
+                        Err(_) => false,
+                    };
                     if arrived {
                         discard.call(());
                         on_updated.call(());
@@ -170,7 +184,7 @@ pub(super) fn TaskText(
         let changed = draft
             .peek()
             .as_ref()
-            .is_some_and(|d| field.normalize(&d.text) != field.normalize(&d.original));
+            .is_some_and(|d| d.changed_text(field).is_some());
         if changed {
             editing.set(false);
             failure.set(Some("Your permission to edit was removed.".into()));

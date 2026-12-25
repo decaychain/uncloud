@@ -206,6 +206,51 @@ test.describe("Tasks", () => {
     await expect(alert).toContainText("This task was deleted");
   });
 
+  test("project events cannot reopen a deleted task during an outage", async ({ page, request }) => {
+    const project = await newProject(request);
+    const task = await newTask(request, project, "Paint");
+    const path = `${API}/${task.id}`;
+    await open(page, project, "List");
+    await page.getByText("Paint", { exact: true }).click();
+    const panel = detail(page);
+    await field(page, "Status Note").fill("unfinished");
+    await request.delete(path);
+    await expect(panel).toContainText("This task was deleted");
+    await expect(panel).toContainText("unfinished");
+
+    let reads = 0;
+    await page.route(`**${path}`, route => {
+      reads++;
+      return route.fulfill({ status: 502, body: "{}" });
+    });
+    await request.put(`${API}/projects/${project.id}`, { data: { name: "Renamed" } });
+    await expect(page.getByRole("heading", { name: "Renamed" })).toBeVisible();
+    await expect(panel).toContainText("This task was deleted");
+    await expect(panel.locator("input")).toHaveCount(0);
+    expect(reads).toBe(0);
+  });
+
+  test("a missed deletion leaves only the local draft after a failed save", async ({ page, request }) => {
+    const project = await newProject(request);
+    const task = await newTask(request, project, "Paint");
+    await page.route("**/api/events*", route => route.abort());
+    await open(page, project, "List");
+    await page.getByText("Paint", { exact: true }).click();
+    const panel = detail(page);
+    const note = field(page, "Status Note");
+    await note.fill("unfinished");
+    await request.delete(`${API}/${task.id}`);
+    await note.blur();
+    await expect(panel).toContainText("This task was deleted");
+    await expect(panel).toContainText("unfinished");
+    await expect(panel.getByRole("button", { name: "Retry" })).toHaveCount(0);
+    await expect(panel.locator("input")).toHaveCount(0);
+    await panel.getByRole("button", { name: "Discard draft" }).click();
+    await expect(panel).not.toContainText("unfinished");
+    await panel.getByRole("button", { name: "Close" }).click();
+    await expect(panel).toHaveCount(0);
+  });
+
   test("a save counts even when its answer gets lost", async ({ page, request }) => {
     const project = await newProject(request);
     const task = await newTask(request, project, "Paint");
@@ -292,6 +337,25 @@ test.describe("Tasks", () => {
     await retry.click();
     await expect.poll(async () => (await readTask(request, task)).status_note).toBe("typed");
     await expect(detail(theirs).locator(".alert-error")).toHaveCount(0);
+
+    // Discarding a local edit remains possible without server write access.
+    for (const kind of ["note", "description"]) {
+      if (kind === "note") {
+        await note.fill("discard me");
+      } else {
+        await detail(theirs).getByText("Add a description...").click();
+        await detail(theirs).locator("textarea").first().fill("discard me");
+      }
+      await request.put(member, { data: { permission: "viewer" } });
+      await expect(note).toBeDisabled();
+      await expect(detail(theirs).locator(".alert-error")).toContainText("Your draft: discard me");
+      await detail(theirs).getByRole("button", { name: "Discard draft" }).click();
+      await expect(detail(theirs).locator(".alert-error")).toHaveCount(0);
+      await request.put(member, { data: { permission: "editor" } });
+      await expect(note).toBeEnabled();
+    }
+    await expect(note).toHaveValue("typed");
+    await expect(detail(theirs).getByText("Add a description...")).toBeVisible();
     await context.close();
     await friend.dispose();
   });

@@ -8,7 +8,7 @@ use uncloud_common::{
     UpdateTaskStatusRequest,
 };
 
-use super::task_text::{TaskText, TextField};
+use super::task_text::{Draft, TaskText, TextField};
 use super::{label_color_for, permission_in, ErrorBanner, LABEL_PALETTE};
 use crate::components::file_open_viewer::FileOpenViewer;
 use crate::hooks::use_events::use_events;
@@ -116,6 +116,18 @@ pub fn TaskDetail(
     let mut action_error: Signal<Option<String>> = use_signal(|| None);
     let mut refresh_error: Signal<Option<String>> = use_signal(|| None);
     let mut can_edit = use_signal(|| false);
+    // Keep local text outside the editor so it survives removal of the task.
+    let mut title_draft = use_signal(|| None::<Draft>);
+    let mut note_draft = use_signal(|| None::<Draft>);
+    let mut description_draft = use_signal(|| None::<Draft>);
+    let mut unavailable = use_signal(|| false);
+    let on_unavailable = use_callback(move |()| {
+        unavailable.set(true);
+        can_edit.set(false);
+        task.set(None);
+        comments.set(Vec::new());
+        subtasks.set(Vec::new());
+    });
 
     let mut new_comment = use_signal(String::new);
     let mut editing_comment_id: Signal<Option<String>> = use_signal(|| None);
@@ -168,6 +180,12 @@ pub fn TaskDetail(
     let mut tid_sig = use_signal(|| task_id.clone());
     if *tid_sig.peek() != task_id {
         tid_sig.set(task_id.clone());
+        title_draft.set(None);
+        note_draft.set(None);
+        description_draft.set(None);
+        unavailable.set(false);
+        task.set(None);
+        loading.set(true);
     }
 
     // Membership changes have no task id. Handle them here so the detail
@@ -196,6 +214,11 @@ pub fn TaskDetail(
     use_effect(move || {
         let key = (*refresh_sig.read(), *project_refresh.read());
         let tid = tid_sig.read().clone();
+        // A confirmed deletion or loss of access ends this editing session.
+        // Later project events must not bring the cached form back.
+        if *unavailable.peek() {
+            return;
+        }
         spawn(async move {
             // Only show the loading spinner for the *initial* fetch (when we
             // don't have a task yet). Background refreshes triggered by
@@ -213,8 +236,11 @@ pub fn TaskDetail(
             let (task_res, comments_res) =
                 futures::join!(use_tasks::get_task(&tid), use_tasks::list_comments(&tid),);
 
-            let stale =
-                || key != (*refresh_sig.peek(), *project_refresh.peek()) || tid != *tid_sig.peek();
+            let stale = || {
+                *unavailable.peek()
+                    || key != (*refresh_sig.peek(), *project_refresh.peek())
+                    || tid != *tid_sig.peek()
+            };
             if stale() {
                 return;
             }
@@ -263,9 +289,10 @@ pub fn TaskDetail(
                     }
                     task.set(Some(t));
                 }
-                Ok(None) => error.set(Some(
-                    "This task was deleted, or you no longer have access to it.".into(),
-                )),
+                Ok(None) => {
+                    on_unavailable.call(());
+                    return;
+                }
                 // Replacing the panel would throw away what is being typed.
                 Err(e) if task.peek().as_ref().is_some_and(|t| t.id == tid) => {
                     refresh_error.set(Some(refresh_failed(&e)))
@@ -287,6 +314,9 @@ pub fn TaskDetail(
         spawn(async move {
             match use_tasks::update_task(&tid, &req).await {
                 Ok(updated) => {
+                    if *unavailable.peek() || updated.id != *tid_sig.peek() {
+                        return;
+                    }
                     task.set(Some(updated));
                     action_error.set(None);
                     on_updated.call(());
@@ -324,6 +354,32 @@ pub fn TaskDetail(
             });
         }
     };
+
+    if unavailable() {
+        let drafts = [
+            ("Title", TextField::Title, title_draft),
+            ("Status note", TextField::Note, note_draft),
+            ("Description", TextField::Description, description_draft),
+        ];
+        return rsx! {
+            div { class: "fixed inset-0 bg-black/30 z-40", onclick: move |_| on_close.call(()) }
+            div {
+                class: "fixed top-0 right-0 h-full w-[28rem] max-w-full bg-base-100 shadow-xl z-50 p-6 overflow-y-auto",
+                style: "padding-top: calc(1.5rem + env(safe-area-inset-top))",
+                div { class: "alert alert-error", "This task was deleted, or you no longer have access to it." }
+                for (label, field, mut draft) in drafts {
+                    if let Some(text) = draft.read().as_ref().and_then(|d| d.changed_text(field)) {
+                        div { key: "{label}", class: "my-4 space-y-2",
+                            h3 { class: "font-semibold", "{label} (unsaved)" }
+                            p { class: "whitespace-pre-wrap break-words select-text", "{text}" }
+                            button { class: "btn btn-sm", onclick: move |_| draft.set(None), "Discard draft" }
+                        }
+                    }
+                }
+                button { class: "btn btn-sm mt-4", onclick: move |_| on_close.call(()), "Close" }
+            }
+        };
+    }
 
     if *loading.read() {
         return rsx! {
@@ -410,7 +466,7 @@ pub fn TaskDetail(
                 class: "flex items-start justify-between px-4 pb-4 border-b border-base-300",
                 style: "padding-top: calc(1rem + env(safe-area-inset-top))",
                 div { class: "flex-1 mr-2",
-                    TaskText { key: "{t.id}", field: TextField::Title, task, can_edit: can_edit(), on_updated }
+                    TaskText { key: "{t.id}", field: TextField::Title, task, draft: title_draft, on_unavailable, can_edit: can_edit(), on_updated }
                 }
                 button {
                     class: "btn btn-ghost btn-sm btn-circle",
@@ -463,6 +519,7 @@ pub fn TaskDetail(
                                     let req = UpdateTaskStatusRequest::new(s);
                                     match use_tasks::update_task_status(&tid, &req).await {
                                         Ok(updated) => {
+                                            if *unavailable.peek() || updated.id != *tid_sig.peek() { return; }
                                             task.set(Some(updated));
                                             action_error.set(None);
                                             on_updated.call(());
@@ -565,12 +622,15 @@ pub fn TaskDetail(
                     }
                 }
 
+                }
+
                 // Status note
                 div {
                     label { class: "label", span { class: "label-text text-xs font-semibold uppercase", "Status Note" } }
-                    TaskText { key: "{t.id}", field: TextField::Note, task, can_edit: can_edit(), on_updated }
+                    TaskText { key: "{t.id}", field: TextField::Note, task, draft: note_draft, on_unavailable, can_edit: can_edit(), on_updated }
                 }
 
+                fieldset { class: "contents", disabled: !can_edit(),
                 // Due date
                 div {
                     label { class: "label", span { class: "label-text text-xs font-semibold uppercase", "Due Date" } }
@@ -1047,14 +1107,17 @@ pub fn TaskDetail(
 
                 div { class: "divider my-0" }
 
+                }
+
                 // Description
                 div {
                     label { class: "label", span { class: "label-text text-xs font-semibold uppercase", "Description" } }
-                    TaskText { key: "{t.id}", field: TextField::Description, task, can_edit: can_edit(), on_updated }
+                    TaskText { key: "{t.id}", field: TextField::Description, task, draft: description_draft, on_unavailable, can_edit: can_edit(), on_updated }
                 }
 
                 div { class: "divider my-0" }
 
+                fieldset { class: "contents", disabled: !can_edit(),
                 // Subtasks
                 div {
                     div { class: "flex items-center justify-between",
