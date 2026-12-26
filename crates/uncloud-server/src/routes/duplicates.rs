@@ -340,7 +340,7 @@ fn build_mirror_card(
 
     // For each cluster member, count files inside it that participate in
     // dup_sets entirely contained in member_set.
-    let mut per_folder_count: HashMap<ObjectId, u32> = HashMap::new();
+    let mut per_folder: HashMap<ObjectId, Vec<String>> = HashMap::new();
     let mut total_bytes: i64 = 0;
     let mut explained_files_in_cluster: u32 = 0;
     for set in dup_sets {
@@ -354,7 +354,7 @@ fn build_mirror_card(
         for f in &set.files {
             if let Some(pid) = f.parent_id {
                 if member_set.contains(&pid) {
-                    *per_folder_count.entry(pid).or_default() += 1;
+                    per_folder.entry(pid).or_default().push(f.id.to_hex());
                     count_in_set += 1;
                 }
             }
@@ -377,10 +377,12 @@ fn build_mirror_card(
                 .get(fid)
                 .map(|f| build_folder_path(f.id, folder_by_id))
                 .unwrap_or_else(|| "(unknown)".to_string());
+            let file_ids = per_folder.get(fid).cloned().unwrap_or_default();
             DuplicateFolder {
                 id: fid.to_hex(),
                 path,
-                file_count: per_folder_count.get(fid).copied().unwrap_or(0),
+                file_count: file_ids.len() as u32,
+                file_ids,
             }
         })
         .collect();
@@ -395,7 +397,7 @@ fn build_mirror_card(
         // single keeper instance for each duplicate set.
         // For simplicity, we report total instances across the cluster; the
         // UI shows "delete the others" = (folders.len() - 1) × file_count_per_folder.
-        file_count: per_folder_count.values().copied().min().unwrap_or(0),
+        file_count: per_folder.values().map(|f| f.len() as u32).min().unwrap_or(0),
         total_bytes,
         suggested_keep_folder_id: suggested_keep_folder_id.to_hex(),
     })
@@ -410,8 +412,8 @@ fn build_subset_card(
 ) -> Option<SubsetPair> {
     let pair_set: HashSet<ObjectId> = [subset, superset].into_iter().collect();
 
-    let mut subset_count: u32 = 0;
-    let mut superset_count: u32 = 0;
+    let mut subset_files: Vec<String> = Vec::new();
+    let mut superset_files: Vec<String> = Vec::new();
     let mut total_bytes: i64 = 0;
 
     for set in dup_sets {
@@ -420,23 +422,24 @@ fn build_subset_card(
         if folders_in_set.is_empty() || !folders_in_set.is_subset(&pair_set) {
             continue;
         }
-        let mut sub_in = 0u32;
-        let mut sup_in = 0u32;
-        for f in &set.files {
-            if f.parent_id == Some(subset) {
-                sub_in += 1;
-            } else if f.parent_id == Some(superset) {
-                sup_in += 1;
-            }
-        }
-        if sub_in >= 1 && sup_in >= 1 {
+        let files_in = |folder: ObjectId| -> Vec<String> {
+            set.files
+                .iter()
+                .filter(|f| f.parent_id == Some(folder))
+                .map(|f| f.id.to_hex())
+                .collect()
+        };
+        let sub_in = files_in(subset);
+        let sup_in = files_in(superset);
+        if !sub_in.is_empty() && !sup_in.is_empty() {
             // wasted = the subset's copies (assuming we keep the superset)
-            total_bytes += set.size_bytes * sub_in as i64;
-            subset_count += sub_in;
-            superset_count += sup_in;
+            total_bytes += set.size_bytes * sub_in.len() as i64;
+            subset_files.extend(sub_in);
+            superset_files.extend(sup_in);
         }
     }
 
+    let subset_count = subset_files.len() as u32;
     if subset_count == 0 {
         return None;
     }
@@ -456,11 +459,13 @@ fn build_subset_card(
             id: subset.to_hex(),
             path: subset_path,
             file_count: subset_count,
+            file_ids: subset_files,
         },
         superset: DuplicateFolder {
             id: superset.to_hex(),
             path: superset_path,
-            file_count: superset_count,
+            file_count: superset_files.len() as u32,
+            file_ids: superset_files,
         },
         file_count: subset_count,
         total_bytes,

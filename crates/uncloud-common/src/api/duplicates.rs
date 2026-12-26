@@ -15,6 +15,9 @@ pub struct DuplicateFolder {
     pub id: String,
     pub path: String,
     pub file_count: u32,
+    /// The files counted here. The folder may hold others that exist only once.
+    #[serde(default)]
+    pub file_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

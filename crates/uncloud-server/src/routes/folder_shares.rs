@@ -72,7 +72,7 @@ async fn build_responses(
     // Batch load folders
     let folders_coll = state.db.collection::<crate::models::Folder>("folders");
     let folders: Vec<crate::models::Folder> = folders_coll
-        .find(doc! { "_id": { "$in": &folder_ids } })
+        .find(doc! { "_id": { "$in": &folder_ids }, "deleted_at": null })
         .await?
         .try_collect()
         .await?;
@@ -91,10 +91,10 @@ async fn build_responses(
 
     let mut results = Vec::with_capacity(shares.len());
     for share in shares {
-        let folder_name = folder_map
-            .get(&share.folder_id)
-            .map(|f| f.name.clone())
-            .unwrap_or_else(|| "(deleted)".to_string());
+        // Shares survive in case the folder is restored from the trash.
+        let Some(folder) = folder_map.get(&share.folder_id) else {
+            continue;
+        };
         let owner_username = user_map
             .get(&share.owner_id)
             .map(|u| u.username.clone())
@@ -107,7 +107,7 @@ async fn build_responses(
         results.push(FolderShareResponse {
             id: share.id.to_hex(),
             folder_id: share.folder_id.to_hex(),
-            folder_name,
+            folder_name: folder.name.clone(),
             owner_id: share.owner_id.to_hex(),
             owner_username,
             grantee_id: share.grantee_id.to_hex(),
@@ -139,6 +139,13 @@ pub async fn create_share(
         return Err(AppError::Forbidden("Access denied".into()));
     }
 
+    // Determine the owner of the folder (may differ from caller if caller has Admin share)
+    let folders_coll = state.db.collection::<crate::models::Folder>("folders");
+    let folder = folders_coll
+        .find_one(doc! { "_id": folder_id, "deleted_at": null })
+        .await?
+        .ok_or_else(|| AppError::NotFound("Folder".to_string()))?;
+
     // Look up grantee by username
     let users_coll = state.db.collection::<User>("users");
     let grantee = users_coll
@@ -153,12 +160,11 @@ pub async fn create_share(
         ));
     }
 
-    // Determine the owner of the folder (may differ from caller if caller has Admin share)
-    let folders_coll = state.db.collection::<crate::models::Folder>("folders");
-    let folder = folders_coll
-        .find_one(doc! { "_id": folder_id })
-        .await?
-        .ok_or_else(|| AppError::NotFound("Folder".to_string()))?;
+    if grantee.id == folder.owner_id {
+        return Err(AppError::BadRequest(
+            "This folder already belongs to that user".to_string(),
+        ));
+    }
 
     let shares_coll = state.db.collection::<FolderShare>("folder_shares");
 

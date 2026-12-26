@@ -13,7 +13,10 @@ use crate::AppState;
 use crate::error::{AppError, Result};
 use crate::middleware::AuthUser;
 use crate::models::{File, Folder, FolderShare, MusicCategory};
-use crate::routes::files::{build_folder_path, file_to_response, resolve_included_folder_ids_by};
+use crate::routes::files::{
+    PagePosition, build_folder_path, file_to_response, resolve_included_folder_ids_by,
+};
+use crate::services::sharing::require_readable_folder;
 use crate::services::sync_log::escape_regex;
 use uncloud_common::{
     ArtistResponse, AudioMeta, CreateMusicCategoryRequest, InheritableSetting, MusicAlbumResponse,
@@ -40,14 +43,15 @@ pub async fn list_music_tracks(
     user: AuthUser,
     Query(query): Query<ListTracksQuery>,
 ) -> Result<Json<MusicTracksResponse>> {
-    let limit = query.limit.unwrap_or(50).min(200);
+    let limit = query.limit.unwrap_or(50).clamp(1, 200);
 
     let files_coll = state.db.collection::<File>("files");
 
     let parent_ids: Vec<mongodb::bson::Bson> = if let Some(ref fid) = query.folder_id {
-        // Scoped to a single folder
+        // Scoped to a single folder, which may be a shared one
         let oid = ObjectId::parse_str(fid)
             .map_err(|_| AppError::BadRequest("Invalid folder_id".to_string()))?;
+        require_readable_folder(&state.db, user.id, oid).await?;
         vec![mongodb::bson::Bson::ObjectId(oid)]
     } else {
         // All music-included folders (owned + shared)
@@ -68,16 +72,11 @@ pub async fn list_music_tracks(
     };
 
     if let Some(ref cursor_str) = query.cursor {
-        let cursor_dt = chrono::DateTime::parse_from_rfc3339(cursor_str)
-            .map_err(|_| AppError::BadRequest("Invalid cursor".to_string()))?;
-        filter.insert(
-            "created_at",
-            doc! { "$lt": bson::DateTime::from_chrono(cursor_dt.with_timezone(&chrono::Utc)) },
-        );
+        filter.extend(PagePosition::parse(cursor_str)?.items_after("created_at"));
     }
 
     let options = mongodb::options::FindOptions::builder()
-        .sort(doc! { "created_at": -1 })
+        .sort(doc! { "created_at": -1, "_id": -1 })
         .limit(limit + 1)
         .build();
 
@@ -90,7 +89,9 @@ pub async fn list_music_tracks(
 
     let next_cursor = if files.len() as i64 > limit {
         files.pop();
-        files.last().map(|f| f.created_at.to_rfc3339())
+        files
+            .last()
+            .map(|f| PagePosition::of(f.created_at, f.id).to_string())
     } else {
         None
     };

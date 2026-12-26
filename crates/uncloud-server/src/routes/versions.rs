@@ -12,8 +12,33 @@ use tokio_util::io::ReaderStream;
 use crate::error::{AppError, Result};
 use crate::middleware::AuthUser;
 use crate::models::{File, FileVersion};
+use crate::services::sharing::check_file_access;
 use crate::AppState;
 use uncloud_common::FileVersionResponse;
+
+/// Versions follow the access rules of the file itself.
+async fn accessible_file(
+    state: &AppState,
+    user: &AuthUser,
+    file_id: ObjectId,
+    write: bool,
+) -> Result<File> {
+    let missing = || AppError::NotFound("File not found".to_string());
+    let file = state
+        .db
+        .collection::<File>("files")
+        .find_one(doc! { "_id": file_id, "deleted_at": bson::Bson::Null })
+        .await?
+        .ok_or_else(missing)?;
+    let access = check_file_access(&state.db, user.id, file.id).await?;
+    if !access.can_read() {
+        return Err(missing());
+    }
+    if write && !access.can_write() {
+        return Err(AppError::Forbidden("Read-only access".into()));
+    }
+    Ok(file)
+}
 
 /// GET /api/files/{id}/versions — list all versions of a file.
 pub async fn list_versions(
@@ -24,12 +49,7 @@ pub async fn list_versions(
     let file_id = ObjectId::parse_str(&id)
         .map_err(|_| AppError::BadRequest("Invalid file ID".to_string()))?;
 
-    // Verify the file belongs to this user and is not deleted
-    let files_coll = state.db.collection::<File>("files");
-    files_coll
-        .find_one(doc! { "_id": file_id, "owner_id": user.id, "deleted_at": bson::Bson::Null })
-        .await?
-        .ok_or_else(|| AppError::NotFound("File not found".to_string()))?;
+    accessible_file(&state, &user, file_id, false).await?;
 
     let versions_coll = state.db.collection::<FileVersion>("file_versions");
     let options = mongodb::options::FindOptions::builder()
@@ -66,12 +86,7 @@ pub async fn download_version(
     let version_id = ObjectId::parse_str(&version_id_str)
         .map_err(|_| AppError::BadRequest("Invalid version ID".to_string()))?;
 
-    // Verify ownership
-    let files_coll = state.db.collection::<File>("files");
-    let file = files_coll
-        .find_one(doc! { "_id": file_id, "owner_id": user.id, "deleted_at": bson::Bson::Null })
-        .await?
-        .ok_or_else(|| AppError::NotFound("File not found".to_string()))?;
+    let file = accessible_file(&state, &user, file_id, false).await?;
 
     let versions_coll = state.db.collection::<FileVersion>("file_versions");
     let version = versions_coll
@@ -84,8 +99,7 @@ pub async fn download_version(
     let stream = ReaderStream::new(reader);
     let body = Body::from_stream(stream);
 
-    let content_disposition =
-        crate::routes::files::content_disposition("attachment", &file.name);
+    let content_disposition = crate::routes::files::content_disposition("attachment", &file.name);
 
     Ok(Response::builder()
         .status(StatusCode::OK)
@@ -123,10 +137,7 @@ async fn restore(
 ) -> Result<StatusCode> {
     let _guard = super::files::lock_content(file_id).await;
     let files_coll = state.db.collection::<File>("files");
-    let file = files_coll
-        .find_one(doc! { "_id": file_id, "owner_id": user.id, "deleted_at": bson::Bson::Null })
-        .await?
-        .ok_or_else(|| AppError::NotFound("File not found".to_string()))?;
+    let file = accessible_file(&state, &user, file_id, true).await?;
 
     let versions_coll = state.db.collection::<FileVersion>("file_versions");
     let version = versions_coll
@@ -142,10 +153,7 @@ async fn restore(
         .archive_version(&file.storage_path, &ver_path)
         .await?;
 
-    let next_version = versions_coll
-        .count_documents(doc! { "file_id": file_id })
-        .await? as i32
-        + 1;
+    let next_version = crate::routes::files::next_version_number(&versions_coll, file_id).await?;
 
     let new_version_record = FileVersion::new(
         file_id,
@@ -178,7 +186,10 @@ async fn restore(
         .await?;
 
     if size_delta != 0 {
-        state.auth.update_user_bytes(user.id, size_delta).await?;
+        state
+            .auth
+            .update_user_bytes(file.owner_id, size_delta)
+            .await?;
     }
 
     // Re-enqueue processing for the restored content
@@ -190,12 +201,12 @@ async fn restore(
         state.processing.enqueue(&restored, state.clone()).await;
     }
 
-    state.events.emit_file_updated(user.id, &file).await;
+    state.events.emit_file_updated(file.owner_id, &file).await;
 
     state
         .sync_log
         .record(super::audit::file_event(
-            user.id,
+            file.owner_id,
             uncloud_common::SyncOperation::ContentReplaced,
             file.id,
             file.storage_path.clone(),

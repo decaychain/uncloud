@@ -24,7 +24,9 @@ use crate::models::{
 use crate::routes::apps::{
     deliver_webhooks, EVENT_FILE_CREATED, EVENT_FILE_DELETED, EVENT_FILE_UPDATED,
 };
-use crate::services::sharing::{check_file_access, check_folder_access};
+use crate::services::sharing::{
+    check_file_access, check_folder_access, owner_for_destination, require_readable_folder,
+};
 use crate::storage::{StagedUpload, StorageBackend, UploadStaging};
 use crate::AppState;
 use std::collections::{HashMap, HashSet};
@@ -143,6 +145,19 @@ pub(crate) async fn is_same_or_inside(
             .and_then(|folder| folder.parent_id);
     }
     Ok(true)
+}
+
+/// Broken versions can be pruned by maintenance, so counting the rest could hand
+/// out a number twice.
+pub(crate) async fn next_version_number(
+    versions: &mongodb::Collection<FileVersion>,
+    file_id: ObjectId,
+) -> Result<i32> {
+    let latest = versions
+        .find_one(doc! { "file_id": file_id })
+        .sort(doc! { "version": -1 })
+        .await?;
+    Ok(latest.map_or(0, |v| v.version) + 1)
 }
 
 /// Build a logical storage path: `{username}/{folder/chain}/{filename}`.
@@ -510,6 +525,20 @@ pub async fn update_file(
     if name_changed {
         validate_name(new_name)?;
     }
+    if parent_changed {
+        // A move keeps the owner, whose tree holds the content and whose quota
+        // it counts against, so it cannot cross into somebody else's folders.
+        let dest_owner = owner_for_destination(&state.db, user.id, new_parent_id).await?;
+        if dest_owner != owner_id {
+            return Err(AppError::Forbidden(if owner_id == user.id {
+                "Your files cannot be moved into a folder that belongs to somebody else. \
+                 Copy them there instead"
+                    .into()
+            } else {
+                "Files in a shared folder can only be moved within it. Copy them instead".into()
+            }));
+        }
+    }
 
     let mut set_doc = doc! { "updated_at": mongodb::bson::DateTime::now() };
 
@@ -572,7 +601,14 @@ pub async fn update_file(
         .await?
         .ok_or_else(|| AppError::NotFound("File not found".to_string()))?;
 
-    state.events.emit_file_updated(owner_id, &updated).await;
+    if parent_changed {
+        state
+            .events
+            .emit_file_moved(owner_id, &updated, file.parent_id)
+            .await;
+    } else {
+        state.events.emit_file_updated(owner_id, &updated).await;
+    }
 
     if name_changed || parent_changed {
         let op = if parent_changed {
@@ -732,7 +768,7 @@ pub(crate) async fn trash_file(
         tracing::warn!("Failed to remove file {} from search index: {}", file.id, e);
     }
 
-    state.events.emit_file_deleted(file.owner_id, file.id).await;
+    state.events.emit_file_deleted(file.owner_id, &file).await;
 
     state
         .sync_log
@@ -874,9 +910,7 @@ pub async fn update_file_content(
             break;
         }
     }
-    let staged = staged
-        .filter(|s| s.size_bytes() > 0)
-        .ok_or_else(|| AppError::BadRequest("No file data provided".to_string()))?;
+    let staged = staged.ok_or_else(|| AppError::BadRequest("No file data provided".to_string()))?;
 
     finish_after_disconnect(replace_content(
         state,
@@ -915,12 +949,8 @@ async fn replace_content(
     }
     check_expected_checksum(&file, &query)?;
 
-    // 1. Count existing versions to determine the next version number.
     let versions_coll = state.db.collection::<FileVersion>("file_versions");
-    let version_number = versions_coll
-        .count_documents(doc! { "file_id": file_id })
-        .await? as i32
-        + 1;
+    let version_number = next_version_number(&versions_coll, file_id).await?;
 
     // 2. Archive the current blob.
     let ver_path = version_path(&file.storage_path);
@@ -1036,7 +1066,10 @@ async fn replace_content(
     }
     state.processing.enqueue(&updated, state.clone()).await;
 
-    Ok(Json(file_to_response(&updated)))
+    // An editor bases its next save on what it has just stored.
+    let mut response = file_to_response(&updated);
+    response.checksum_sha256 = Some(updated.checksum_sha256);
+    Ok(Json(response))
 }
 
 /// Stream one multipart part into a temp file on `backend`, hashing as it
@@ -1615,10 +1648,6 @@ pub async fn copy_file(
         return Err(AppError::NotFound("File not found".to_string()));
     }
 
-    if !user.has_quota_space(file.size_bytes) {
-        return Err(AppError::Forbidden("Quota exceeded".into()));
-    }
-
     // Destination parent: None (same as source) | Some("") = root | Some(id) = folder
     let dest_parent_id = match req.parent_id.as_deref() {
         Some("") => None,
@@ -1628,6 +1657,16 @@ pub async fn copy_file(
         ),
         None => file.parent_id,
     };
+    let owner_id = owner_for_destination(&state.db, user.id, dest_parent_id).await?;
+    let owner = state
+        .db
+        .collection::<User>("users")
+        .find_one(doc! { "_id": owner_id })
+        .await?
+        .ok_or_else(|| AppError::NotFound("Owner of the destination folder".to_string()))?;
+    if !owner.has_quota_space(file.size_bytes) {
+        return Err(AppError::Forbidden("Quota exceeded".into()));
+    }
 
     let dest_name = req
         .name
@@ -1636,7 +1675,7 @@ pub async fn copy_file(
     validate_name(&dest_name)?;
 
     // Conflict check
-    if check_name_conflict(&state.db, user.id, dest_parent_id, &dest_name, None, None).await? {
+    if check_name_conflict(&state.db, owner_id, dest_parent_id, &dest_name, None, None).await? {
         return Err(AppError::Conflict(
             "A file with this name already exists at this location".to_string(),
         ));
@@ -1644,8 +1683,8 @@ pub async fn copy_file(
 
     let dst_path = resolve_storage_path(
         &state.db,
-        user.id,
-        &user.username,
+        owner_id,
+        &owner.username,
         dest_parent_id,
         &dest_name,
     )
@@ -1657,7 +1696,7 @@ pub async fn copy_file(
     let new_file = File::new(
         file.storage_id,
         dst_path,
-        user.id,
+        owner_id,
         dest_parent_id,
         dest_name,
         file.mime_type.clone(),
@@ -1668,15 +1707,15 @@ pub async fn copy_file(
     collection.insert_one(&new_file).await?;
     state
         .auth
-        .update_user_bytes(user.id, file.size_bytes)
+        .update_user_bytes(owner_id, file.size_bytes)
         .await?;
     state.processing.enqueue(&new_file, state.clone()).await;
-    state.events.emit_file_created(user.id, &new_file).await;
+    state.events.emit_file_created(owner_id, &new_file).await;
 
     state
         .sync_log
         .record(super::audit::file_event(
-            user.id,
+            owner_id,
             uncloud_common::SyncOperation::Copied,
             new_file.id,
             file.storage_path.clone(),
@@ -1688,8 +1727,8 @@ pub async fn copy_file(
     {
         let state_clone = state.clone();
         let file_id = new_file.id.to_hex();
-        let owner_id = user.id.to_hex();
-        let username = user.username.clone();
+        let owner_id = owner_id.to_hex();
+        let username = owner.username.clone();
         let name = new_file.name.clone();
         tokio::spawn(async move {
             deliver_webhooks(
@@ -1791,6 +1830,60 @@ pub(crate) fn build_folder_path(folder_id: ObjectId, by_id: &HashMap<ObjectId, &
     segments.join(" / ")
 }
 
+/// Where a page of a newest-first listing ends. Many items can share a
+/// timestamp (a burst of photos, a bulk import), so the id breaks the tie.
+pub(crate) struct PagePosition {
+    date: bson::DateTime,
+    id: Option<ObjectId>,
+}
+
+impl PagePosition {
+    pub(crate) fn of(date: chrono::DateTime<chrono::Utc>, id: ObjectId) -> Self {
+        Self {
+            date: bson::DateTime::from_chrono(date),
+            id: Some(id),
+        }
+    }
+
+    pub(crate) fn parse(cursor: &str) -> Result<Self> {
+        let invalid = || AppError::BadRequest("Invalid cursor".to_string());
+        // Cursors used to be a bare date.
+        let (date, id) = match cursor.split_once('_') {
+            Some((date, id)) => (date, Some(ObjectId::parse_str(id).map_err(|_| invalid())?)),
+            None => (cursor, None),
+        };
+        let date = chrono::DateTime::parse_from_rfc3339(date).map_err(|_| invalid())?;
+        Ok(Self {
+            date: bson::DateTime::from_chrono(date.with_timezone(&chrono::Utc)),
+            id,
+        })
+    }
+
+    /// Filter for the items following this one when sorting by `field` and
+    /// `_id`, both descending.
+    pub(crate) fn items_after(&self, field: &str) -> mongodb::bson::Document {
+        let older = doc! { field: { "$lt": self.date } };
+        match self.id {
+            Some(id) => doc! { "$or": [older, { field: self.date, "_id": { "$lt": id } }] },
+            None => older,
+        }
+    }
+}
+
+impl std::fmt::Display for PagePosition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Without a `+` in the offset, the cursor survives an unescaped URL.
+        let date = self
+            .date
+            .to_chrono()
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        match self.id {
+            Some(id) => write!(f, "{date}_{id}"),
+            None => write!(f, "{date}"),
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct GalleryQuery {
     pub cursor: Option<String>,
@@ -1864,15 +1957,14 @@ pub async fn list_gallery(
     user: AuthUser,
     Query(query): Query<GalleryQuery>,
 ) -> Result<Json<GalleryResponse>> {
-    let limit = query.limit.unwrap_or(60).min(200) as i64;
+    let limit = query.limit.unwrap_or(60).clamp(1, 200) as i64;
 
-    // Gallery sort = coalesce(captured_at, created_at) DESC. The cursor is
-    // the RFC3339 of the last returned item's sort date.
+    // Gallery sort = coalesce(captured_at, created_at) DESC.
     let match_stage = if let Some(ref folder_id_str) = query.folder_id {
-        // Album mode — scope to one folder (no owner_id filter needed;
-        // folder_id is validated by being in the included set or via access check)
+        // Album mode — scope to one folder, which may be a shared one
         let folder_id = ObjectId::parse_str(folder_id_str)
             .map_err(|_| AppError::BadRequest("Invalid folder ID".to_string()))?;
+        require_readable_folder(&state.db, user.id, folder_id).await?;
         doc! {
             "parent_id": folder_id,
             "mime_type": { "$regex": "^image/" },
@@ -1925,14 +2017,11 @@ pub async fn list_gallery(
     ];
 
     if let Some(ref cursor_str) = query.cursor {
-        let cursor_dt = chrono::DateTime::parse_from_rfc3339(cursor_str)
-            .map_err(|_| AppError::BadRequest("Invalid cursor".to_string()))?;
-        pipeline.push(doc! { "$match": {
-            "_sort_date": { "$lt": bson::DateTime::from_chrono(cursor_dt.with_timezone(&chrono::Utc)) }
-        } });
+        let position = PagePosition::parse(cursor_str)?;
+        pipeline.push(doc! { "$match": position.items_after("_sort_date") });
     }
 
-    pipeline.push(doc! { "$sort": { "_sort_date": -1 } });
+    pipeline.push(doc! { "$sort": { "_sort_date": -1, "_id": -1 } });
     pipeline.push(doc! { "$limit": limit + 1 });
 
     let files_coll = state.db.collection::<File>("files");
@@ -1950,7 +2039,7 @@ pub async fn list_gallery(
 
     let next_cursor = if has_more {
         raw.last()
-            .map(|f| f.captured_at.unwrap_or(f.created_at).to_rfc3339())
+            .map(|f| PagePosition::of(f.captured_at.unwrap_or(f.created_at), f.id).to_string())
     } else {
         None
     };

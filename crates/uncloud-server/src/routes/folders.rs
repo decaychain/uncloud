@@ -163,6 +163,26 @@ async fn folder_to_response_with_shared(
     })
 }
 
+/// In a folder mounted from somebody else, the name and the library settings
+/// are the grantee's own and live in the share.
+fn apply_share_settings(resp: &mut FolderResponse, share: &FolderShare) {
+    if let Some(name) = &share.mount_name {
+        resp.name = name.clone();
+    }
+    resp.gallery_include = share.gallery_include;
+    resp.effective_gallery_include = if share.gallery_include.is_inherit() {
+        GalleryInclude::root_default()
+    } else {
+        share.gallery_include
+    };
+    resp.music_include = share.music_include;
+    resp.effective_music_include = if share.music_include.is_inherit() {
+        MusicInclude::root_default()
+    } else {
+        share.music_include
+    };
+}
+
 /// Resolve a child folder's effective setting given the parent's already-resolved
 /// effective value. Used by the list endpoint to avoid an O(depth) chain walk per
 /// child — all siblings share the same parent, so we resolve the parent once.
@@ -332,9 +352,6 @@ pub async fn list_folders(
             .await?
         {
             let owner_username = get_username(&state.db, shared_folder.owner_id).await?;
-            let display_name = share
-                .mount_name
-                .unwrap_or_else(|| shared_folder.name.clone());
             let mut resp = folder_to_response_with_shared(
                 &state.db,
                 shared_folder.owner_id,
@@ -342,7 +359,7 @@ pub async fn list_folders(
                 Some(owner_username),
             )
             .await?;
-            resp.name = display_name;
+            apply_share_settings(&mut resp, &share);
             folders.push(resp);
         }
     }
@@ -406,20 +423,18 @@ pub async fn create_folder(
 
     let collection = state.db.collection::<Folder>("folders");
 
-    // Check for duplicate name in same parent
-    let exists = collection
-        .find_one(doc! {
-            "owner_id": effective_owner_id,
-            "parent_id": parent_id.map(mongodb::bson::Bson::ObjectId).unwrap_or(bson::Bson::Null),
-            "name": &folder.name,
-            "deleted_at": bson::Bson::Null,
-        })
-        .await?
-        .is_some();
-
-    if exists {
+    if check_name_conflict(
+        &state.db,
+        effective_owner_id,
+        parent_id,
+        &folder.name,
+        None,
+        None,
+    )
+    .await?
+    {
         return Err(AppError::Conflict(
-            "A folder with this name already exists".to_string(),
+            "A file or folder with this name already exists".to_string(),
         ));
     }
 
@@ -476,9 +491,24 @@ pub async fn get_folder(
         None
     };
 
-    Ok(Json(
-        folder_to_response_with_shared(&state.db, folder.owner_id, &folder, shared_by).await?,
-    ))
+    let mut resp =
+        folder_to_response_with_shared(&state.db, folder.owner_id, &folder, shared_by).await?;
+    if let Some(share) = share_of(&state.db, user.id, folder_id).await? {
+        apply_share_settings(&mut resp, &share);
+    }
+    Ok(Json(resp))
+}
+
+/// The share through which `user_id` has mounted exactly this folder.
+async fn share_of(
+    db: &Database,
+    user_id: ObjectId,
+    folder_id: ObjectId,
+) -> Result<Option<FolderShare>> {
+    Ok(db
+        .collection::<FolderShare>("folder_shares")
+        .find_one(doc! { "folder_id": folder_id, "grantee_id": user_id })
+        .await?)
 }
 
 pub async fn update_folder(
@@ -559,10 +589,13 @@ pub async fn update_folder(
 
             // Return the folder response (with shared_by info)
             let shared_by = Some(get_username(&state.db, folder.owner_id).await?);
-            return Ok(Json(
+            let mut resp =
                 folder_to_response_with_shared(&state.db, folder.owner_id, &folder, shared_by)
-                    .await?,
-            ));
+                    .await?;
+            if let Some(share) = share_of(&state.db, user.id, folder_id).await? {
+                apply_share_settings(&mut resp, &share);
+            }
+            return Ok(Json(resp));
         }
         // If no direct share found, the user has inherited access — they can modify
         // the actual folder contents but not move/rename the shared root itself.
@@ -680,7 +713,14 @@ pub async fn update_folder(
         .await?
         .ok_or_else(|| AppError::NotFound("Folder not found".to_string()))?;
 
-    state.events.emit_folder_updated(owner_id, &updated).await;
+    if parent_changed {
+        state
+            .events
+            .emit_folder_moved(owner_id, &updated, folder.parent_id)
+            .await;
+    } else {
+        state.events.emit_folder_updated(owner_id, &updated).await;
+    }
 
     if name_changed || parent_changed {
         let op = if parent_changed {
@@ -968,7 +1008,6 @@ pub async fn get_folder_breadcrumb(
         .map_err(|_| AppError::BadRequest("Invalid folder ID".to_string()))?;
 
     let collection = state.db.collection::<Folder>("folders");
-    let shares_coll = state.db.collection::<FolderShare>("folder_shares");
     let mut chain: Vec<FolderResponse> = Vec::new();
     let mut current_id = Some(folder_id);
 
@@ -992,14 +1031,7 @@ pub async fn get_folder_breadcrumb(
             // Include this folder (the shared root or a descendant of it)
             let owner_username = get_username(&state.db, folder.owner_id).await?;
 
-            // Check if this specific folder has a direct share — if so, it's the
-            // share root and we should stop the breadcrumb here.
-            let has_direct_share = shares_coll
-                .find_one(doc! { "folder_id": id, "grantee_id": user.id })
-                .await?
-                .is_some();
-
-            let resp = folder_to_response_with_shared(
+            let mut resp = folder_to_response_with_shared(
                 &state.db,
                 folder.owner_id,
                 &folder,
@@ -1007,15 +1039,14 @@ pub async fn get_folder_breadcrumb(
             )
             .await?;
 
-            if has_direct_share {
-                // This is the share root; stop the breadcrumb here
+            // A direct share makes this the root of what the user can see
+            if let Some(share) = share_of(&state.db, user.id, id).await? {
+                apply_share_settings(&mut resp, &share);
                 chain.push(resp);
                 break;
-            } else {
-                // Folder is a child of the shared root; keep walking up
-                current_id = folder.parent_id;
-                chain.push(resp);
             }
+            current_id = folder.parent_id;
+            chain.push(resp);
         }
     }
 
@@ -1239,6 +1270,11 @@ pub async fn delete_folder(
     }
 
     let owner_id = folder.owner_id;
+    if owner_id != user.id && share_of(&state.db, user.id, folder_id).await?.is_some() {
+        return Err(AppError::Forbidden(
+            "This folder is shared with you. Leave the share instead of deleting it".into(),
+        ));
+    }
 
     let now = Utc::now();
     let now_bson = bson::DateTime::from_chrono(now);
@@ -1331,7 +1367,7 @@ async fn soft_delete_folder_contents(
         if let Err(e) = state.search.delete_file(&file.id.to_hex()).await {
             tracing::warn!("Failed to remove file {} from search index: {}", file.id, e);
         }
-        state.events.emit_file_deleted(user_id, file.id).await;
+        state.events.emit_file_deleted(user_id, &file).await;
     }
 
     // Remove deleted files from any playlists
