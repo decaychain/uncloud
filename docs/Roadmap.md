@@ -29,6 +29,14 @@ The original roadmap items — App Platform, S3-Compatible API, and unified Back
 - `App.enabled_for: Vec<ObjectId>` is in the model but there's no admin UI to gate apps per-user (currently apps are visible to everyone).
 - No dev story yet for how a sidecar app authenticates user actions (presumably it'd use `/api/v1/auth/tokens` minted per-user, but the round-trip is undocumented).
 
+## Known problems
+
+Found in the review of files, shares, gallery and music (PR #72) and left for a separate change:
+
+- **Unsaved text in the file editor is lost on some exits.** Closing the editor asks first, but browser Back, Android Back, "Log in" after an expired session, and closing the tab do not. Keep the draft (file id, text, checksum it is based on) outside the component and offer it when the file is opened again.
+- **A save can be lost during a rename or move of the same file.** `update_file`, the folder deletion in `folders.rs` and the S3 deletes move stored content without `lock_content`, which saving holds. If one lands between the steps of a save, the new content ends up at the old path. They need to take the lock and read the row again.
+- **Read-only access blocks the grantee's own settings.** `PUT /api/folders/{id}` refuses a read-only grantee before it gets to the mount name, mount place and Gallery/Music inclusion, which are stored with the share and concern nobody else.
+
 ## Finance Tracker
 
 - Personal expense tracker (with a pending-settlements module for informal debts owed to or from people) scoped at "monthly CSV import + categorize + per-currency balances", deliberately simpler than Lunch Money / YNAB. No budgets, no FX conversion, no double-entry, no bank API integrations.

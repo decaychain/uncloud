@@ -157,11 +157,12 @@ Uncloud/
           file_properties.rs   ← File details panel
           file_viewer.rs       ← File viewer (image lightbox, text, PDF, audio, password vault)
           file_open_viewer.rs  ← Open-file dispatcher (chooses viewer or native handoff)
-          upload.rs            ← Upload zone (hidden input + drag-and-drop)
-          context_menu.rs      ← Right-click / long-press dropdown
+          upload.rs            ← Drop target, hidden file input, upload progress panel
+          context_menu.rs      ← Menu placed inside the window; closes on Escape or a click elsewhere
+          load_error.rs        ← "Could not load" message with Retry
+          permission_badge.rs  ← Folder share permission badge
           share_dialog.rs      ← Public share-link modal (password, expiry, download limit)
           folder_share_dialog.rs ← Share folder with another user (permission level)
-          shared_with_me.rs    ← Inbox of folders shared with the current user
           public_share.rs      ← Landing page behind a public share link
           shares_page.rs       ← My public links + folder shares overview
           lightbox.rs          ← Image lightbox overlay
@@ -217,12 +218,16 @@ Uncloud/
           use_files.rs         ← fetch/upload/delete/move/copy file API calls
           use_file_opener.rs   ← native open-with handoff (desktop / Android)
           use_drag_cleanup.rs  ← document-level pointerup safety net for drag operations
+          use_window_keydown.rs ← window key listener that is removed with its component
+          use_uploads.rs       ← app-level upload queue (progress, retry)
+          use_library_changes.rs ← throttled "files changed" counter for gallery and music
           use_events.rs        ← SSE subscription hook (FnMut handler)
           use_vault.rs         ← open, save and lock the password vault; idle lock
           use_music.rs         ← music track/artist/album API calls (with LibraryScope)
           use_music_categories.rs ← music category CRUD
           use_player.rs        ← audio player state management
           use_playlists.rs     ← playlist CRUD API calls
+          use_playlist.rs      ← state of one open playlist (remove, reorder, retry)
           use_search.rs        ← search API calls
           use_shares.rs        ← public share link API calls
           use_folder_shares.rs ← folder-share-with-user API calls
@@ -439,6 +444,7 @@ All authenticated routes are mounted under both `/api/...` and `/api/v1/...`. Th
 | `/api/files/{id}` | GET/PUT/DELETE | Get/update/delete file |
 | `/api/files/{id}/download` | GET | Download file (range support) |
 | `/api/files/{id}/copy` | POST | Copy file |
+| `/api/files/{id}/duplicate` | DELETE | Trash one copy of a duplicate; 409 if it or the copy to keep changed since the scan |
 | `/api/files/{id}/thumb` | GET | Get thumbnail |
 | `/api/files/{id}/content` | POST | Replace file content (`?expected_checksum=` refuses with 409 if it changed) |
 | `/api/files/{id}/versions` | GET | List versions |
@@ -462,7 +468,7 @@ All authenticated routes are mounted under both `/api/...` and `/api/v1/...`. Th
 | `/api/folder-shares/with-me` | GET | List folders shared with me |
 | `/api/folder-shares/folder/{id}` | GET | List shares for a specific folder |
 | `/api/folder-shares/{id}` | PUT/DELETE | Update permission / revoke share |
-| `/api/gallery` | GET | Gallery images (timeline) |
+| `/api/gallery` | GET | Gallery timeline or album. Optional `file_id` selects one image within the same scope |
 | `/api/gallery/albums` | GET | Gallery album tree |
 | `/api/music/tracks` | GET | All audio tracks |
 | `/api/music/folders` | GET | Folders with audio; accepts `root=true`, `parent_id`, or comma-separated `folder_ids` for lazy/filtered folder browsing |

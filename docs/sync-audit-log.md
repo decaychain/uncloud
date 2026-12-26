@@ -120,8 +120,8 @@ does not produce a phantom audit record.
 | `POST /api/files/{id}/content` | `ContentReplaced` |
 | `POST /api/files/{fid}/versions/{vid}/restore` | `ContentReplaced` (with note in `new_path` pointing to version id? — see open questions) |
 | `PUT /api/files/{id}` | `Renamed` or `Moved` depending on diff |
-| `POST /api/files/{id}/copy` | `Copied` |
-| `DELETE /api/files/{id}` | `Deleted` |
+| `POST /api/files/{id}/copy` | `Copied` (when owners differ, the destination owner sees only the destination in `path` and `new_path` is absent) |
+| `DELETE /api/files/{id}` or `DELETE /api/files/{id}/duplicate` | `Deleted` |
 | `POST /api/folders` | `Created` |
 | `PUT /api/folders/{id}` | `Renamed` or `Moved` |
 | `POST /api/folders/{id}/copy` | `Copied` (with `affected_count`) |

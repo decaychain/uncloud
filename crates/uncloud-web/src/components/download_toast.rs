@@ -117,7 +117,7 @@ pub fn DownloadToast() -> Element {
     };
 
     rsx! {
-        div { class: "toast toast-top toast-end z-50 px-2 pt-4",
+        div { class: "toast toast-top toast-end z-[1000] px-2 pt-4",
             div {
                 class: "w-[calc(100vw-1rem)] sm:w-96 rounded-2xl border border-base-300 bg-base-100/95 text-base-content shadow-2xl backdrop-blur p-4",
                 role: "status",

@@ -17,18 +17,28 @@ pub async fn list_contents(
 }
 
 pub async fn get_file(file_id: &str) -> Result<FileResponse, String> {
+    find_file(file_id)
+        .await?
+        .ok_or_else(|| "File not found".into())
+}
+
+/// Only a missing file is definitive. Network and server errors stay errors.
+pub async fn find_file(file_id: &str) -> Result<Option<FileResponse>, String> {
     let response = api::get(&format!("/files/{}", file_id))
         .send()
         .await
         .map_err(|e| e.to_string())?;
 
-    if response.ok() {
+    if response.status() == 404 {
+        Ok(None)
+    } else if response.ok() {
         response
             .json::<FileResponse>()
             .await
+            .map(Some)
             .map_err(|e| e.to_string())
     } else {
-        Err(format!("Failed to load file ({})", response.status()))
+        Err(api::error_text(response).await)
     }
 }
 
@@ -46,7 +56,7 @@ pub async fn list_files(parent_id: Option<&str>) -> Result<Vec<FileResponse>, St
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err("Failed to load files".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -64,7 +74,7 @@ pub async fn list_folders(parent_id: Option<&str>) -> Result<Vec<FolderResponse>
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err("Failed to load folders".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -92,7 +102,7 @@ pub async fn create_folder(
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err("Failed to create folder".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -108,7 +118,7 @@ pub async fn get_breadcrumb(folder_id: &str) -> Result<Vec<FolderResponse>, Stri
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err("Failed to load breadcrumb".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -121,7 +131,7 @@ pub async fn delete_file(id: &str) -> Result<(), String> {
     if response.ok() {
         Ok(())
     } else {
-        Err("Failed to delete file".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -134,7 +144,7 @@ pub async fn delete_folder(id: &str) -> Result<(), String> {
     if response.ok() {
         Ok(())
     } else {
-        Err("Failed to delete folder".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -212,10 +222,7 @@ pub async fn copy_folder(
     } else if response.status() == 409 {
         Err("CONFLICT".to_string())
     } else {
-        Err(format!(
-            "Failed to copy folder (HTTP {})",
-            response.status()
-        ))
+        Err(api::error_text(response).await)
     }
 }
 
@@ -243,7 +250,7 @@ pub async fn copy_file(
     } else if response.status() == 409 {
         Err("CONFLICT".to_string())
     } else {
-        Err(format!("Failed to copy file (HTTP {})", response.status()))
+        Err(api::error_text(response).await)
     }
 }
 
@@ -262,10 +269,7 @@ async fn update_file_req(id: &str, req: &UpdateFileRequest) -> Result<FileRespon
     } else if response.status() == 409 {
         Err("CONFLICT".to_string())
     } else {
-        Err(format!(
-            "Failed to update file (HTTP {})",
-            response.status()
-        ))
+        Err(api::error_text(response).await)
     }
 }
 
@@ -284,10 +288,7 @@ async fn update_folder_req(id: &str, req: &UpdateFolderRequest) -> Result<Folder
     } else if response.status() == 409 {
         Err("CONFLICT".to_string())
     } else {
-        Err(format!(
-            "Failed to update folder (HTTP {})",
-            response.status()
-        ))
+        Err(api::error_text(response).await)
     }
 }
 
@@ -302,7 +303,7 @@ pub async fn get_effective_strategy(id: &str) -> Result<EffectiveStrategyRespons
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err("Failed to get effective strategy".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -317,7 +318,7 @@ pub async fn get_effective_storage(id: &str) -> Result<EffectiveStorageResponse,
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err("Failed to get effective storage".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -367,6 +368,7 @@ pub async fn list_gallery(
     cursor: Option<&str>,
     limit: Option<u32>,
     folder_id: Option<&str>,
+    file_id: Option<&str>,
 ) -> Result<GalleryResponse, String> {
     let mut url = api::api_url("/gallery");
     let mut params = Vec::new();
@@ -384,6 +386,9 @@ pub async fn list_gallery(
     if let Some(fid) = folder_id {
         params.push(format!("folder_id={}", fid));
     }
+    if let Some(id) = file_id {
+        params.push(format!("file_id={id}"));
+    }
     if !params.is_empty() {
         url = format!("{}?{}", url, params.join("&"));
     }
@@ -396,7 +401,7 @@ pub async fn list_gallery(
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err("Failed to load gallery".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -412,7 +417,7 @@ pub async fn list_gallery_albums() -> Result<Vec<AlbumResponse>, String> {
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err("Failed to load albums".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -448,7 +453,7 @@ pub async fn upload_file(
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err(format!("Upload failed (HTTP {})", response.status()))
+        Err(api::error_text(response).await)
     }
 }
 
@@ -465,7 +470,7 @@ pub async fn list_trash() -> Result<Vec<TrashItemResponse>, String> {
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err("Failed to load trash".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -494,7 +499,7 @@ pub async fn restore_from_trash(id: &str, name: Option<&str>) -> Result<(), Stri
         }
         Err("CONFLICT".to_string())
     } else {
-        Err("Failed to restore item".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -507,7 +512,7 @@ pub async fn permanently_delete_trash(id: &str) -> Result<(), String> {
     if response.ok() {
         Ok(())
     } else {
-        Err("Failed to permanently delete item".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -520,7 +525,7 @@ pub async fn empty_trash() -> Result<(), String> {
     if response.ok() {
         Ok(())
     } else {
-        Err("Failed to empty trash".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -540,7 +545,7 @@ pub async fn list_versions(file_id: &str) -> Result<Vec<FileVersionResponse>, St
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err("Failed to load versions".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -556,6 +561,6 @@ pub async fn restore_version(file_id: &str, version_id: &str) -> Result<(), Stri
     if response.ok() {
         Ok(())
     } else {
-        Err("Failed to restore version".to_string())
+        Err(api::error_text(response).await)
     }
 }

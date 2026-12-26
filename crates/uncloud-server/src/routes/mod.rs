@@ -40,8 +40,8 @@ use std::sync::Arc;
 
 use crate::middleware::{
     admin_meta_middleware, admin_middleware, auth_middleware, deny_scoped_tokens,
-    oauth_scope_guard, request_meta_middleware, require_files_delete, require_files_write, require_music_feature, require_tasks_feature,
-    sigv4_middleware,
+    oauth_scope_guard, request_meta_middleware, require_files_delete, require_files_write,
+    require_music_feature, require_tasks_feature, sigv4_middleware,
 };
 use crate::AppState;
 
@@ -243,6 +243,10 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route(
             "/files/{id}",
             delete(files::delete_file).layer(middleware::from_fn(require_files_delete)),
+        )
+        .route(
+            "/files/{id}/duplicate",
+            delete(files::delete_duplicate).layer(middleware::from_fn(require_files_delete)),
         )
         .route("/files/{id}/download", get(files::download_file))
         .route(

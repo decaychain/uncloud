@@ -1,12 +1,14 @@
 use crate::components::icons::{
-    IconAlertTriangle, IconGripVertical, IconMoreVertical, IconMusic, IconPause, IconPencil,
-    IconPin, IconPinOff, IconPlay, IconTrash, IconX,
+    IconGripVertical, IconMoreVertical, IconMusic, IconPause, IconPencil, IconPin, IconPinOff,
+    IconPlay, IconTrash, IconX,
 };
-use crate::hooks::{use_drag_cleanup::use_drag_cleanup, use_player, use_playlists};
+use crate::components::load_error::LoadError;
+use crate::hooks::{
+    use_drag_cleanup::use_drag_cleanup, use_player, use_playlist::use_playlist, use_playlists,
+};
 use crate::router::Route;
 use crate::state::{PinnedPlaylistState, PlayerState, PlaylistDirtyTick};
 use dioxus::prelude::*;
-use uncloud_common::TrackResponse;
 use wasm_bindgen::JsCast;
 
 /// Milliseconds the user must hold a touch on a row before it enters drag
@@ -52,11 +54,9 @@ pub fn PlaylistView(playlist_id: String) -> Element {
     let nav = use_navigator();
     let is_pinned = pinned().0.as_deref() == Some(playlist_id.as_str());
     let pid_for_pin = playlist_id.clone();
-    let mut tracks: Signal<Vec<TrackResponse>> = use_signal(Vec::new);
-    let mut playlist_name: Signal<String> = use_signal(|| String::new());
-    let mut playlist_desc: Signal<Option<String>> = use_signal(|| None);
-    let mut loading = use_signal(|| true);
-    let mut error: Signal<Option<String>> = use_signal(|| None);
+    let playlist = use_playlist(Some(playlist_id.clone()));
+    let mut playlist_name = playlist.name;
+    let mut playlist_desc = playlist.description;
     let mut rename_open: Signal<bool> = use_signal(|| false);
     let mut delete_open: Signal<bool> = use_signal(|| false);
 
@@ -95,27 +95,25 @@ pub fn PlaylistView(playlist_id: String) -> Element {
         }
     });
 
-    let pid_for_remove = playlist_id.clone();
-    let pid_for_reorder = playlist_id.clone();
+    // Rows are dragged by index, which means another track once the list has
+    // changed elsewhere.
+    let order = use_memo(move || {
+        let tracks = playlist.tracks.read();
+        tracks.iter().map(|t| t.file.id.clone()).collect::<Vec<_>>()
+    });
+    use_effect(move || {
+        let _ = order();
+        drag_idx.set(None);
+        drop_idx.set(None);
+        dragging.set(false);
+        press_origin.set(None);
+        press_seq += 1;
+    });
+
     let pid_for_rename = playlist_id.clone();
     let pid_for_delete = playlist_id.clone();
 
-    use_effect(use_reactive!(|(playlist_id)| {
-        spawn(async move {
-            error.set(None);
-            match use_playlists::get_playlist(&playlist_id).await {
-                Ok(resp) => {
-                    playlist_name.set(resp.name);
-                    playlist_desc.set(resp.description);
-                    tracks.set(resp.tracks);
-                }
-                Err(e) => error.set(Some(e)),
-            }
-            loading.set(false);
-        });
-    }));
-
-    if loading() {
+    if (playlist.loading)() {
         return rsx! {
             div { class: "flex items-center justify-center py-20",
                 span { class: "loading loading-spinner loading-lg" }
@@ -123,17 +121,17 @@ pub fn PlaylistView(playlist_id: String) -> Element {
         };
     }
 
-    if let Some(err) = error() {
+    if let Some(err) = (playlist.load_error)() {
         return rsx! {
-            div { class: "flex flex-col items-center justify-center py-20 gap-3",
-                IconAlertTriangle { class: "w-12 h-12 text-warning".to_string() }
-                h3 { class: "text-lg font-semibold", "Error loading playlist" }
-                p { class: "text-base-content/60", "{err}" }
+            LoadError {
+                title: "Error loading playlist",
+                message: err,
+                on_retry: move |_| playlist.retry(),
             }
         };
     }
 
-    let track_list = tracks();
+    let track_list = (playlist.tracks)();
     let total_tracks = track_list.len();
     let total_duration: f64 = track_list
         .iter()
@@ -166,19 +164,7 @@ pub fn PlaylistView(playlist_id: String) -> Element {
     // Commit the reorder to the server and local state, then clear drag state.
     let mut finish_drag = move || {
         if let (Some(from), Some(to)) = (drag_idx.peek().clone(), drop_idx.peek().clone()) {
-            if from != to && from < tracks.peek().len() {
-                let mut t = tracks.write();
-                let item = t.remove(from);
-                let to_clamped = to.min(t.len());
-                t.insert(to_clamped, item);
-                let ids: Vec<String> = t.iter().map(|tr| tr.file.id.clone()).collect();
-                drop(t);
-                let pid = pid_for_reorder.clone();
-                spawn(async move {
-                    let id_refs: Vec<&str> = ids.iter().map(|s| s.as_str()).collect();
-                    let _ = use_playlists::reorder_playlist(&pid, &id_refs).await;
-                });
-            }
+            playlist.reorder(from, to);
         }
         drag_idx.set(None);
         drop_idx.set(None);
@@ -207,7 +193,7 @@ pub fn PlaylistView(playlist_id: String) -> Element {
                         p { class: "text-base-content/60 mt-1", "{desc}" }
                     }
                     p { class: "text-sm text-base-content/50 mt-1",
-                        "{total_tracks} tracks"
+                        if total_tracks == 1 { "1 track" } else { "{total_tracks} tracks" }
                         if !total_dur_str.is_empty() {
                             " \u{00B7} {total_dur_str}"
                         }
@@ -294,6 +280,12 @@ pub fn PlaylistView(playlist_id: String) -> Element {
                 }
             }
 
+            if let Some(problem) = (playlist.problem)() {
+                div { class: "alert alert-error text-sm break-words", "{problem}"
+                    button { class: "btn btn-xs", onclick: move |_| playlist.retry(), "Reload" }
+                }
+            }
+
             if track_list.is_empty() {
                 div { class: "flex flex-col items-center justify-center py-12 gap-3",
                     IconMusic { class: "w-10 h-10 text-base-content/30".to_string() }
@@ -354,7 +346,6 @@ pub fn PlaylistView(playlist_id: String) -> Element {
                                     let file_id = track.file.id.clone();
                                     let is_current = current_playing_id.as_deref() == Some(&track.file.id);
                                     let tracks_for_play = track_list.clone();
-                                    let pid_rm = pid_for_remove.clone();
 
                                     let is_drag_source = drag_idx() == Some(idx);
                                     let is_drop_target = is_dragging && drop_idx() == Some(idx) && !is_drag_source;
@@ -375,6 +366,7 @@ pub fn PlaylistView(playlist_id: String) -> Element {
 
                                     rsx! {
                                         tr {
+                                            key: "{track.file.id}",
                                             class: "{row_class} group transition-colors",
                                             "data-row-idx": "{idx}",
                                             // Any pointer pressing on the row starts a possible long-press.
@@ -382,6 +374,7 @@ pub fn PlaylistView(playlist_id: String) -> Element {
                                             // instant drag.) Buttons and the grip cell call stop_propagation
                                             // so they never reach this handler.
                                             onpointerdown: move |e: Event<PointerData>| {
+                                                if (playlist.saving)() { return; }
                                                 let pt = e.pointer_type();
                                                 if pt != "touch" && pt != "pen" {
                                                     return;
@@ -427,6 +420,7 @@ pub fn PlaylistView(playlist_id: String) -> Element {
                                                 if !drag_idx.peek().is_some() {
                                                     return;
                                                 }
+                                                if (playlist.saving)() { return; }
                                                 let pt = e.pointer_type();
                                                 if pt == "touch" || pt == "pen" {
                                                     // Touch pointer is implicitly captured to the origin row,
@@ -452,6 +446,7 @@ pub fn PlaylistView(playlist_id: String) -> Element {
                                                     // regardless of pointer type. Stop propagation so the
                                                     // row doesn't also arm its long-press timer.
                                                     e.stop_propagation();
+                                                    if (playlist.saving)() { return; }
                                                     drag_idx.set(Some(idx));
                                                     drop_idx.set(Some(idx));
                                                     dragging.set(true);
@@ -493,21 +488,13 @@ pub fn PlaylistView(playlist_id: String) -> Element {
                                             td { class: "text-right text-base-content/50 tabular-nums", "{duration}" }
                                             td { class: "text-center",
                                                 button {
-                                                    class: "btn btn-ghost btn-xs btn-circle text-error opacity-0 group-hover:opacity-100 transition-opacity",
+                                                    class: "btn btn-ghost btn-xs btn-circle text-error uc-reveal",
                                                     title: "Remove from playlist",
                                                     onpointerdown: move |e: Event<PointerData>| {
                                                         e.stop_propagation();
                                                     },
-                                                    onclick: move |_| {
-                                                        let fid = file_id.clone();
-                                                        let pid = pid_rm.clone();
-                                                        // Optimistic update — drop the row from the local
-                                                        // tracks signal so the table re-renders immediately.
-                                                        tracks.write().retain(|t| t.file.id != fid);
-                                                        spawn(async move {
-                                                            let _ = use_playlists::remove_from_playlist(&pid, &[&fid]).await;
-                                                        });
-                                                    },
+                                                    disabled: (playlist.saving)(),
+                                                    onclick: move |_| playlist.remove(file_id.clone()),
                                                     IconX { class: "w-3 h-3".to_string() }
                                                 }
                                             }
@@ -644,7 +631,9 @@ fn RenamePlaylistModal(
                         label { class: "label", span { class: "label-text", "Name" } }
                         input {
                             class: "input input-bordered w-full",
-                            autofocus: true,
+                            onmounted: move |e| async move {
+                                let _ = e.set_focus(true).await;
+                            },
                             value: "{name}",
                             oninput: move |e| name.set(e.value()),
                         }

@@ -2,22 +2,24 @@ use crate::components::file_item::FileItem;
 use crate::components::file_open_viewer::FileOpenViewer;
 use crate::components::file_properties::FilePropertiesDrawer;
 use crate::components::icons::{
-    IconAlertTriangle, IconChevronRight, IconClipboard, IconFileText, IconFolder, IconFolderOpen,
-    IconFolderPlus, IconGrid, IconList, IconTrash, IconUpload, IconX,
+    IconChevronRight, IconClipboard, IconFileText, IconFolder, IconFolderOpen, IconFolderPlus,
+    IconGrid, IconList, IconTrash, IconUpload, IconX,
 };
-use crate::components::upload::{UploadZone, FILE_INPUT_ID};
+use crate::components::load_error::LoadError;
+use crate::components::upload::{choose_files, EmptyFolder, UploadArea};
 use crate::hooks::use_file_opener::{use_file_opener, FileOpenTarget};
-use crate::hooks::use_files;
+use crate::hooks::use_uploads::Uploads;
+use crate::hooks::{use_files, use_folder_shares};
 use crate::router::Route;
 use crate::state::{HighlightTarget, ViewMode};
 use dioxus::prelude::*;
 use gloo_storage::{LocalStorage, Storage};
 use std::collections::{HashMap, HashSet};
+use uncloud_common::validation::next_free_name;
 use uncloud_common::{
     EffectiveStrategyResponse, FileResponse, FolderResponse, GalleryInclude, MusicInclude,
     ServerEvent, SyncStrategy,
 };
-use web_sys::wasm_bindgen::JsCast;
 
 // ── Selection state ───────────────────────────────────────────────────────────
 
@@ -76,10 +78,63 @@ impl Selection {
         out
     }
 
+    /// Forget items that are not in the folder any more.
+    fn keep_only(&mut self, files: &[FileResponse], folders: &[FolderResponse]) {
+        self.files.retain(|id| files.iter().any(|f| f.id == *id));
+        self.folders
+            .retain(|id| folders.iter().any(|f| f.id == *id));
+    }
+
     fn has_shared_folder(&self, folders: &[FolderResponse]) -> bool {
         folders
             .iter()
             .any(|f| self.folders.contains(&f.id) && f.shared_by.is_some())
+    }
+}
+
+/// Something the user asked to delete.
+#[derive(Clone, PartialEq)]
+struct DeleteItem {
+    id: String,
+    name: String,
+    kind: DeleteKind,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum DeleteKind {
+    File,
+    Folder,
+    /// Somebody else's folder: only the share can be given up.
+    SharedFolder,
+}
+
+impl DeleteItem {
+    fn file(file: &FileResponse) -> Self {
+        Self {
+            id: file.id.clone(),
+            name: file.name.clone(),
+            kind: DeleteKind::File,
+        }
+    }
+
+    fn folder(folder: &FolderResponse) -> Self {
+        Self {
+            id: folder.id.clone(),
+            name: folder.name.clone(),
+            kind: if folder.shared_by.is_some() {
+                DeleteKind::SharedFolder
+            } else {
+                DeleteKind::Folder
+            },
+        }
+    }
+
+    async fn delete(&self) -> Result<(), String> {
+        match self.kind {
+            DeleteKind::File => use_files::delete_file(&self.id).await,
+            DeleteKind::Folder => use_files::delete_folder(&self.id).await,
+            DeleteKind::SharedFolder => use_folder_shares::leave_folder(&self.id).await,
+        }
     }
 }
 
@@ -91,6 +146,8 @@ pub fn FileBrowser(parent_id: Option<String>) -> Element {
     let mut folders = use_signal(Vec::<FolderResponse>::new);
     let mut loading = use_signal(|| true);
     let mut error = use_signal(|| None::<String>);
+    // Whether `files` and `folders` are those of the current folder.
+    let mut has_contents = use_signal(|| false);
     let mut show_new_folder = use_signal(|| false);
     let mut show_new_file = use_signal(|| false);
     let mut refresh = use_signal(|| 0u32);
@@ -104,16 +161,9 @@ pub fn FileBrowser(parent_id: Option<String>) -> Element {
     let mut rename_target: Signal<Option<(String, bool, String)>> = use_signal(|| None);
     // (items: Vec<(id, is_folder, name)>, is_copy)
     let mut move_target: Signal<Option<(Vec<(String, bool, String)>, bool)>> = use_signal(|| None);
-    // Bulk delete confirmation: true = show modal
-    let mut bulk_delete_confirm = use_signal(|| false);
-    // Single-item delete confirmation: Some((id, is_folder, name))
-    let mut delete_target: Signal<Option<(String, bool, String)>> = use_signal(|| None);
-    // Folder settings modal target: Some((folder_id, folder_name, gallery_include, music_include))
-    let mut folder_settings_target: Signal<
-        Option<(String, String, SyncStrategy, GalleryInclude, MusicInclude)>,
-    > = use_signal(|| None);
-    // Folder share dialog target: Some((folder_id, folder_name))
-    let mut share_folder_target: Signal<Option<(String, String)>> = use_signal(|| None);
+    // Items waiting for the user to confirm their deletion
+    let mut delete_target: Signal<Option<Vec<DeleteItem>>> = use_signal(|| None);
+    let mut folder_settings_target: Signal<Option<FolderResponse>> = use_signal(|| None);
     // Share link dialog target: Some((resource_id, resource_type, resource_name))
     let mut share_link_target: Signal<Option<(String, String, String)>> = use_signal(|| None);
     // File viewer target
@@ -174,44 +224,45 @@ pub fn FileBrowser(parent_id: Option<String>) -> Element {
     if *parent_sig.peek() != parent_id {
         parent_sig.set(parent_id.clone());
         selection.write().clear();
+        has_contents.set(false);
+        error.set(None);
         loading.set(true); // show spinner on folder navigation
     }
 
+    // Finished uploads arrive as events too, but those may lag or be cut off.
+    let uploads = use_context::<Signal<Uploads>>();
+    let finished_uploads = use_memo(move || uploads.read().finished);
+
     let mut highlight = use_context::<Signal<HighlightTarget>>();
+
+    // Requests can overtake each other. Showing an answer rules out the ones
+    // asked for before it.
+    let mut last_request = use_signal(|| 0u32);
+    let mut last_shown = use_signal(|| 0u32);
 
     use_effect(move || {
         let _ = refresh();
+        let _ = finished_uploads();
         let parent = parent_sig();
-        // Only show the loading spinner for initial load and folder navigation.
-        // SSE-triggered refreshes (refresh signal incremented while loading=false)
-        // run silently so that open modals are not unmounted mid-operation.
-        let show_spinner = *loading.peek();
+        let request = *last_request.peek() + 1;
+        last_request.set(request);
         spawn(async move {
-            error.set(None);
-            match use_files::list_contents(parent.as_deref()).await {
+            let result = use_files::list_contents(parent.as_deref()).await;
+            if *parent_sig.peek() != parent || request < *last_shown.peek() {
+                return;
+            }
+            last_shown.set(request);
+            match result {
                 Ok((f, d)) => {
-                    // Guard against stale responses: if the user has navigated to
-                    // a different folder while this fetch was in flight, discard
-                    // the result. Without this, slow fetches for the previous
-                    // parent can overwrite the newer folder's contents and flicker.
-                    if *parent_sig.peek() == parent {
-                        files.set(f);
-                        folders.set(d);
-                    } else {
-                        return;
-                    }
+                    selection.write().keep_only(&f, &d);
+                    files.set(f);
+                    folders.set(d);
+                    has_contents.set(true);
+                    error.set(None);
                 }
-                Err(e) => {
-                    if *parent_sig.peek() == parent {
-                        error.set(Some(e));
-                    } else {
-                        return;
-                    }
-                }
+                Err(e) => error.set(Some(e)),
             }
-            if show_spinner {
-                loading.set(false);
-            }
+            loading.set(false);
         });
     });
 
@@ -251,20 +302,132 @@ pub fn FileBrowser(parent_id: Option<String>) -> Element {
         };
     }
 
-    if let Some(err) = error() {
+    let mut retry = move || {
+        if !has_contents() {
+            loading.set(true);
+        }
+        let next = *refresh.peek() + 1;
+        refresh.set(next);
+    };
+
+    if let Some(err) = error().filter(|_| !has_contents()) {
         return rsx! {
-            div { class: "flex flex-col items-center justify-center py-20 gap-3",
-                IconAlertTriangle { class: "w-12 h-12 text-warning".to_string() }
-                h3 { class: "text-lg font-semibold", "Error loading files" }
-                p { class: "text-base-content/60", "{err}" }
-            }
+            LoadError { title: "Error loading files", message: err, on_retry: move |_| retry() }
         };
     }
 
     let is_empty = files().is_empty() && folders().is_empty();
     let sel_count = selection().total();
 
+    // Mapped rather than looped over below: a block inside `for` hides the key,
+    // and any change to the list would rebuild the items and close an open menu.
+    let folder_item = move |folder: FolderResponse, view_mode: ViewMode| {
+        let (for_delete, for_rename, for_move, for_copy, for_settings, for_link) = (
+            folder.clone(),
+            folder.clone(),
+            folder.clone(),
+            folder.clone(),
+            folder.clone(),
+            folder.clone(),
+        );
+        let id_toggle = folder.id.clone();
+        rsx! {
+            FileItem {
+                key: "{folder.id}",
+                id: folder.id.clone(),
+                name: folder.name.clone(),
+                is_folder: true,
+                size: None,
+                mime_type: None,
+                view_mode,
+                selected: selection().contains_folder(&folder.id),
+                thumbnail_ver: 0,
+                shared_by: folder.shared_by.clone(),
+                shared_with_count: folder.shared_with_count,
+                on_delete_request: move |_| delete_target.set(Some(vec![DeleteItem::folder(&for_delete)])),
+                on_toggle_select: move |_| selection.write().toggle_folder(id_toggle.clone()),
+                on_rename_request: move |_| rename_target.set(Some((for_rename.id.clone(), true, for_rename.name.clone()))),
+                on_move_request: move |_| move_target.set(Some((vec![(for_move.id.clone(), true, for_move.name.clone())], false))),
+                on_copy_request: move |_| move_target.set(Some((vec![(for_copy.id.clone(), true, for_copy.name.clone())], true))),
+                on_open_request: move |_| {},
+                on_edit_request: move |_| {},
+                on_version_history_request: move |_| {},
+                on_folder_settings_request: move |_| folder_settings_target.set(Some(for_settings.clone())),
+                on_share_link_request: move |_| {
+                    share_link_target.set(Some((for_link.id.clone(), "folder".to_string(), for_link.name.clone())));
+                },
+            }
+        }
+    };
+
+    let file_item = move |file: FileResponse, view_mode: ViewMode| {
+        let (
+            for_delete,
+            for_rename,
+            for_move,
+            for_copy,
+            for_open,
+            for_edit,
+            for_versions,
+            for_link,
+        ) = (
+            file.clone(),
+            file.clone(),
+            file.clone(),
+            file.clone(),
+            file.clone(),
+            file.clone(),
+            file.clone(),
+            file.clone(),
+        );
+        let id_toggle = file.id.clone();
+        let id_properties = file.id.clone();
+        let mut open_file = open_file.clone();
+        rsx! {
+            FileItem {
+                key: "{file.id}",
+                id: file.id.clone(),
+                name: file.name.clone(),
+                is_folder: false,
+                size: Some(file.size_bytes),
+                mime_type: Some(file.mime_type.clone()),
+                view_mode,
+                selected: selection().contains_file(&file.id),
+                thumbnail_ver: *thumb_vers.read().get(&file.id).unwrap_or(&0),
+                on_delete_request: move |_| delete_target.set(Some(vec![DeleteItem::file(&for_delete)])),
+                on_toggle_select: move |_| selection.write().toggle_file(id_toggle.clone()),
+                on_rename_request: move |_| rename_target.set(Some((for_rename.id.clone(), false, for_rename.name.clone()))),
+                on_move_request: move |_| move_target.set(Some((vec![(for_move.id.clone(), false, for_move.name.clone())], false))),
+                on_copy_request: move |_| move_target.set(Some((vec![(for_copy.id.clone(), false, for_copy.name.clone())], true))),
+                on_properties_request: move |_| file_properties_target.set(Some(id_properties.clone())),
+                on_open_request: move |_| {
+                    let images: Vec<FileResponse> = files()
+                        .into_iter()
+                        .filter(|f| f.mime_type.starts_with("image/"))
+                        .collect();
+                    open_file(for_open.clone(), images);
+                },
+                on_edit_request: move |_| viewer_target.set(Some(FileOpenTarget::TextEdit(for_edit.clone()))),
+                on_version_history_request: move |_| {
+                    version_history_target.set(Some((for_versions.id.clone(), for_versions.name.clone())));
+                },
+                on_folder_settings_request: move |_| {},
+                on_share_link_request: move |_| {
+                    share_link_target.set(Some((for_link.id.clone(), "file".to_string(), for_link.name.clone())));
+                },
+            }
+        }
+    };
+
     rsx! {
+        UploadArea { parent_id: parent_id.clone(),
+        if let Some(err) = error() {
+            div { class: "alert alert-warning text-sm mb-3 py-2",
+                span { class: "flex-1 break-words", "This list may be out of date. {err}" }
+                button { class: "btn btn-ghost btn-xs", onclick: move |_| retry(), "Retry" }
+            }
+        }
+
         // ── Selection toolbar (shown when items are selected) ──────────────────
         if sel_count > 0 {
             div { class: "flex items-center gap-2 mb-3 px-3 py-2 bg-primary/10 rounded-box border border-primary/20",
@@ -296,7 +459,23 @@ pub fn FileBrowser(parent_id: Option<String>) -> Element {
                 button {
                     class: "btn btn-sm btn-ghost gap-1 text-error",
                     title: "Delete selected",
-                    onclick: move |_| bulk_delete_confirm.set(true),
+                    onclick: move |_| {
+                        let selected = selection();
+                        let mut items: Vec<DeleteItem> = files()
+                            .iter()
+                            .filter(|f| selected.contains_file(&f.id))
+                            .map(DeleteItem::file)
+                            .collect();
+                        items.extend(
+                            folders()
+                                .iter()
+                                .filter(|f| selected.contains_folder(&f.id))
+                                .map(DeleteItem::folder),
+                        );
+                        if !items.is_empty() {
+                            delete_target.set(Some(items));
+                        }
+                    },
                     IconTrash {}
                     span { class: "hidden sm:inline", "Delete" }
                 }
@@ -342,15 +521,7 @@ pub fn FileBrowser(parent_id: Option<String>) -> Element {
             }
             button {
                 class: "btn btn-sm btn-ghost gap-1 shrink-0",
-                onclick: move |_| {
-                    if let Some(input) = web_sys::window()
-                        .and_then(|w| w.document())
-                        .and_then(|d| d.get_element_by_id(FILE_INPUT_ID))
-                        .and_then(|e| e.dyn_into::<web_sys::HtmlInputElement>().ok())
-                    {
-                        input.click();
-                    }
-                },
+                onclick: move |_| choose_files(),
                 IconUpload {}
                 span { class: "hidden sm:inline", "Upload" }
             }
@@ -368,122 +539,14 @@ pub fn FileBrowser(parent_id: Option<String>) -> Element {
             }
         }
 
-        UploadZone {
-            parent_id: parent_id.clone(),
-            on_complete: move |_| refresh.set(refresh() + 1),
-            show_zone: is_empty,
-        }
-
-        if !is_empty && view_mode() == ViewMode::Grid {
+        if is_empty {
+            EmptyFolder {}
+        } else if view_mode() == ViewMode::Grid {
             div { class: "grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3 mt-6",
-                for folder in folders() {
-                    {
-                        let (id_t, id_r, name_r, id_m, name_m, id_c, name_c, id_d, name_d, id_fs, name_fs, id_sh, name_sh, id_sl, name_sl) = (
-                            folder.id.clone(), folder.id.clone(), folder.name.clone(),
-                            folder.id.clone(), folder.name.clone(),
-                            folder.id.clone(), folder.name.clone(),
-                            folder.id.clone(), folder.name.clone(),
-                            folder.id.clone(), folder.name.clone(),
-                            folder.id.clone(), folder.name.clone(),
-                            folder.id.clone(), folder.name.clone(),
-                        );
-                        let ss = folder.sync_strategy;
-                        let gi = folder.gallery_include;
-                        let mi = folder.music_include;
-                        let shared_by = folder.shared_by.clone();
-                        let swc = folder.shared_with_count;
-                        rsx! {
-                            FileItem {
-                                key: "{folder.id}",
-                                id: folder.id.clone(),
-                                name: folder.name.clone(),
-                                is_folder: true,
-                                size: None,
-                                mime_type: None,
-                                view_mode: ViewMode::Grid,
-                                selected: selection().contains_folder(&folder.id),
-                                thumbnail_ver: 0,
-                                shared_by,
-                                shared_with_count: swc,
-                                on_delete_request: move |_| delete_target.set(Some((id_d.clone(), true, name_d.clone()))),
-                                on_toggle_select: move |_| selection.write().toggle_folder(id_t.clone()),
-                                on_rename_request: move |_| rename_target.set(Some((id_r.clone(), true, name_r.clone()))),
-                                on_move_request: move |_| move_target.set(Some((vec![(id_m.clone(), true, name_m.clone())], false))),
-                                on_copy_request: move |_| move_target.set(Some((vec![(id_c.clone(), true, name_c.clone())], true))),
-                                on_open_request: move |_| {},
-                                on_edit_request: move |_| {},
-                                on_version_history_request: move |_| {},
-                                on_folder_settings_request: move |_| {
-                                    folder_settings_target.set(Some((id_fs.clone(), name_fs.clone(), ss, gi, mi)));
-                                },
-                                on_share_folder_request: move |_| {
-                                    share_folder_target.set(Some((id_sh.clone(), name_sh.clone())));
-                                },
-                                on_share_link_request: move |_| {
-                                    share_link_target.set(Some((id_sl.clone(), "folder".to_string(), name_sl.clone())));
-                                },
-                            }
-                        }
-                    }
-                }
-                for file in files() {
-                    {
-                        let (id_t, id_r, name_r, id_m, name_m, id_c, name_c, id_d, name_d, id_v, name_v, id_sl, name_sl, id_p) = (
-                            file.id.clone(), file.id.clone(), file.name.clone(),
-                            file.id.clone(), file.name.clone(),
-                            file.id.clone(), file.name.clone(),
-                            file.id.clone(), file.name.clone(),
-                            file.id.clone(), file.name.clone(),
-                            file.id.clone(), file.name.clone(),
-                            file.id.clone(),
-                        );
-                        let file_for_open = file.clone();
-                        let file_for_edit = file.clone();
-                        rsx! {
-                            FileItem {
-                                key: "{file.id}",
-                                id: file.id.clone(),
-                                name: file.name.clone(),
-                                is_folder: false,
-                                size: Some(file.size_bytes),
-                                mime_type: Some(file.mime_type.clone()),
-                                view_mode: ViewMode::Grid,
-                                selected: selection().contains_file(&file.id),
-                                thumbnail_ver: *thumb_vers.read().get(&file.id).unwrap_or(&0),
-                                on_delete_request: move |_| delete_target.set(Some((id_d.clone(), false, name_d.clone()))),
-                                on_toggle_select: move |_| selection.write().toggle_file(id_t.clone()),
-                                on_rename_request: move |_| rename_target.set(Some((id_r.clone(), false, name_r.clone()))),
-                                on_move_request: move |_| move_target.set(Some((vec![(id_m.clone(), false, name_m.clone())], false))),
-                                on_copy_request: move |_| move_target.set(Some((vec![(id_c.clone(), false, name_c.clone())], true))),
-                                on_properties_request: move |_| file_properties_target.set(Some(id_p.clone())),
-                                on_open_request: {
-                                    let f = file_for_open.clone();
-                                    let mut open_file = open_file.clone();
-                                    move |_| {
-                                        let images: Vec<FileResponse> = files()
-                                            .into_iter()
-                                            .filter(|fi| fi.mime_type.starts_with("image/"))
-                                            .collect();
-                                        open_file(f.clone(), images);
-                                    }
-                                },
-                                on_edit_request: {
-                                    let f = file_for_edit.clone();
-                                    move |_| {
-                                        viewer_target.set(Some(FileOpenTarget::TextEdit(f.clone())));
-                                    }
-                                },
-                                on_version_history_request: move |_| version_history_target.set(Some((id_v.clone(), name_v.clone()))),
-                                on_folder_settings_request: move |_| {},
-                                on_share_link_request: move |_| {
-                                    share_link_target.set(Some((id_sl.clone(), "file".to_string(), name_sl.clone())));
-                                },
-                            }
-                        }
-                    }
-                }
+                {folders().into_iter().map(move |folder| folder_item(folder, ViewMode::Grid))}
+                {files().into_iter().map(move |file| file_item(file, ViewMode::Grid))}
             }
-        } else if !is_empty {
+        } else {
             div { class: "overflow-hidden rounded-box border border-base-300 mt-6",
                 table { class: "table table-sm w-full",
                     thead {
@@ -497,115 +560,12 @@ pub fn FileBrowser(parent_id: Option<String>) -> Element {
                         }
                     }
                     tbody {
-                        for folder in folders() {
-                            {
-                                let (id_t, id_r, name_r, id_m, name_m, id_c, name_c, id_d, name_d, id_fs, name_fs, id_sh, name_sh, id_sl, name_sl) = (
-                                    folder.id.clone(), folder.id.clone(), folder.name.clone(),
-                                    folder.id.clone(), folder.name.clone(),
-                                    folder.id.clone(), folder.name.clone(),
-                                    folder.id.clone(), folder.name.clone(),
-                                    folder.id.clone(), folder.name.clone(),
-                                    folder.id.clone(), folder.name.clone(),
-                                    folder.id.clone(), folder.name.clone(),
-                                );
-                                let ss = folder.sync_strategy;
-                                let gi = folder.gallery_include;
-                                let mi = folder.music_include;
-                                let shared_by = folder.shared_by.clone();
-                                let swc = folder.shared_with_count;
-                                rsx! {
-                                    FileItem {
-                                        key: "{folder.id}",
-                                        id: folder.id.clone(),
-                                        name: folder.name.clone(),
-                                        is_folder: true,
-                                        size: None,
-                                        mime_type: None,
-                                        view_mode: ViewMode::List,
-                                        selected: selection().contains_folder(&folder.id),
-                                        thumbnail_ver: 0,
-                                        shared_by,
-                                        shared_with_count: swc,
-                                        on_delete_request: move |_| delete_target.set(Some((id_d.clone(), true, name_d.clone()))),
-                                        on_toggle_select: move |_| selection.write().toggle_folder(id_t.clone()),
-                                        on_rename_request: move |_| rename_target.set(Some((id_r.clone(), true, name_r.clone()))),
-                                        on_move_request: move |_| move_target.set(Some((vec![(id_m.clone(), true, name_m.clone())], false))),
-                                        on_copy_request: move |_| move_target.set(Some((vec![(id_c.clone(), true, name_c.clone())], true))),
-                                        on_open_request: move |_| {},
-                                        on_edit_request: move |_| {},
-                                        on_version_history_request: move |_| {},
-                                        on_folder_settings_request: move |_| {
-                                            folder_settings_target.set(Some((id_fs.clone(), name_fs.clone(), ss, gi, mi)));
-                                        },
-                                        on_share_folder_request: move |_| {
-                                            share_folder_target.set(Some((id_sh.clone(), name_sh.clone())));
-                                        },
-                                        on_share_link_request: move |_| {
-                                            share_link_target.set(Some((id_sl.clone(), "folder".to_string(), name_sl.clone())));
-                                        },
-                                    }
-                                }
-                            }
-                        }
-                        for file in files() {
-                            {
-                                let (id_t, id_r, name_r, id_m, name_m, id_c, name_c, id_d, name_d, id_v, name_v, id_sl, name_sl, id_p) = (
-                                    file.id.clone(), file.id.clone(), file.name.clone(),
-                                    file.id.clone(), file.name.clone(),
-                                    file.id.clone(), file.name.clone(),
-                                    file.id.clone(), file.name.clone(),
-                                    file.id.clone(), file.name.clone(),
-                                    file.id.clone(), file.name.clone(),
-                                    file.id.clone(),
-                                );
-                                let file_for_open = file.clone();
-                                let file_for_edit = file.clone();
-                                rsx! {
-                                    FileItem {
-                                        key: "{file.id}",
-                                        id: file.id.clone(),
-                                        name: file.name.clone(),
-                                        is_folder: false,
-                                        size: Some(file.size_bytes),
-                                        mime_type: Some(file.mime_type.clone()),
-                                        view_mode: ViewMode::List,
-                                        selected: selection().contains_file(&file.id),
-                                        thumbnail_ver: *thumb_vers.read().get(&file.id).unwrap_or(&0),
-                                        on_delete_request: move |_| delete_target.set(Some((id_d.clone(), false, name_d.clone()))),
-                                        on_toggle_select: move |_| selection.write().toggle_file(id_t.clone()),
-                                        on_rename_request: move |_| rename_target.set(Some((id_r.clone(), false, name_r.clone()))),
-                                        on_move_request: move |_| move_target.set(Some((vec![(id_m.clone(), false, name_m.clone())], false))),
-                                        on_copy_request: move |_| move_target.set(Some((vec![(id_c.clone(), false, name_c.clone())], true))),
-                                        on_properties_request: move |_| file_properties_target.set(Some(id_p.clone())),
-                                        on_open_request: {
-                                            let f = file_for_open.clone();
-                                            let mut open_file = open_file.clone();
-                                            move |_| {
-                                                let images: Vec<FileResponse> = files()
-                                                    .into_iter()
-                                                    .filter(|fi| fi.mime_type.starts_with("image/"))
-                                                    .collect();
-                                                open_file(f.clone(), images);
-                                            }
-                                        },
-                                        on_edit_request: {
-                                            let f = file_for_edit.clone();
-                                            move |_| {
-                                                viewer_target.set(Some(FileOpenTarget::TextEdit(f.clone())));
-                                            }
-                                        },
-                                        on_version_history_request: move |_| version_history_target.set(Some((id_v.clone(), name_v.clone()))),
-                                        on_folder_settings_request: move |_| {},
-                                        on_share_link_request: move |_| {
-                                            share_link_target.set(Some((id_sl.clone(), "file".to_string(), name_sl.clone())));
-                                        },
-                                    }
-                                }
-                            }
-                        }
+                        {folders().into_iter().map(move |folder| folder_item(folder, ViewMode::List))}
+                        {files().into_iter().map(move |file| file_item(file, ViewMode::List))}
                     }
                 }
             }
+        }
         }
 
         if show_new_folder() {
@@ -631,11 +591,9 @@ pub fn FileBrowser(parent_id: Option<String>) -> Element {
             }
         }
 
-        if let Some((id, is_folder, name)) = delete_target() {
+        if let Some(items) = delete_target() {
             DeleteConfirmModal {
-                id,
-                is_folder,
-                name,
+                items,
                 on_cancel: move |_| delete_target.set(None),
                 on_deleted: move |_| {
                     delete_target.set(None);
@@ -670,13 +628,14 @@ pub fn FileBrowser(parent_id: Option<String>) -> Element {
             }
         }
 
-        if let Some((folder_id, folder_name, sync_strategy, gallery_include, music_include)) = folder_settings_target() {
+        if let Some(folder) = folder_settings_target() {
             FolderSettingsDrawer {
-                folder_id,
-                folder_name,
-                sync_strategy,
-                gallery_include,
-                music_include,
+                folder_id: folder.id,
+                folder_name: folder.name,
+                sync_strategy: folder.sync_strategy,
+                gallery_include: folder.gallery_include,
+                music_include: folder.music_include,
+                shared_by: folder.shared_by,
                 on_close: move |_| folder_settings_target.set(None),
                 on_saved: move |_| {
                     folder_settings_target.set(None);
@@ -714,55 +673,6 @@ pub fn FileBrowser(parent_id: Option<String>) -> Element {
             }
         }
 
-        if bulk_delete_confirm() {
-            {
-                let has_folders = !selection().folders.is_empty();
-                let count = sel_count;
-                let item_label = if count == 1 { "item" } else { "items" };
-                rsx! {
-                    div { class: "modal modal-open",
-                        div { class: "modal-box max-w-sm",
-                            h3 { class: "font-bold text-lg mb-2",
-                                "Delete {count} {item_label}?"
-                            }
-                            if has_folders {
-                                p { class: "text-sm text-base-content/70 mb-4",
-                                    "Folders and all their contents will be permanently deleted."
-                                }
-                            }
-                            div { class: "modal-action",
-                                button {
-                                    class: "btn btn-ghost",
-                                    onclick: move |_| bulk_delete_confirm.set(false),
-                                    "Cancel"
-                                }
-                                button {
-                                    class: "btn btn-error",
-                                    onclick: move |_| {
-                                        bulk_delete_confirm.set(false);
-                                        let sel = selection();
-                                        let file_ids: Vec<String> = sel.files.iter().cloned().collect();
-                                        let folder_ids: Vec<String> = sel.folders.iter().cloned().collect();
-                                        selection.write().clear();
-                                        spawn(async move {
-                                            for id in &file_ids {
-                                                let _ = use_files::delete_file(id).await;
-                                            }
-                                            for id in &folder_ids {
-                                                let _ = use_files::delete_folder(id).await;
-                                            }
-                                            refresh.set(refresh() + 1);
-                                        });
-                                    },
-                                    "Delete"
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
         FileOpenViewer { target: viewer_target }
     }
 }
@@ -771,47 +681,91 @@ pub fn FileBrowser(parent_id: Option<String>) -> Element {
 
 #[component]
 fn DeleteConfirmModal(
-    id: String,
-    is_folder: bool,
-    name: String,
+    items: Vec<DeleteItem>,
     on_cancel: EventHandler<()>,
+    /// Called when at least one item is gone and none is left to report.
     on_deleted: EventHandler<()>,
 ) -> Element {
     let mut deleting = use_signal(|| false);
+    // Items that could not be deleted, with the reason
+    let mut failed: Signal<Vec<(DeleteItem, String)>> = use_signal(Vec::new);
+    let mut any_deleted = use_signal(|| false);
+
+    let only_shared = items.iter().all(|i| i.kind == DeleteKind::SharedFolder);
+    let some_shared = items.iter().any(|i| i.kind == DeleteKind::SharedFolder);
+    let action = if only_shared { "Leave" } else { "Delete" };
+    let subject = match items.as_slice() {
+        [item] => format!("\"{}\"", item.name),
+        _ => format!("{} items", items.len()),
+    };
+    let text = if only_shared {
+        "You will no longer see what is in there. The owner keeps everything."
+    } else if some_shared {
+        "Your items move to the trash. Folders shared with you are only removed from your files; their owners keep everything."
+    } else if items.iter().any(|i| i.kind == DeleteKind::Folder) {
+        "Folders move to the trash with everything in them."
+    } else if items.len() == 1 {
+        "It moves to the trash."
+    } else {
+        "They move to the trash."
+    };
+
+    let close = move || {
+        if any_deleted() {
+            on_deleted.call(());
+        } else {
+            on_cancel.call(());
+        }
+    };
 
     rsx! {
         div { class: "modal modal-open",
             div { class: "modal-box max-w-sm",
-                h3 { class: "font-bold text-lg mb-2", "Delete \"{name}\"?" }
-                if is_folder {
-                    p { class: "text-sm text-base-content/70 mb-4",
-                        "This folder and all its contents will be permanently deleted."
+                h3 { class: "font-bold text-lg mb-2 break-words", "{action} {subject}?" }
+                if failed().is_empty() {
+                    p { class: "text-sm text-base-content/70 mb-4", "{text}" }
+                } else {
+                    div { class: "alert alert-error text-sm block",
+                        for (item, reason) in failed() {
+                            p { class: "break-words", "{item.name}: {reason}" }
+                        }
                     }
                 }
                 div { class: "modal-action",
                     button {
                         class: "btn btn-ghost",
                         disabled: deleting(),
-                        onclick: move |_| on_cancel.call(()),
-                        "Cancel"
+                        onclick: move |_| close(),
+                        if failed().is_empty() { "Cancel" } else { "Close" }
                     }
                     button {
                         class: "btn btn-error",
                         disabled: deleting(),
                         onclick: move |_| {
                             deleting.set(true);
-                            let id = id.clone();
+                            let pending = if failed.peek().is_empty() {
+                                items.clone()
+                            } else {
+                                failed.peek().iter().map(|(item, _)| item.clone()).collect()
+                            };
                             spawn(async move {
-                                if is_folder {
-                                    let _ = use_files::delete_folder(&id).await;
-                                } else {
-                                    let _ = use_files::delete_file(&id).await;
+                                let mut errors = Vec::new();
+                                for item in pending {
+                                    match item.delete().await {
+                                        Ok(()) => any_deleted.set(true),
+                                        Err(e) => errors.push((item, e)),
+                                    }
                                 }
-                                on_deleted.call(());
+                                deleting.set(false);
+                                if errors.is_empty() {
+                                    on_deleted.call(());
+                                } else {
+                                    failed.set(errors);
+                                }
                             });
                         },
                         if deleting() { span { class: "loading loading-spinner loading-sm" } }
-                        "Delete"
+                        if failed().is_empty() { "{action}" } else { "Try again" }
                     }
                 }
             }
@@ -860,6 +814,13 @@ fn Breadcrumb(folder_id: String) -> Element {
             }
         }
     }
+}
+
+/// `autofocus` only works for the first such field of a page.
+fn focus_input(e: Event<MountedData>) {
+    spawn(async move {
+        let _ = e.data().set_focus(true).await;
+    });
 }
 
 // ── New Folder Modal ──────────────────────────────────────────────────────────
@@ -921,7 +882,7 @@ fn NewFolderModal(
                         input {
                             class: "input input-bordered w-full",
                             placeholder: "Folder name",
-                            autofocus: true,
+                            onmounted: focus_input,
                             value: "{name}",
                             oninput: move |e| name.set(e.value()),
                         }
@@ -1024,7 +985,7 @@ fn NewFileModal(
                 if resp.ok() {
                     resp.json::<FileResponse>().await.map_err(|e| e.to_string())
                 } else {
-                    Err(format!("Failed to create file (HTTP {})", resp.status()))
+                    Err(crate::hooks::api::error_text(resp).await)
                 }
             }
             .await;
@@ -1049,7 +1010,7 @@ fn NewFileModal(
                         input {
                             class: "input input-bordered w-full",
                             placeholder: "File name",
-                            autofocus: true,
+                            onmounted: focus_input,
                             value: "{name}",
                             oninput: move |e| name.set(e.value()),
                         }
@@ -1114,6 +1075,12 @@ fn RenameModal(
             };
             match result {
                 Ok(_) => on_renamed.call(()),
+                Err(e) if e == "CONFLICT" => {
+                    error.set(Some(
+                        "Something with this name already exists here.".to_string(),
+                    ));
+                    saving.set(false);
+                }
                 Err(e) => {
                     error.set(Some(e));
                     saving.set(false);
@@ -1131,7 +1098,7 @@ fn RenameModal(
                     div { class: "form-control",
                         input {
                             class: "input input-bordered w-full",
-                            autofocus: true,
+                            onmounted: focus_input,
                             value: "{name}",
                             oninput: move |e| name.set(e.value()),
                         }
@@ -1166,23 +1133,6 @@ fn RenameModal(
 
 // ── Move / Copy Dialog ────────────────────────────────────────────────────────
 
-/// Generate a conflict-resolution name: "foo.txt" → "foo (1).txt", "foo (1).txt" → "foo (2).txt".
-fn suggest_name(name: &str) -> String {
-    let (base, ext) = match name.rfind('.') {
-        Some(dot) => (&name[..dot], &name[dot..]),
-        None => (name, ""),
-    };
-    if let Some(open) = base.rfind(" (") {
-        let inner = &base[open + 2..];
-        if inner.ends_with(')') {
-            if let Ok(n) = inner[..inner.len() - 1].parse::<u32>() {
-                return format!("{} ({}){}", &base[..open], n + 1, ext);
-            }
-        }
-    }
-    format!("{} (1){}", base, ext)
-}
-
 #[component]
 fn MoveDialog(
     /// Items being moved/copied: (id, is_folder, name).
@@ -1202,7 +1152,9 @@ fn MoveDialog(
     let mut picker_parent: Signal<Option<String>> = use_signal(|| None);
     let mut picker_folders: Signal<Vec<FolderResponse>> = use_signal(Vec::new);
     let mut picker_breadcrumb: Signal<Vec<FolderResponse>> = use_signal(Vec::new);
-    let mut picker_loading = use_signal(|| false);
+    let mut picker_loading = use_signal(|| true);
+    let mut picker_error = use_signal(|| None::<String>);
+    let mut picker_retry = use_signal(|| 0u32);
     let mut working = use_signal(|| false);
     let mut op_error: Signal<Option<String>> = use_signal(|| None);
 
@@ -1213,19 +1165,30 @@ fn MoveDialog(
     let mut conflict_new_name: Signal<String> = use_signal(String::new);
 
     use_effect(move || {
+        let _ = picker_retry();
         let parent = picker_parent();
+        picker_error.set(None);
+        picker_loading.set(true);
+        op_error.set(None);
         spawn(async move {
-            picker_loading.set(true);
-            if let Ok(flds) = use_files::list_folders(parent.as_deref()).await {
-                picker_folders.set(flds);
+            let folders = use_files::list_folders(parent.as_deref()).await;
+            let crumbs = match &parent {
+                Some(pid) => use_files::get_breadcrumb(pid).await,
+                None => Ok(Vec::new()),
+            };
+            if *picker_parent.peek() != parent {
+                return;
             }
-            match &parent {
-                Some(pid) => {
-                    if let Ok(crumbs) = use_files::get_breadcrumb(pid).await {
-                        picker_breadcrumb.set(crumbs);
-                    }
+            match folders.and_then(|folders| Ok((folders, crumbs?))) {
+                Ok((folders, crumbs)) => {
+                    picker_folders.set(folders);
+                    picker_breadcrumb.set(crumbs);
                 }
-                None => picker_breadcrumb.set(Vec::new()),
+                Err(e) => {
+                    picker_folders.set(Vec::new());
+                    picker_breadcrumb.set(Vec::new());
+                    picker_error.set(Some(e));
+                }
             }
             picker_loading.set(false);
         });
@@ -1241,6 +1204,77 @@ fn MoveDialog(
 
     let in_conflict = conflict().is_some();
 
+    // The items still to come go to the same place, also after a conflict.
+    let mut open_folder = move |id: Option<String>| {
+        if !working() {
+            picker_parent.set(id);
+        }
+    };
+
+    let mut start = move || {
+        if working() || picker_loading() || picker_error().is_some() {
+            return;
+        }
+        // If we're resolving a conflict, update the queued name first.
+        if conflict().is_some() {
+            let new_name = conflict_new_name().trim().to_string();
+            if new_name.is_empty() {
+                return;
+            }
+            if let Some(first) = queue.write().first_mut() {
+                first.2 = new_name;
+            }
+            conflict.set(None);
+        }
+        op_error.set(None);
+        let dest = picker_parent();
+        working.set(true);
+        spawn(async move {
+            loop {
+                let q = queue().clone();
+                if q.is_empty() {
+                    working.set(false);
+                    on_success.call(());
+                    return;
+                }
+                let (ref id, is_folder, ref name) = q[0];
+                let result: Result<(), String> = if is_copy && is_folder {
+                    use_files::copy_folder(id, dest.as_deref(), Some(name))
+                        .await
+                        .map(|_| ())
+                } else if is_copy {
+                    use_files::copy_file(id, dest.as_deref(), Some(name))
+                        .await
+                        .map(|_| ())
+                } else if is_folder {
+                    use_files::move_folder(id, dest.as_deref(), Some(name))
+                        .await
+                        .map(|_| ())
+                } else {
+                    use_files::move_file(id, dest.as_deref(), Some(name))
+                        .await
+                        .map(|_| ())
+                };
+                match result {
+                    Ok(()) => {
+                        queue.write().remove(0);
+                    }
+                    Err(e) if e == "CONFLICT" => {
+                        conflict_new_name.set(next_free_name(name, is_folder));
+                        conflict.set(Some((id.clone(), is_folder)));
+                        working.set(false);
+                        return;
+                    }
+                    Err(e) => {
+                        op_error.set(Some(e));
+                        working.set(false);
+                        return;
+                    }
+                }
+            }
+        });
+    };
+
     rsx! {
         div { class: "modal modal-open",
             div { class: "modal-box max-w-md",
@@ -1253,7 +1287,7 @@ fn MoveDialog(
                             li {
                                 a {
                                     class: "cursor-pointer",
-                                    onclick: move |_| picker_parent.set(None),
+                                    onclick: move |_| open_folder(None),
                                     "Files"
                                 }
                             }
@@ -1263,7 +1297,7 @@ fn MoveDialog(
                                         class: "cursor-pointer",
                                         onclick: {
                                             let id = folder.id.clone();
-                                            move |_| picker_parent.set(Some(id.clone()))
+                                            move |_| open_folder(Some(id.clone()))
                                         },
                                         "{folder.name}"
                                     }
@@ -1277,6 +1311,11 @@ fn MoveDialog(
                             div { class: "flex justify-center items-center h-28",
                                 span { class: "loading loading-spinner loading-md" }
                             }
+                        } else if let Some(message) = picker_error() {
+                            div { class: "alert alert-error",
+                                span { "{message}" }
+                                button { class: "btn btn-sm", onclick: move |_| picker_retry += 1, "Retry" }
+                            }
                         } else if visible_folders.is_empty() {
                             div { class: "flex justify-center items-center h-28 text-base-content/40 text-sm",
                                 "No subfolders here"
@@ -1288,7 +1327,7 @@ fn MoveDialog(
                                         a {
                                             onclick: {
                                                 let id = folder.id.clone();
-                                                move |_| picker_parent.set(Some(id.clone()))
+                                                move |_| open_folder(Some(id.clone()))
                                             },
                                             IconFolder {}
                                             span { "{folder.name}" }
@@ -1312,8 +1351,13 @@ fn MoveDialog(
                     div { class: "form-control",
                         input {
                             class: "input input-bordered w-full",
-                            autofocus: true,
+                            onmounted: focus_input,
                             value: "{conflict_new_name}",
+                            onkeydown: move |e| {
+                                if e.key() == Key::Enter {
+                                    start();
+                                }
+                            },
                             oninput: move |e| conflict_new_name.set(e.value()),
                         }
                     }
@@ -1333,59 +1377,9 @@ fn MoveDialog(
                     }
                     button {
                         class: "btn btn-primary",
-                        disabled: working() || (in_conflict && conflict_new_name().trim().is_empty()),
-                        onclick: move |_| {
-                            // If we're resolving a conflict, update the queued name first.
-                            if conflict().is_some() {
-                                let new_name = conflict_new_name().trim().to_string();
-                                if new_name.is_empty() { return; }
-                                if let Some(first) = queue.write().first_mut() {
-                                    first.2 = new_name;
-                                }
-                                conflict.set(None);
-                            }
-                            op_error.set(None);
-                            let dest = picker_parent();
-                            working.set(true);
-                            spawn(async move {
-                                loop {
-                                    let q = queue().clone();
-                                    if q.is_empty() {
-                                        working.set(false);
-                                        on_success.call(());
-                                        return;
-                                    }
-                                    let (ref id, is_folder, ref name) = q[0];
-                                    let result: Result<(), String> = if is_copy && is_folder {
-                                        use_files::copy_folder(id, dest.as_deref(), Some(name))
-                                            .await.map(|_| ())
-                                    } else if is_copy {
-                                        use_files::copy_file(id, dest.as_deref(), Some(name))
-                                            .await.map(|_| ())
-                                    } else if is_folder {
-                                        use_files::move_folder(id, dest.as_deref(), Some(name))
-                                            .await.map(|_| ())
-                                    } else {
-                                        use_files::move_file(id, dest.as_deref(), Some(name))
-                                            .await.map(|_| ())
-                                    };
-                                    match result {
-                                        Ok(()) => { queue.write().remove(0); }
-                                        Err(e) if e == "CONFLICT" => {
-                                            conflict_new_name.set(suggest_name(name));
-                                            conflict.set(Some((id.clone(), is_folder)));
-                                            working.set(false);
-                                            return;
-                                        }
-                                        Err(e) => {
-                                            op_error.set(Some(e));
-                                            working.set(false);
-                                            return;
-                                        }
-                                    }
-                                }
-                            });
-                        },
+                        r#type: "button",
+                        disabled: working() || picker_loading() || picker_error().is_some() || (in_conflict && conflict_new_name().trim().is_empty()),
+                        onclick: move |_| start(),
                         if working() { span { class: "loading loading-spinner loading-sm" } }
                         if in_conflict { "Retry" } else { "{confirm_label}" }
                     }
@@ -1415,6 +1409,10 @@ fn FolderSettingsDrawer(
     sync_strategy: SyncStrategy,
     gallery_include: GalleryInclude,
     music_include: MusicInclude,
+    /// Set for a folder of somebody else, where only the own library settings
+    /// can be changed.
+    #[props(default)]
+    shared_by: Option<String>,
     on_close: EventHandler<()>,
     on_saved: EventHandler<()>,
     #[props(default)] on_refresh: EventHandler<()>,
@@ -1512,6 +1510,7 @@ fn FolderSettingsDrawer(
                         }
                     }
                     crate::components::folder_share_dialog::FolderSharePanel {
+                        shared_by: shared_by.clone(),
                         folder_id: folder_id_for_sharing.clone(),
                         on_changed: move |_| {
                             on_refresh.call(());
@@ -1659,6 +1658,9 @@ fn FolderSettingsDrawer(
                                     if info.source_folder_id.is_some() { " (inherited from parent)" }
                                 }
                             }
+                            if let Some(owner) = &shared_by {
+                                p { class: "text-sm", "Set by {owner}, who owns this folder." }
+                            } else {
                             select {
                                 class: "select select-bordered select-sm w-full mb-2",
                                 onchange: move |e| {
@@ -1703,6 +1705,7 @@ fn FolderSettingsDrawer(
                                 },
                                 if saving_server() { span { class: "loading loading-spinner loading-xs mr-1" } }
                                 "Save server default"
+                            }
                             }
                             }
                         }

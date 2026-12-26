@@ -99,6 +99,16 @@ fn media_session_metadata_from(state: &PlayerState) {
     media_session::set_metadata(&title, &artist, &album, artwork.as_deref());
 }
 
+/// Where a track goes on when the queue around it changes. One that has played
+/// to its end starts again, or the player would skip it.
+fn resume_position(current: f64, duration: f64) -> f64 {
+    if duration > 0.0 && current >= duration - 0.5 {
+        0.0
+    } else {
+        current
+    }
+}
+
 /// Hash the queue + current index as a simple signature so the native-mode
 /// driver can tell "queue changed" (needs `set_queue`) apart from "user
 /// clicked prev/next inside the same queue" (only needs `seek_to_item`).
@@ -128,6 +138,8 @@ pub fn Player() -> Element {
     // of the HTML `<audio>` element so playback survives screen-off and the
     // system MediaSession notification appears.
     let native_mode = native_audio::is_available();
+    // The source the browser could not play
+    let mut failed_src: Signal<Option<String>> = use_signal(|| None);
 
     let state = player();
 
@@ -212,9 +224,17 @@ pub fn Player() -> Element {
         if queue_changed {
             last_queue_sig.set(Some(sig.clone()));
             last_native_index.set(start_index as i32);
-            current_secs.set(0.0);
-            duration.set(0.0);
-            last_src.set(state.current_track().map(|t| download_url(&t.file.id)));
+            let source = state.current_track().map(|t| download_url(&t.file.id));
+            // Switching shuffle reorders the queue around the current track,
+            // which must not start over.
+            let position = if *last_src.peek() == source {
+                resume_position(*current_secs.peek(), *duration.peek())
+            } else {
+                duration.set(0.0);
+                0.0
+            };
+            current_secs.set(position);
+            last_src.set(source);
             let items: Vec<native_audio::QueueItem> = state
                 .queue
                 .iter()
@@ -238,7 +258,7 @@ pub fn Player() -> Element {
                 })
                 .collect();
             spawn_local(async move {
-                let _ = native_audio::set_queue(&items, start_index, 0.0).await;
+                let _ = native_audio::set_queue(&items, start_index, position).await;
                 if should_play {
                     let _ = native_audio::play().await;
                 } else {
@@ -264,7 +284,12 @@ pub fn Player() -> Element {
             return;
         }
 
-        // Same queue, same item — just sync playing state.
+        // Same queue, same item — just sync playing state. The item may be one
+        // ExoPlayer advanced to by itself.
+        let source = state.current_track().map(|t| download_url(&t.file.id));
+        if *last_src.peek() != source {
+            last_src.set(source);
+        }
         spawn_local(async move {
             if should_play {
                 let _ = native_audio::play().await;
@@ -299,7 +324,10 @@ pub fn Player() -> Element {
             return;
         };
         let desired = state.current_track().map(|t| download_url(&t.file.id));
-        if desired != *last_src.peek() {
+        // A source that failed stays failed until it is set again.
+        let try_again = state.playing && desired.is_some() && *failed_src.peek() == desired;
+        if desired != *last_src.peek() || try_again {
+            failed_src.set(None);
             if let Some(ref src) = desired {
                 let _ = audio.pause();
                 audio.set_src(src);
@@ -408,6 +436,10 @@ pub fn Player() -> Element {
     let track = state.current_track().cloned();
 
     let is_playing = state.playing;
+    let failed = !is_playing
+        && track
+            .as_ref()
+            .is_some_and(|t| failed_src() == Some(download_url(&t.file.id)));
     let has_prev = state.has_prev();
     let has_next = state.has_next();
     let shuffle_on = state.shuffle;
@@ -473,6 +505,9 @@ pub fn Player() -> Element {
                 }
             },
             oncanplay: move |_| {
+                if failed_src.peek().is_some() {
+                    failed_src.set(None);
+                }
                 if player.peek().playing {
                     if let Some(a) = get_audio_element() {
                         if a.paused() {
@@ -483,6 +518,8 @@ pub fn Player() -> Element {
             },
             onerror: move |_| {
                 web_sys::console::error_1(&"uncloud-player: audio element error event".into());
+                failed_src.set(last_src.peek().clone());
+                player.write().playing = false;
             },
             onended: move |_| {
                 let s = player.peek().clone();
@@ -537,7 +574,11 @@ pub fn Player() -> Element {
                         // controls group and close button sit flush right.
                         div { class: "flex flex-col min-w-0 flex-1 sm:flex-none sm:w-40",
                             div { class: "text-sm font-medium truncate", "{title}" }
-                            div { class: "text-xs text-base-content/60 truncate", "{artist}" }
+                            if failed {
+                                div { class: "text-xs text-error truncate", "Cannot be played" }
+                            } else {
+                                div { class: "text-xs text-base-content/60 truncate", "{artist}" }
+                            }
                         }
 
                         // Controls
@@ -552,6 +593,7 @@ pub fn Player() -> Element {
                             }
                             button {
                                 class: "btn btn-ghost btn-sm btn-circle",
+                                title: "Previous",
                                 disabled: !has_prev && cur <= 3.0,
                                 onclick: move |_| {
                                     if !native_mode {
@@ -588,6 +630,7 @@ pub fn Player() -> Element {
                             }
                             button {
                                 class: "btn btn-ghost btn-sm btn-circle",
+                                title: "Next",
                                 disabled: !has_next,
                                 onclick: move |_| {
                                     let s = player.peek().clone();
@@ -738,5 +781,18 @@ pub fn Player() -> Element {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_finished_track_starts_again_and_a_playing_one_goes_on() {
+        assert_eq!(resume_position(180.0, 180.0), 0.0);
+        assert_eq!(resume_position(179.8, 180.0), 0.0);
+        assert_eq!(resume_position(42.0, 180.0), 42.0);
+        assert_eq!(resume_position(42.0, 0.0), 42.0);
     }
 }

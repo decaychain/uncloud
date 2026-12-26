@@ -39,7 +39,7 @@ pub async fn list_shares_by_me() -> Result<Vec<FolderShareResponse>, String> {
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err("Failed to load shares".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -55,7 +55,7 @@ pub async fn list_shares_with_me() -> Result<Vec<FolderShareResponse>, String> {
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err("Failed to load shares".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -71,7 +71,7 @@ pub async fn list_folder_shares(folder_id: &str) -> Result<Vec<FolderShareRespon
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err("Failed to load folder shares".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -106,6 +106,18 @@ pub async fn delete_folder_share(id: &str) -> Result<(), String> {
     if response.ok() {
         Ok(())
     } else {
-        Err("Failed to delete share".to_string())
+        Err(api::error_text(response).await)
+    }
+}
+
+/// Give up a folder somebody else has shared with the current user.
+pub async fn leave_folder(folder_id: &str) -> Result<(), String> {
+    let share = list_shares_with_me()
+        .await?
+        .into_iter()
+        .find(|share| share.folder_id == folder_id);
+    match share {
+        Some(share) => delete_folder_share(&share.id).await,
+        None => Ok(()),
     }
 }

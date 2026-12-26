@@ -53,7 +53,7 @@ pub fn SessionExpiredToast() -> Element {
     }
 
     rsx! {
-        div { class: "toast toast-top toast-end z-50",
+        div { class: "toast toast-top toast-end z-[1000]",
             div { class: "alert alert-warning shadow-lg max-w-sm",
                 div { class: "flex-1",
                     div { class: "font-medium", "Session expired" }
