@@ -166,3 +166,40 @@ async fn deleting_a_shared_folder_removes_its_tracks_from_everybodys_playlists()
     }
     app.cleanup().await;
 }
+
+#[tokio::test]
+async fn deleting_a_file_marks_its_playlists_as_changed() {
+    let app = TestApp::new().await;
+    app.register_and_login("alice").await;
+    let track = upload_track(&app, "song.mp3").await;
+    let with_track = create_playlist(&app).await;
+    assert_eq!(
+        add(&app, &with_track, &[&track]).await,
+        StatusCode::NO_CONTENT
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let newer: Value = app
+        .server
+        .post("/api/playlists")
+        .json(&json!({ "name": "Newer" }))
+        .await
+        .json();
+    let newer = newer["id"].as_str().unwrap();
+
+    // The list starts with the playlist that changed last.
+    let order = async || -> Vec<String> {
+        let lists: Vec<Value> = app.server.get("/api/playlists").await.json();
+        lists
+            .iter()
+            .map(|list| list["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(order().await, [newer, with_track.as_str()]);
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    app.server
+        .delete(&format!("/api/files/{track}"))
+        .await
+        .assert_status(StatusCode::NO_CONTENT);
+    assert_eq!(order().await, [with_track.as_str(), newer]);
+    app.cleanup().await;
+}

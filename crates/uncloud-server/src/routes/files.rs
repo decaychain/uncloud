@@ -821,7 +821,10 @@ pub(crate) async fn trash_file(
         .collection::<bson::Document>("playlists")
         .update_many(
             doc! { "tracks.file_id": file.id },
-            doc! { "$pull": { "tracks": { "file_id": file.id } } },
+            doc! {
+                "$pull": { "tracks": { "file_id": file.id } },
+                "$currentDate": { "updated_at": true },
+            },
         )
         .await;
 
