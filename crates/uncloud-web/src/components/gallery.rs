@@ -126,29 +126,66 @@ fn NothingIncluded(title: String) -> Element {
 
 // ── ImageFeed ────────────────────────────────────────────────────────────────
 
-struct Page {
-    images: Vec<FileResponse>,
-    next_cursor: Option<String>,
+async fn bounded<T>(
+    read: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    use futures::future::{select, Either};
+    let timeout = gloo_timers::future::TimeoutFuture::new(30_000);
+    futures::pin_mut!(read);
+    match select(read, timeout).await {
+        Either::Left((result, _)) => result,
+        Either::Right(_) => Err("Loading images timed out.".into()),
+    }
 }
 
-/// The newest images, at least `wanted` of them when there are as many.
-async fn load_newest(folder_id: Option<&str>, wanted: usize) -> Result<Page, String> {
-    const MAX_LIMIT: u32 = 200;
-    let limit = (wanted > 0).then_some(MAX_LIMIT);
-    let first = use_files::list_gallery(None, limit, folder_id).await?;
-    let mut page = Page {
-        images: first.files,
-        next_cursor: first.next_cursor,
-    };
-    while page.images.len() < wanted {
-        let Some(cursor) = page.next_cursor.take() else {
-            break;
+// Match the server's descending date/id order. When an open image disappears,
+// stop at its former position instead of downloading the rest of the library.
+fn gallery_position(file: &FileResponse) -> Option<(chrono::DateTime<chrono::FixedOffset>, &str)> {
+    Some((
+        chrono::DateTime::parse_from_rfc3339(gallery_date(file)).ok()?,
+        &file.id,
+    ))
+}
+
+/// Recheck the visible range after every await. Scrolling and lightbox
+/// navigation can advance while a replacement list is being assembled.
+async fn load_newest(
+    folder_id: Option<&str>,
+    images: Signal<Vec<FileResponse>>,
+    lightbox_index: Signal<Option<usize>>,
+) -> Result<uncloud_common::GalleryResponse, String> {
+    let limit = (!images.peek().is_empty()).then_some(200);
+    let mut page = use_files::list_gallery(None, limit, folder_id).await?;
+    while let Some(cursor) = page.next_cursor.as_deref() {
+        let covered = {
+            let shown = images.peek();
+            let open = lightbox_index.peek().and_then(|i| shown.get(i));
+            page.files.len() >= shown.len()
+                && open.is_none_or(|file| {
+                    page.files.iter().any(|f| f.id == file.id)
+                        || page
+                            .files
+                            .last()
+                            .and_then(gallery_position)
+                            .zip(gallery_position(file))
+                            .is_some_and(|(last, target)| last <= target)
+                })
         };
-        let next = use_files::list_gallery(Some(&cursor), limit, folder_id).await?;
-        page.images.extend(next.files);
+        if covered {
+            break;
+        }
+        let next = use_files::list_gallery(Some(cursor), limit, folder_id).await?;
+        page.files.extend(next.files);
         page.next_cursor = next.next_cursor;
     }
     Ok(page)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Reload {
+    Idle,
+    Running,
+    Queued,
 }
 
 /// All images of the gallery, or those of one folder.
@@ -163,19 +200,11 @@ fn ImageFeed(folder_id: Option<String>, by_date: bool) -> Element {
     let mut thumb_vers: Signal<HashMap<String, u32>> = use_signal(HashMap::new);
     let mut lightbox_index: Signal<Option<usize>> = use_signal(|| None);
     let mut retries = use_signal(|| 0u32);
-    // Answers for another folder, or from before the last reload, are dropped.
-    let mut generation = use_signal(|| 0u32);
-    let mut finished_reloads = use_signal(|| 0u32);
+    let mut reload = use_signal(|| Reload::Idle);
+    let mut page_epoch = use_signal(|| 0u32);
     let changes = use_library_changes();
-
-    let mut folder = use_signal(|| folder_id.clone());
-    if *folder.peek() != folder_id {
-        folder.set(folder_id);
-        loading.set(true);
-        images.write().clear();
-        next_cursor.set(None);
-        lightbox_index.set(None);
-    }
+    // AlbumView keys this feed by folder so navigation drops pending reads.
+    let folder = use_signal(|| folder_id);
 
     let sse_event = use_context::<Signal<Option<ServerEvent>>>();
     use_effect(move || {
@@ -194,32 +223,44 @@ fn ImageFeed(folder_id: Option<String>, by_date: bool) -> Element {
     use_effect(move || {
         let _ = changes();
         let _ = retries();
-        let folder = folder();
-        let mine = *generation.peek() + 1;
-        generation.set(mine);
-        let wanted = images.peek().len();
+        if *reload.peek() != Reload::Idle {
+            reload.set(Reload::Queued);
+            return;
+        }
+        reload.set(Reload::Running);
+        let folder = folder.peek().clone();
         spawn(async move {
-            let result = load_newest(folder.as_deref(), wanted).await;
-            if *generation.peek() != mine {
-                return;
-            }
-            match result {
-                Ok(page) => {
-                    if page.images.is_empty() {
-                        lightbox_index.set(None);
+            loop {
+                let result = bounded(load_newest(folder.as_deref(), images, lightbox_index)).await;
+                match result {
+                    Ok(page) => {
+                        let open = lightbox_index.peek().and_then(|i| {
+                            let shown = images.peek();
+                            let file = shown.get(i)?;
+                            page.files.iter().position(|f| f.id == file.id)
+                        });
+                        lightbox_index.set(open);
+                        // Only a new boundary invalidates a pending page. A slow
+                        // or failed reload must never hold up the current cursor.
+                        if *next_cursor.peek() != page.next_cursor {
+                            page_epoch += 1;
+                            loading_more.set(false);
+                            more_error.set(None);
+                            next_cursor.set(page.next_cursor);
+                        }
+                        images.set(page.files);
+                        error.set(None);
                     }
-                    images.set(page.images);
-                    next_cursor.set(page.next_cursor);
-                    error.set(None);
-                    more_error.set(None);
+                    Err(e) if images.peek().is_empty() => error.set(Some(e)),
+                    Err(_) => {}
                 }
-                // What is on screen stays there: the next change tries again.
-                Err(e) if images.peek().is_empty() => error.set(Some(e)),
-                Err(_) => {}
+                loading.set(false);
+                if *reload.peek() != Reload::Queued {
+                    reload.set(Reload::Idle);
+                    break;
+                }
+                reload.set(Reload::Running);
             }
-            loading.set(false);
-            loading_more.set(false);
-            finished_reloads += 1;
         });
     });
 
@@ -231,15 +272,17 @@ fn ImageFeed(folder_id: Option<String>, by_date: bool) -> Element {
             return;
         };
         let folder = folder.peek().clone();
-        // A page asked for during a reload no longer follows what is shown
-        // once that reload is done.
-        let position = move || (*generation.peek(), *finished_reloads.peek());
-        let mine = position();
+        let mine = *page_epoch.peek();
         loading_more.set(true);
         more_error.set(None);
         spawn(async move {
-            let result = use_files::list_gallery(Some(&cursor), None, folder.as_deref()).await;
-            if position() != mine {
+            let result = bounded(use_files::list_gallery(
+                Some(&cursor),
+                None,
+                folder.as_deref(),
+            ))
+            .await;
+            if *page_epoch.peek() != mine {
                 return;
             }
             match result {
@@ -317,11 +360,9 @@ fn ImageFeed(folder_id: Option<String>, by_date: bool) -> Element {
                     button { class: "btn btn-sm", onclick: move |_| load_more(), "Retry" }
                 }
             } else {
-                // A new sentinel for every page and after every reload, which
-                // drops a page on its way: one that stays in view does not
-                // report again.
+                // Re-arm only when the boundary changes.
                 for cursor in next_cursor() {
-                    div { key: "{cursor}-{finished_reloads}", class: "flex justify-center py-6",
+                    div { key: "{cursor}", class: "flex justify-center py-6",
                         if loading_more() {
                             span { class: "loading loading-spinner loading-sm" }
                         }
@@ -335,6 +376,7 @@ fn ImageFeed(folder_id: Option<String>, by_date: bool) -> Element {
             Lightbox {
                 images: imgs.clone(),
                 initial_index: idx,
+                on_navigate: move |index| lightbox_index.set(Some(index)),
                 on_close: move |_| lightbox_index.set(None),
             }
         }
@@ -452,7 +494,9 @@ fn AlbumView(album: AlbumResponse, on_back: EventHandler<()>) -> Element {
                 h2 { class: "text-xl font-bold truncate", "{album.name}" }
                 span { class: "text-sm text-base-content/50 truncate", "{album.path}" }
             }
-            ImageFeed { folder_id: album.folder_id, by_date: false }
+            for id in [album.folder_id] {
+                ImageFeed { key: "{id}", folder_id: id, by_date: false }
+            }
         }
     }
 }
