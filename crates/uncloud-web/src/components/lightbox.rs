@@ -8,7 +8,7 @@ use uncloud_common::FileResponse;
 pub fn Lightbox(
     images: Vec<FileResponse>,
     initial_index: usize,
-    on_navigate: Option<EventHandler<usize>>,
+    on_navigate: Option<EventHandler<String>>,
     on_close: EventHandler<()>,
 ) -> Element {
     // The list can change while it is open, so the image counts, not its place.
@@ -34,9 +34,9 @@ pub fn Lightbox(
     let mut show = move |index: usize| {
         let id = ids.peek().get(index).cloned();
         if let Some(id) = id {
-            place.set((index, id));
+            place.set((index, id.clone()));
             if let Some(handler) = on_navigate {
-                handler.call(index);
+                handler.call(id);
             }
         }
     };

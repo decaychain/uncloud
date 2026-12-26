@@ -51,6 +51,11 @@ async function openLongAlbum(page: Page, request: APIRequestContext, total: numb
       names.unshift(name);
       files.unshift({ ...real, name, id: "f".repeat(24) });
     },
+    /** Give an image another date, which puts it elsewhere in the list. */
+    move(from: number, to: number) {
+      names.splice(to, 0, ...names.splice(from, 1));
+      files.splice(to, 0, ...files.splice(from, 1));
+    },
     images,
     asked: (kind: string) => asked.filter((k) => k === kind).length,
     /** Hold back the next answer of this kind until the returned call. */
@@ -227,6 +232,47 @@ test.describe("Gallery", () => {
     await page.clock.fastForward(31_000);
     await expect.poll(() => album.asked("reload")).toBe(count + 2);
     release("send");
+    await expect.poll(album.titles).toEqual(album.names);
+  });
+
+  test("the time limit of a reload is for each page", async ({ page, request }) => {
+    await page.clock.install();
+    const album = await openLongAlbum(page, request, 260);
+    await album.change();
+    await expect(album.images).toHaveCount(200);
+    await album.images.last().scrollIntoViewIfNeeded();
+    await expect(album.images).toHaveCount(260);
+
+    const releaseFirst = album.hold("reload");
+    const reloads = album.asked("reload");
+    const pages = album.asked("200");
+    album.prepend();
+    await album.change();
+    await expect.poll(() => album.asked("reload")).toBe(reloads + 1);
+    const releaseSecond = album.hold("200");
+    await album.change();
+    await page.waitForTimeout(1500);
+    await page.clock.fastForward(20_000);
+    releaseFirst("send");
+    await expect.poll(() => album.asked("200")).toBe(pages + 1);
+    await page.clock.fastForward(20_000);
+    await page.waitForTimeout(500);
+    expect(album.asked("reload")).toBe(reloads + 1);
+    releaseSecond("send");
+    await expect.poll(album.titles).toEqual(album.names);
+  });
+
+  test("an image whose date changes while scrolling is shown once", async ({ page, request }) => {
+    const album = await openLongAlbum(page, request, 120);
+    const release = album.hold("60");
+    await album.images.last().scrollIntoViewIfNeeded();
+    await expect.poll(() => album.asked("60")).toBe(1);
+    album.move(3, 80);
+    release("send");
+    await expect(page.getByTitle("image-119.png")).toBeVisible();
+    await expect(page.getByTitle("image-3.png", { exact: true })).toHaveCount(1);
+    await album.change();
+    await expect.poll(() => album.asked("reload")).toBeGreaterThan(0);
     await expect.poll(album.titles).toEqual(album.names);
   });
 
