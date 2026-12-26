@@ -117,7 +117,7 @@ Music library with artist/album aggregation, folder browsing, playlist managemen
 In-browser file viewing for multiple content types.
 
 - **`file_viewer.rs`**: image lightbox (via `lightbox.rs`), plain text viewer, native external opener for PDFs/unsupported types, audio playback, password-vault opener (KeePass `.kdbx`)
-- **Text editor**: saves only onto the version it loaded. If somebody else changed the file, it asks whether to discard your text or replace theirs; closing the editor with unsaved text asks first (leaving the page does not, see [Roadmap](Roadmap.md#known-problems)). Files above 1 MB or not in UTF-8 are read-only, and Windows line endings are kept
+- **Text editor**: saves only onto the version it loaded. If somebody else changed the file, it asks whether to discard your text or replace theirs; closing the editor with unsaved text asks first. Text left behind by the Back button, a new sign-in or a reload is kept (`use_text_drafts.rs`), and a notice on every page offers to continue. In a browser it lasts as long as the tab; the desktop and Android apps also keep it over a restart. Files above 1 MB or not in UTF-8 are read-only, and Windows line endings are kept
 - **Markdown**: HTML inside a document is shown as text and unsafe links are dropped, so an uploaded file cannot run scripts in the viewer's session
 - Accessed from file item click or context menu
 
@@ -137,7 +137,7 @@ Share files and folders via public links with optional access controls.
 Share a folder directly with another Uncloud user (in addition to anonymous public links).
 
 - **DB**: `folder_shares` collection; `FolderShare` model with `folder_id`, `owner_id`, `shared_with_user_id`, `permission` (`SharePermissionModel::Read | Write`), `created_at`
-- **Authorisation**: `services/sharing.rs` walks up the folder ancestry to resolve the effective permission for a path — a parent share grants access to all descendants. Moving something out of a shared folder needs the owner; what a grantee creates inside belongs to the owner. Grantees keep their own mount name and gallery and music settings; the sync default is the owner's
+- **Authorisation**: `services/sharing.rs` walks up the folder ancestry to resolve the effective permission for a path — a parent share grants access to all descendants. Moving something out of a shared folder needs the owner; what a grantee creates inside belongs to the owner. Grantees, read-only ones included, keep their own mount name and gallery and music settings; the sync default is the owner's
 - **API**:
   - `POST /api/folder-shares` — create
   - `GET /api/folder-shares/by-me` — folders I've shared with others

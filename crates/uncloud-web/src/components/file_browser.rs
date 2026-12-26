@@ -224,6 +224,7 @@ pub fn FileBrowser(parent_id: Option<String>) -> Element {
     if *parent_sig.peek() != parent_id {
         parent_sig.set(parent_id.clone());
         selection.write().clear();
+        viewer_target.set(None);
         has_contents.set(false);
         error.set(None);
         loading.set(true); // show spinner on folder navigation

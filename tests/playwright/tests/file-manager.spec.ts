@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import type { Page } from "@playwright/test";
+import type { APIRequestContext, Page } from "@playwright/test";
 import { randomUUID } from "crypto";
 import { openAsFriend } from "../helpers/friend";
 import { createFolder, item, openMenu, png, upload } from "../helpers/files";
@@ -214,6 +214,109 @@ test.describe("Text files", () => {
     await page.unroute(`**/files/${file.id}/download`);
     await page.getByRole("button", { name: "Retry" }).click();
     await expect(editor(page)).toHaveValue("precious");
+  });
+
+  const notice = (page: Page) => page.getByTestId("unsaved-text");
+  const stored = async (request: APIRequestContext, id: string) =>
+    (await request.get(`/api/files/${id}/download`)).text();
+
+  test("the Back button does not lose unsaved text", async ({ page, request }) => {
+    const folder = await createFolder(request, unique("back"));
+    const file = await upload(request, "notes.txt", "original", { parentId: folder.id });
+    for (const start of ["/", "/trash"]) {
+      await page.goto(start);
+      await page.evaluate((path) => {
+        history.pushState(null, "", path);
+        dispatchEvent(new PopStateEvent("popstate"));
+      }, `/folder/${folder.id}`);
+      await (await openMenu(page, file.id)).getByText("Edit", { exact: true }).click();
+      await editor(page).fill(`typed after ${start}`);
+      await expect(notice(page)).toBeHidden();
+      await page.goBack();
+      await expect(editor(page)).toBeHidden();
+      await expect(notice(page)).toContainText("notes.txt");
+
+      await notice(page).getByRole("button", { name: "Continue editing" }).click();
+      await expect(editor(page)).toHaveValue(`typed after ${start}`);
+      await page.getByRole("button", { name: "Save" }).click();
+      await expect(page.getByText("Saved", { exact: true })).toBeVisible();
+      await page.getByRole("button", { name: "Close", exact: true }).click();
+      await expect(editor(page)).toBeHidden();
+      await expect(notice(page)).toBeHidden();
+      expect(await stored(request, file.id)).toBe(`typed after ${start}`);
+    }
+  });
+
+  test("unsaved text survives a new sign-in", async ({ page, request, context }) => {
+    const file = await upload(request, unique("expired") + ".txt", "original");
+    await page.goto("/");
+    await (await openMenu(page, file.id)).getByText("Edit", { exact: true }).click();
+    await editor(page).fill("typed");
+    await context.clearCookies();
+    await page.getByRole("button", { name: "Save" }).click();
+    await page.getByRole("button", { name: "Log in" }).click();
+    await page.getByPlaceholder("Enter your username").fill("e2euser");
+    await page.getByPlaceholder("Enter your password").fill("TestPassword123!");
+    await page.getByRole("button", { name: "Sign in" }).click();
+    await notice(page).getByRole("button", { name: "Continue editing" }).click();
+    await expect(editor(page)).toHaveValue("typed");
+    await page.getByRole("button", { name: "Save" }).click();
+    await expect(page.getByText("Saved", { exact: true })).toBeVisible();
+    expect(await stored(request, file.id)).toBe("typed");
+  });
+
+  test("a reload asks first and keeps the text next to a newer version", async ({
+    page,
+    request,
+  }) => {
+    const file = await upload(request, unique("reload") + ".txt", "original");
+    const questions: string[] = [];
+    page.on("dialog", async (dialog) => {
+      questions.push(dialog.type());
+      await dialog.accept();
+    });
+    await page.goto("/");
+    await (await openMenu(page, file.id)).getByText("Edit", { exact: true }).click();
+    await editor(page).fill("mine");
+    await request.post(`/api/files/${file.id}/content`, {
+      multipart: {
+        file: { name: file.name, mimeType: "text/plain", buffer: Buffer.from("theirs") },
+      },
+    });
+    await page.reload();
+    expect(questions).toEqual(["beforeunload"]);
+    await notice(page).getByRole("button", { name: "Continue editing" }).click();
+    await expect(editor(page)).toHaveValue("mine");
+    await expect(page.getByText("Somebody changed this file")).toBeVisible();
+    await page.getByRole("button", { name: "Discard mine" }).click();
+    await expect(editor(page)).toHaveValue("theirs");
+    await page.getByRole("button", { name: "Close", exact: true }).click();
+    await expect(notice(page)).toBeHidden();
+    await page.waitForTimeout(600);
+    await page.reload();
+    await expect(item(page, file.id)).toBeVisible();
+    await expect(notice(page)).toBeHidden();
+    expect(questions).toHaveLength(1);
+  });
+
+  test("text of a deleted file can still be read and then dropped", async ({ page, request }) => {
+    const file = await upload(request, unique("gone") + ".txt", "original");
+    await page.goto("/");
+    await (await openMenu(page, file.id)).getByText("Edit", { exact: true }).click();
+    await editor(page).fill("precious");
+    await page.evaluate(() => {
+      history.pushState(null, "", "/trash");
+      dispatchEvent(new PopStateEvent("popstate"));
+    });
+    await request.delete(`/api/files/${file.id}`);
+    await notice(page).getByRole("button", { name: "Continue editing" }).click();
+    await expect(editor(page)).toHaveValue("precious");
+    await expect(page.locator(".alert-error")).toBeVisible();
+    await page.getByRole("button", { name: "Close", exact: true }).click();
+    const question = page.locator(".modal-open", { hasText: "Discard your changes?" });
+    await question.getByRole("button", { name: "Discard" }).click();
+    await expect(editor(page)).toBeHidden();
+    await expect(notice(page)).toBeHidden();
   });
 
   test("long and binary files can only be viewed", async ({ page, request }) => {
