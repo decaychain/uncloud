@@ -25,6 +25,21 @@ test.describe("Gallery", () => {
     await expect(page.getByTitle("second.png")).toBeVisible();
   });
 
+  test("emptying an album closes the viewer for later uploads", async ({ page, request }) => {
+    const folder = await createFolder(request, randomUUID());
+    await request.put(`/api/folders/${folder.id}`, { data: { gallery_include: "include" } });
+    const options = { mimeType: "image/png", parentId: folder.id };
+    const first = await upload(request, "first.png", png(3, 4, 5), options);
+    await page.goto(`/gallery/album/${folder.id}`);
+    await page.getByTitle("first.png").click();
+    await expect(page.getByText("1 / 1")).toBeVisible();
+    await request.delete(`/api/files/${first.id}`);
+    await expect(page.getByText("No images in this album")).toBeVisible();
+    await upload(request, "second.png", png(1, 3, 7), options);
+    await expect(page.getByTitle("second.png")).toBeVisible();
+    await expect(page.getByText("1 / 1")).toBeHidden();
+  });
+
   test("older images load while scrolling, also after an error", async ({ page, request }) => {
     test.setTimeout(60_000);
     const folder = await createFolder(request, `many-${randomUUID().slice(0, 8)}`);

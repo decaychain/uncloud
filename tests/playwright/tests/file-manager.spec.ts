@@ -254,6 +254,25 @@ test.describe("Dialogs", () => {
     await expect(item(page, file.id)).toBeHidden();
   });
 
+  test("a failed destination must load before a move", async ({ page, request }) => {
+    const target = await createFolder(request, unique("target"));
+    const file = await upload(request, unique("move") + ".txt", "here");
+    await page.goto("/");
+    await (await openMenu(page, file.id)).getByText("Move to").click();
+    const dialog = page.locator(".modal-open");
+    await page.route(`**/api/folders?parent_id=${target.id}`, (route) =>
+      route.fulfill({ status: 503, json: { error: "Offline" } }), { times: 1 });
+    await dialog.getByText(target.name).click();
+    await expect(dialog).toContainText("Offline");
+    const move = dialog.getByRole("button", { name: "Move Here" });
+    await expect(move).toBeDisabled();
+    await dialog.getByRole("button", { name: "Retry" }).click();
+    await expect(dialog.locator(".breadcrumbs")).toContainText(target.name);
+    await move.click();
+    await expect(dialog).toBeHidden();
+    expect((await (await request.get(`/api/files/${file.id}`)).json()).parent_id).toBe(target.id);
+  });
+
   test("moving onto a taken name suggests a free one", async ({ page, request }) => {
     const target = await createFolder(request, unique("target"));
     const name = unique("same") + ".txt";
@@ -305,7 +324,14 @@ test.describe("Images", () => {
     const folder = await createFolder(request, unique("images"));
     const parentId = folder.id;
     const mimeType = "image/png";
-    // Listed newest first
+    // Fix the response order for the navigation assertions. File listings
+    // have no guaranteed database order.
+    await page.route(`**/api/files?parent_id=${parentId}`, async (route) => {
+      const response = await route.fetch();
+      const files = await response.json();
+      files.sort((a: { name: string }, b: { name: string }) => a.name.localeCompare(b.name));
+      await route.fulfill({ response, json: files });
+    });
     await upload(request, "c.png", "not an image", { mimeType, parentId });
     await upload(request, "b.png", png(0, 200, 0), { mimeType, parentId });
     const first = await upload(request, "a.png", png(200, 0, 0), { mimeType, parentId });
@@ -324,6 +350,45 @@ test.describe("Images", () => {
 });
 
 test.describe("Duplicates", () => {
+  test("opposing cleanup requests leave one copy", async ({ request }) => {
+    const content = unique("race");
+    const a = await upload(request, content + "-a.txt", content);
+    const b = await upload(request, content + "-b.txt", content);
+    const { checksum_sha256: checksum } = await (await request.get(`/api/files/${a.id}`)).json();
+    const remove = (id: string, keep_id: string) =>
+      request.delete(`/api/files/${id}/duplicate`, { data: { checksum, keep_id } });
+    const results = await Promise.all([remove(a.id, b.id), remove(b.id, a.id)]);
+    expect(results.map((r) => r.status()).sort()).toEqual([204, 409]);
+    const remaining = results[0].ok() ? b : a;
+    expect(await (await request.get(`/api/files/${remaining.id}/download`)).text()).toBe(content);
+  });
+
+  for (const edited of ["kept", "extra"]) {
+    test(`an edit to the ${edited} copy invalidates the scan`, async ({ page, request }) => {
+      const name = unique("stale");
+      const kept = await createFolder(request, name);
+      const extra = await createFolder(request, name + " backup");
+      const a = await upload(request, "a.txt", name, { parentId: kept.id });
+      const b = await upload(request, "b.txt", name, { parentId: extra.id });
+      await page.goto("/duplicates");
+      const card = page.locator(".card", { hasText: name });
+      await card.locator("select").selectOption({ label: name });
+      const file = edited === "kept" ? a : b;
+      const saved = await request.post(`/api/files/${file.id}/content`, {
+        multipart: {
+          file: { name: file.name, mimeType: "text/plain", buffer: Buffer.from(name + " changed") },
+        },
+      });
+      expect(saved.ok()).toBeTruthy();
+      await card.getByRole("button", { name: "Delete the other copies" }).click();
+      await page.locator(".modal-open").getByRole("button", { name: "Delete" }).click();
+      await expect(page.getByText(/changed since the scan/)).toBeVisible();
+      for (const copy of [a, b]) {
+        expect((await request.get(`/api/files/${copy.id}`)).ok()).toBeTruthy();
+      }
+    });
+  }
+
   test("only the copies are deleted, not the rest of the folder", async ({
     browser,
     request: admin,

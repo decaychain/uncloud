@@ -682,6 +682,66 @@ pub async fn update_file(
     Ok(Json(file_to_response(&updated)))
 }
 
+/// Recheck the scan against both live files while content replacements are blocked.
+pub async fn delete_duplicate(
+    State(state): State<Arc<AppState>>,
+    user: AuthUser,
+    meta: crate::middleware::RequestMeta,
+    Path(id): Path<String>,
+    Json(req): Json<uncloud_common::DeleteDuplicate>,
+) -> Result<StatusCode> {
+    let parse = |s: &str| {
+        ObjectId::parse_str(s).map_err(|_| AppError::BadRequest("Invalid duplicate ID".into()))
+    };
+    let id = parse(&id)?;
+    let keep = req.keep_id.as_deref().map(parse).transpose()?;
+    let folder = req.folder_id.as_deref().map(parse).transpose()?;
+    let keep_folder = req.keep_folder_id.as_deref().map(parse).transpose()?;
+    if keep == Some(id)
+        || req.checksum.is_empty()
+        || folder.is_some() != keep_folder.is_some()
+        || (folder.is_some() && keep.is_none())
+    {
+        return Err(AppError::BadRequest("Invalid duplicate selection".into()));
+    }
+    // Acquire stripes in a fixed order, only once even if two ids share one.
+    let mut ids = vec![id];
+    ids.extend(keep);
+    ids.sort_by_key(|id| content_stripe(*id));
+    ids.dedup_by_key(|id| content_stripe(*id));
+    let mut guards = Vec::new();
+    for key in ids {
+        guards.push(lock_content(key).await);
+    }
+    let files = state.db.collection::<File>("files");
+    let filter = |file_id: ObjectId, parent: Option<ObjectId>| {
+        let mut filter = doc! { "_id": file_id, "owner_id": user.id, "deleted_at": null, "checksum_sha256": &req.checksum };
+        if let Some(parent) = parent {
+            filter.insert("parent_id", parent);
+        }
+        filter
+    };
+    let changed =
+        || AppError::Conflict("A copy has changed since the scan. Scan again first.".into());
+    let file = files
+        .find_one(filter(id, folder))
+        .await?
+        .ok_or_else(changed)?;
+    if let Some(keep) = keep {
+        files
+            .find_one(filter(keep, keep_folder))
+            .await?
+            .ok_or_else(changed)?;
+    }
+    finish_after_disconnect(async move {
+        let _guards = guards;
+        trash_file(&state, &file, &meta).await
+    })
+    .await
+    .map_err(|e| AppError::Internal(e.to_string()))??;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 pub async fn delete_file(
     State(state): State<Arc<AppState>>,
     user: AuthUser,
@@ -691,6 +751,7 @@ pub async fn delete_file(
     let file_id = ObjectId::parse_str(&id)
         .map_err(|_| AppError::BadRequest("Invalid file ID".to_string()))?;
 
+    let _guard = lock_content(file_id).await;
     let collection = state.db.collection::<File>("files");
     let file = collection
         .find_one(doc! { "_id": file_id, "deleted_at": mongodb::bson::Bson::Null })
@@ -829,13 +890,17 @@ pub(crate) fn version_path(storage_path: &str) -> String {
     }
 }
 
+fn content_stripe(id: ObjectId) -> usize {
+    id.bytes()[11] as usize
+}
+
 /// All versioned replacements in this server must read the current file under
 /// this lock and hold it through the blob and metadata writes. Stripe by id
 /// so memory stays bounded even when many different files are edited.
 pub(crate) async fn lock_content(id: ObjectId) -> tokio::sync::MutexGuard<'static, ()> {
     use tokio::sync::Mutex;
     static LOCKS: [Mutex<()>; 256] = [const { Mutex::const_new(()) }; 256];
-    LOCKS[id.bytes()[11] as usize].lock().await
+    LOCKS[content_stripe(id)].lock().await
 }
 
 /// Run `work` to its end even when the client goes away. The server drops a
@@ -1718,8 +1783,13 @@ pub async fn copy_file(
             owner_id,
             uncloud_common::SyncOperation::Copied,
             new_file.id,
-            file.storage_path.clone(),
-            Some(new_file.storage_path.clone()),
+            // The destination owner's Activity must only describe their own tree.
+            if file.owner_id == owner_id {
+                file.storage_path.clone()
+            } else {
+                new_file.storage_path.clone()
+            },
+            (file.owner_id == owner_id).then(|| new_file.storage_path.clone()),
             &meta,
         ))
         .await;

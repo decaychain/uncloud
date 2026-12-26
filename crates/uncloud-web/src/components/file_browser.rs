@@ -1152,7 +1152,9 @@ fn MoveDialog(
     let mut picker_parent: Signal<Option<String>> = use_signal(|| None);
     let mut picker_folders: Signal<Vec<FolderResponse>> = use_signal(Vec::new);
     let mut picker_breadcrumb: Signal<Vec<FolderResponse>> = use_signal(Vec::new);
-    let mut picker_loading = use_signal(|| false);
+    let mut picker_loading = use_signal(|| true);
+    let mut picker_error = use_signal(|| None::<String>);
+    let mut picker_retry = use_signal(|| 0u32);
     let mut working = use_signal(|| false);
     let mut op_error: Signal<Option<String>> = use_signal(|| None);
 
@@ -1163,7 +1165,9 @@ fn MoveDialog(
     let mut conflict_new_name: Signal<String> = use_signal(String::new);
 
     use_effect(move || {
+        let _ = picker_retry();
         let parent = picker_parent();
+        picker_error.set(None);
         picker_loading.set(true);
         op_error.set(None);
         spawn(async move {
@@ -1182,7 +1186,8 @@ fn MoveDialog(
                 }
                 Err(e) => {
                     picker_folders.set(Vec::new());
-                    op_error.set(Some(e));
+                    picker_breadcrumb.set(Vec::new());
+                    picker_error.set(Some(e));
                 }
             }
             picker_loading.set(false);
@@ -1200,7 +1205,7 @@ fn MoveDialog(
     let in_conflict = conflict().is_some();
 
     let mut start = move || {
-        if working() {
+        if working() || picker_loading() || picker_error().is_some() {
             return;
         }
         // If we're resolving a conflict, update the queued name first.
@@ -1299,6 +1304,11 @@ fn MoveDialog(
                             div { class: "flex justify-center items-center h-28",
                                 span { class: "loading loading-spinner loading-md" }
                             }
+                        } else if let Some(message) = picker_error() {
+                            div { class: "alert alert-error",
+                                span { "{message}" }
+                                button { class: "btn btn-sm", onclick: move |_| picker_retry += 1, "Retry" }
+                            }
                         } else if visible_folders.is_empty() {
                             div { class: "flex justify-center items-center h-28 text-base-content/40 text-sm",
                                 "No subfolders here"
@@ -1361,7 +1371,7 @@ fn MoveDialog(
                     button {
                         class: "btn btn-primary",
                         r#type: "button",
-                        disabled: working() || picker_loading() || (in_conflict && conflict_new_name().trim().is_empty()),
+                        disabled: working() || picker_loading() || picker_error().is_some() || (in_conflict && conflict_new_name().trim().is_empty()),
                         onclick: move |_| start(),
                         if working() { span { class: "loading loading-spinner loading-sm" } }
                         if in_conflict { "Retry" } else { "{confirm_label}" }

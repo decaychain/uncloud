@@ -1,11 +1,13 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use dioxus::prelude::*;
-use uncloud_common::{DuplicateFolder, DuplicateReport, MirrorCluster, StraySet, SubsetPair};
+use uncloud_common::{
+    DeleteDuplicate, DuplicateFolder, DuplicateReport, MirrorCluster, StraySet, SubsetPair,
+};
 
 use crate::components::confirm_dialog::ConfirmDialog;
 use crate::components::icons::{IconCopy, IconRefreshCw, IconTrash};
-use crate::hooks::{use_duplicates, use_files};
+use crate::hooks::use_duplicates;
 
 /// What a card reports back to the page after a successful resolve, so the
 /// page can mutate the report locally without a full refetch (which would
@@ -207,14 +209,14 @@ fn MirrorCard(cluster: MirrorCluster, on_resolved: EventHandler<Resolution>) -> 
     let mut confirming = use_signal(|| false);
 
     let kept = folders.iter().find(|f| f.id == keep_id()).cloned();
-    let extra: Vec<String> = folders
+    let extra: Vec<DuplicateFolder> = folders
         .iter()
         .filter(|f| f.id != keep_id())
-        .flat_map(|f| f.file_ids.clone())
+        .cloned()
         .collect();
     let confirm_text = format!(
         "{} to the trash. The copies in {} stay, and so does everything that exists only once.",
-        files_move(extra.len()),
+        files_move(extra.iter().map(|f| f.file_ids.len()).sum()),
         kept.as_ref()
             .map_or("the folder you keep", |f| f.path.as_str()),
     );
@@ -320,7 +322,7 @@ fn SubsetCard(pair: SubsetPair, on_resolved: EventHandler<Resolution>) -> Elemen
         spawn(async move {
             deleting.set(true);
             error.set(None);
-            match delete_copies(&pair.superset, pair.subset.file_ids).await {
+            match delete_copies(&pair.superset, vec![pair.subset]).await {
                 Ok(()) => on_resolved.call(Resolution::SubsetRemoved(pair_id)),
                 Err(DeleteError::NothingDone(e)) => error.set(Some(e)),
                 Err(DeleteError::Partly(e)) => on_resolved.call(Resolution::Refetch(e)),
@@ -380,6 +382,7 @@ fn StrayCard(set: StraySet, on_resolved: EventHandler<Resolution>) -> Element {
     let total_files = set.files.len();
     let files = set.files.clone();
     let set_id = set.id.clone();
+    let checksum = set.checksum.clone();
     let selected_count = selected().len();
     let mut confirming = use_signal(|| false);
     let confirm_text = if selected_count == total_files {
@@ -390,11 +393,31 @@ fn StrayCard(set: StraySet, on_resolved: EventHandler<Resolution>) -> Element {
 
     let do_delete = move |_| {
         let set_id = set_id.clone();
+        let checksum = checksum.clone();
+        let ids: Vec<String> = selected().into_iter().collect();
+        let keep_id = set
+            .files
+            .iter()
+            .find(|f| !selected.peek().contains(&f.id))
+            .map(|f| f.id.clone());
         spawn(async move {
             deleting.set(true);
-            let ids: Vec<String> = selected().iter().cloned().collect();
             let attempted = ids.clone();
-            let (_ok, errs) = use_duplicates::delete_files(ids).await;
+            let checks = ids
+                .into_iter()
+                .map(|id| {
+                    (
+                        id,
+                        DeleteDuplicate {
+                            checksum: checksum.clone(),
+                            keep_id: keep_id.clone(),
+                            folder_id: None,
+                            keep_folder_id: None,
+                        },
+                    )
+                })
+                .collect();
+            let (_ok, errs) = use_duplicates::delete_files(checks).await;
             let resolution = if errs.is_empty() {
                 // Clear local selection so the now-deleted IDs don't linger.
                 selected.set(HashSet::new());
@@ -524,23 +547,34 @@ fn some_failed(errors: &[String]) -> String {
     )
 }
 
-/// Trash `extra` after making sure that the copies in `kept` are still there.
-/// The report may be hours old.
-async fn delete_copies(kept: &DuplicateFolder, extra: Vec<String>) -> Result<(), DeleteError> {
-    let present = use_files::list_files(Some(&kept.id))
-        .await
-        .map_err(DeleteError::NothingDone)?;
-    if !kept
-        .file_ids
-        .iter()
-        .all(|id| present.iter().any(|f| f.id == *id))
-    {
-        return Err(DeleteError::NothingDone(format!(
-            "{} has changed since the scan. Scan again first.",
-            kept.path
-        )));
+/// Pair each candidate with a retained copy of the same scanned content.
+async fn delete_copies(
+    kept: &DuplicateFolder,
+    extra: Vec<DuplicateFolder>,
+) -> Result<(), DeleteError> {
+    let missing =
+        || DeleteError::NothingDone("Missing duplicate information. Scan again first.".into());
+    let mut keepers = HashMap::new();
+    for id in &kept.file_ids {
+        keepers.insert(kept.checksums.get(id).ok_or_else(missing)?, id);
     }
-    let (_, errors) = use_duplicates::delete_files(extra).await;
+    let mut checks = Vec::new();
+    for folder in extra {
+        for id in folder.file_ids {
+            let checksum = folder.checksums.get(&id).ok_or_else(missing)?;
+            let keep_id = keepers.get(checksum).copied().ok_or_else(missing)?;
+            checks.push((
+                id,
+                DeleteDuplicate {
+                    checksum: checksum.clone(),
+                    folder_id: Some(folder.id.clone()),
+                    keep_id: Some(keep_id.clone()),
+                    keep_folder_id: Some(kept.id.clone()),
+                },
+            ));
+        }
+    }
+    let (_, errors) = use_duplicates::delete_files(checks).await;
     if errors.is_empty() {
         Ok(())
     } else {

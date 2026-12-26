@@ -76,8 +76,8 @@ below); user can override per card.
 Only files with a copy count when folders are compared, so a member may also
 hold files that exist nowhere else. The report therefore names the counted
 files (`file_ids`), and deleting touches those only, never the whole folder.
-Before deleting, the UI checks that the copies in the kept folder still exist
-and asks for confirmation.
+After confirmation the server checks each pair against the scanned checksums
+and folder IDs before moving a copy to trash.
 
 Resolving a mirror cluster removes the duplicate-set rows it explains from
 the stray bucket.
@@ -137,7 +137,7 @@ heavy as the duplicate count, not the total file count.
     {
       "id": "mc-1",
       "folders": [
-        { "id": "...", "path": "Photos/2023", "file_count": 247, "file_ids": ["..."] },
+        { "id": "...", "path": "Photos/2023", "file_count": 247, "file_ids": ["..."], "checksums": {"...": "abc123..."} },
         { "id": "...", "path": "Backup/Photos/2023", "file_count": 247 },
         { "id": "...", "path": "Old/2023", "file_count": 247 }
       ],
@@ -221,15 +221,16 @@ file create / delete / move / restore. Not in v1.
 
 ## Deletion path
 
-The cleanup actions ("Delete the others", "Delete subset", "Delete selected
-stray") all reuse the existing `DELETE /api/files/{id}` handler — same
-soft-delete-to-trash semantics, same audit trail, same recoverability. No
-new deletion code.
+The client sends a `DELETE /api/files/{id}/duplicate` request for each
+selected file, with up to eight requests in flight. The JSON body contains
+the scanned `checksum`, the retained file's `keep_id`, and, for folder cards,
+`folder_id` and `keep_folder_id`. Only an explicit selection of every stray
+copy omits the retained ID.
 
-The frontend issues these in parallel with a small concurrency cap (≤ 8 at
-once) and a progress indicator. Once a card's deletions all complete, it
-disappears and the totals at the top recompute from a fresh
-`GET /api/duplicates` call.
+The server checks ownership, live status, folder IDs and matching checksums
+under the same locks used for content replacement. A stale pair returns 409.
+Successful requests use the regular trash and audit path. If some deletions
+fail, the page displays the problem and reloads the report.
 
 ## Frontend
 

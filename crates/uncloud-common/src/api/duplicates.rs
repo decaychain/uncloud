@@ -18,6 +18,17 @@ pub struct DuplicateFolder {
     /// The files counted here. The folder may hold others that exist only once.
     #[serde(default)]
     pub file_ids: Vec<String>,
+    #[serde(default)]
+    pub checksums: std::collections::HashMap<String, String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct DeleteDuplicate {
+    pub checksum: String,
+    pub folder_id: Option<String>,
+    /// Absent only when the user explicitly selected every stray copy.
+    pub keep_id: Option<String>,
+    pub keep_folder_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

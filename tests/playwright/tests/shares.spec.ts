@@ -69,6 +69,17 @@ test.describe("Shared folders", () => {
       });
       expect(shared.ok()).toBeTruthy();
 
+      const source = await upload(friend.request, unique("private") + ".txt", "draft");
+      const copy = await friend.request.post(`/api/files/${source.id}/copy`, {
+        data: { parent_id: folder.id, name: "public.txt" },
+      });
+      expect(copy.ok()).toBeTruthy();
+      const copied = await copy.json();
+      const { events } = await (await request.get("/api/sync-events")).json();
+      const activity = events.find((e: { resource_id: string }) => e.resource_id === copied.id);
+      expect(activity.path).toMatch(/\/public\.txt$/);
+      expect(JSON.stringify(activity)).not.toContain(source.name);
+
       await friend.goto(`/folder/${folder.id}`);
       await expect(friend.getByText("plan.txt")).toBeVisible();
       await upload(request, "new from the owner.txt", "text", { parentId: folder.id });

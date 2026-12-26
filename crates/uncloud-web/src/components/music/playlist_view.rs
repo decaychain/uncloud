@@ -266,7 +266,9 @@ pub fn PlaylistView(playlist_id: String) -> Element {
             }
 
             if let Some(problem) = (playlist.problem)() {
-                div { class: "alert alert-error text-sm break-words", "{problem}" }
+                div { class: "alert alert-error text-sm break-words", "{problem}"
+                    button { class: "btn btn-xs", onclick: move |_| playlist.retry(), "Reload" }
+                }
             }
 
             if track_list.is_empty() {
@@ -357,6 +359,7 @@ pub fn PlaylistView(playlist_id: String) -> Element {
                                             // instant drag.) Buttons and the grip cell call stop_propagation
                                             // so they never reach this handler.
                                             onpointerdown: move |e: Event<PointerData>| {
+                                                if (playlist.saving)() { return; }
                                                 let pt = e.pointer_type();
                                                 if pt != "touch" && pt != "pen" {
                                                     return;
@@ -402,6 +405,7 @@ pub fn PlaylistView(playlist_id: String) -> Element {
                                                 if !drag_idx.peek().is_some() {
                                                     return;
                                                 }
+                                                if (playlist.saving)() { return; }
                                                 let pt = e.pointer_type();
                                                 if pt == "touch" || pt == "pen" {
                                                     // Touch pointer is implicitly captured to the origin row,
@@ -427,6 +431,7 @@ pub fn PlaylistView(playlist_id: String) -> Element {
                                                     // regardless of pointer type. Stop propagation so the
                                                     // row doesn't also arm its long-press timer.
                                                     e.stop_propagation();
+                                                    if (playlist.saving)() { return; }
                                                     drag_idx.set(Some(idx));
                                                     drop_idx.set(Some(idx));
                                                     dragging.set(true);
@@ -473,6 +478,7 @@ pub fn PlaylistView(playlist_id: String) -> Element {
                                                     onpointerdown: move |e: Event<PointerData>| {
                                                         e.stop_propagation();
                                                     },
+                                                    disabled: (playlist.saving)(),
                                                     onclick: move |_| playlist.remove(file_id.clone()),
                                                     IconX { class: "w-3 h-3".to_string() }
                                                 }

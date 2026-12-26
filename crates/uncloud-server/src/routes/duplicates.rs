@@ -341,6 +341,7 @@ fn build_mirror_card(
     // For each cluster member, count files inside it that participate in
     // dup_sets entirely contained in member_set.
     let mut per_folder: HashMap<ObjectId, Vec<String>> = HashMap::new();
+    let mut checksums = HashMap::new();
     let mut total_bytes: i64 = 0;
     let mut explained_files_in_cluster: u32 = 0;
     for set in dup_sets {
@@ -354,6 +355,7 @@ fn build_mirror_card(
         for f in &set.files {
             if let Some(pid) = f.parent_id {
                 if member_set.contains(&pid) {
+                    checksums.insert(f.id.to_hex(), set.checksum.clone());
                     per_folder.entry(pid).or_default().push(f.id.to_hex());
                     count_in_set += 1;
                 }
@@ -382,6 +384,10 @@ fn build_mirror_card(
                 id: fid.to_hex(),
                 path,
                 file_count: file_ids.len() as u32,
+                checksums: file_ids
+                    .iter()
+                    .filter_map(|id| checksums.remove_entry(id))
+                    .collect(),
                 file_ids,
             }
         })
@@ -397,7 +403,11 @@ fn build_mirror_card(
         // single keeper instance for each duplicate set.
         // For simplicity, we report total instances across the cluster; the
         // UI shows "delete the others" = (folders.len() - 1) × file_count_per_folder.
-        file_count: per_folder.values().map(|f| f.len() as u32).min().unwrap_or(0),
+        file_count: per_folder
+            .values()
+            .map(|f| f.len() as u32)
+            .min()
+            .unwrap_or(0),
         total_bytes,
         suggested_keep_folder_id: suggested_keep_folder_id.to_hex(),
     })
@@ -412,6 +422,8 @@ fn build_subset_card(
 ) -> Option<SubsetPair> {
     let pair_set: HashSet<ObjectId> = [subset, superset].into_iter().collect();
 
+    let mut subset_checksums = HashMap::new();
+    let mut superset_checksums = HashMap::new();
     let mut subset_files: Vec<String> = Vec::new();
     let mut superset_files: Vec<String> = Vec::new();
     let mut total_bytes: i64 = 0;
@@ -434,6 +446,8 @@ fn build_subset_card(
         if !sub_in.is_empty() && !sup_in.is_empty() {
             // wasted = the subset's copies (assuming we keep the superset)
             total_bytes += set.size_bytes * sub_in.len() as i64;
+            subset_checksums.extend(sub_in.iter().map(|id| (id.clone(), set.checksum.clone())));
+            superset_checksums.extend(sup_in.iter().map(|id| (id.clone(), set.checksum.clone())));
             subset_files.extend(sub_in);
             superset_files.extend(sup_in);
         }
@@ -459,12 +473,14 @@ fn build_subset_card(
             id: subset.to_hex(),
             path: subset_path,
             file_count: subset_count,
+            checksums: subset_checksums,
             file_ids: subset_files,
         },
         superset: DuplicateFolder {
             id: superset.to_hex(),
             path: superset_path,
             file_count: superset_files.len() as u32,
+            checksums: superset_checksums,
             file_ids: superset_files,
         },
         file_count: subset_count,

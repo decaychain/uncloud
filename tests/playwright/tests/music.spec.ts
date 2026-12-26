@@ -48,12 +48,20 @@ test.describe("Music", () => {
         ? route.fulfill({ status: 500, json: { error: "Database is offline" } })
         : route.continue(),
     );
+    // A real outage can also prevent the reconciliation request.
+    const detail = `**/api/playlists/${list.id}`;
+    await page.route(detail, (route) => route.fulfill({ status: 503, body: "Offline" }));
+    const refresh = page.waitForResponse((r) => r.url().endsWith("/api/playlists/" + list.id) && r.status() === 503);
     const row = page.getByRole("row", { name: /\bb\b/ });
     await row.hover();
     await row.getByTitle("Remove from playlist").click();
     await expect(page.getByText("Database is offline")).toBeVisible();
+    await refresh;
     await expect.poll(() => titles(page)).toEqual(["a", "b", "c"]);
 
+    await page.unroute(detail);
+    await page.getByRole("button", { name: "Reload" }).click();
+    await expect.poll(() => titles(page)).toEqual(["a", "b", "c"]);
     await page.unroute("**/playlists/*/tracks");
     await row.hover();
     const saved = page.waitForResponse((r) => r.request().method() === "DELETE");

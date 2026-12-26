@@ -58,7 +58,9 @@ pub fn PlaylistSidePanel() -> Element {
             // Body
             div { class: "p-2 max-h-[60vh] overflow-y-auto",
                 if let Some(problem) = (playlist.problem)() {
-                    div { class: "text-sm text-error p-2 break-words", "{problem}" }
+                    div { class: "text-sm text-error p-2 break-words", "{problem}"
+                        button { class: "btn btn-xs", onclick: move |_| playlist.retry(), "Reload" }
+                    }
                 }
                 if (playlist.loading)() {
                     div { class: "flex items-center justify-center py-8",
@@ -126,6 +128,7 @@ pub fn PlaylistSidePanel() -> Element {
                                             button {
                                                 class: "btn btn-ghost btn-xs btn-circle shrink-0 text-error uc-reveal",
                                                 title: "Remove from playlist",
+                                                disabled: (playlist.saving)(),
                                                 onclick: move |_| playlist.remove(file_id.clone()),
                                                 IconX { class: "w-3 h-3".to_string() }
                                             }

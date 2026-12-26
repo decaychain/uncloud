@@ -204,6 +204,9 @@ fn ImageFeed(folder_id: Option<String>, by_date: bool) -> Element {
             }
             match result {
                 Ok(page) => {
+                    if page.images.is_empty() {
+                        lightbox_index.set(None);
+                    }
                     images.set(page.images);
                     next_cursor.set(page.next_cursor);
                     error.set(None);

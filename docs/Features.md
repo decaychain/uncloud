@@ -20,7 +20,7 @@ Detailed feature inventory. For the route table see [Architecture.md](Architectu
 
 ## Version History
 
-Every re-upload of an existing file archives the previous blob and creates a version record.
+Every re-upload of an existing file archives the previous blob and creates a version record. Folder readers can also read past versions, including versions from before sharing. Restoring a version requires write access.
 
 - **DB**: `file_versions` collection stores `{ file_id, version, storage_path, size_bytes, checksum, created_at }`; `files` doc has a `version: i32` field that increments
 - **API**: `GET /api/files/{id}/versions` (list), `GET /api/files/{file_id}/versions/{version_id}` (download), `POST /api/files/{file_id}/versions/{version_id}/restore` (promote to current)
@@ -338,11 +338,12 @@ mirrored backup folder shows as one card, not thousands.
 - **API**: `GET /api/duplicates` returns the full report
   (`mirror_clusters`, `subsets`, `stray_sets` plus a `total_wasted_bytes`
   summary).
-- **Bulk delete**: cards reuse `DELETE /api/files/{id}` (soft-delete to
-  trash) with a parallel-delete wrapper capped at 8 concurrent calls.
-  Mirror cards walk the to-be-deleted folder subtrees to gather every file
-  ID; subset cards delete every file inside the subset folder; stray cards
-  delete the user-selected files.
+- **Bulk delete** uses `DELETE /api/files/{id}/duplicate` for up to eight files
+  at a time. Mirror and subset cards pair each candidate with a retained copy
+  and send the scanned checksum and both folder IDs. The server checks both
+  files before moving the candidate to trash. A changed pair returns 409.
+  Stray cards also check the checksum and require a retained copy unless
+  the user explicitly selects all copies.
 - **Smart picker**: mirror clusters default to the shallowest path that
   doesn't match a backup-suggestive segment (`Backup`, `Archive`, `Old`,
   `Trash`, `.uncloud`); user can override via the dropdown.

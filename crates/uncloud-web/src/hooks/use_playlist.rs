@@ -23,7 +23,8 @@ pub struct Playlist {
     id: Signal<Option<String>>,
     retries: Signal<u32>,
     dirty: Signal<PlaylistDirtyTick>,
-    unsaved: Signal<u32>,
+    pub saving: Signal<bool>,
+    revision: Signal<u32>,
 }
 
 pub fn use_playlist(id: Option<String>) -> Playlist {
@@ -38,13 +39,16 @@ pub fn use_playlist(id: Option<String>) -> Playlist {
         id: use_signal(|| id.clone()),
         retries: use_signal(|| 0),
         dirty: use_context::<Signal<PlaylistDirtyTick>>(),
-        unsaved: use_signal(|| 0),
+        saving: use_signal(|| false),
+        revision: use_signal(|| 0),
     };
     let changes = use_library_changes();
     let mut last_request = use_signal(|| 0u32);
 
     if *this.id.peek() != id {
         this.id.set(id);
+        this.revision += 1;
+        this.saving.set(false);
         this.name.set(String::new());
         this.description.set(None);
         this.tracks.write().clear();
@@ -58,16 +62,20 @@ pub fn use_playlist(id: Option<String>) -> Playlist {
         let _ = (this.dirty)();
         let _ = (this.retries)();
         let _ = changes();
-        let request = *last_request.peek() + 1;
-        last_request.set(request);
         let Some(id) = (this.id)() else {
             return;
         };
+        if *this.saving.peek() {
+            return;
+        }
+        let revision = *this.revision.peek();
+        let request = *last_request.peek() + 1;
+        last_request.set(request);
         spawn(async move {
             let result = use_playlists::get_playlist(&id).await;
             // With changes on their way this answer is already out of date.
             // They ask again when they are through.
-            if *last_request.peek() != request || *this.unsaved.peek() > 0 {
+            if *last_request.peek() != request || *this.revision.peek() != revision {
                 return;
             }
             match result {
@@ -96,6 +104,7 @@ pub fn use_playlist(id: Option<String>) -> Playlist {
 impl Playlist {
     pub fn retry(mut self) {
         self.loading.set(true);
+        self.problem.set(None);
         self.load_error.set(None);
         self.retries += 1;
     }
@@ -104,8 +113,14 @@ impl Playlist {
         let Some(id) = self.id.peek().clone() else {
             return;
         };
+        if *self.saving.peek() {
+            return;
+        }
+        let before = self.tracks.peek().clone();
         self.tracks.write().retain(|t| t.file.id != file_id);
-        self.save(async move { use_playlists::remove_from_playlist(&id, &[&file_id]).await });
+        self.save(before, async move {
+            use_playlists::remove_from_playlist(&id, &[&file_id]).await
+        });
     }
 
     /// Move the track at `from` to the place of the one at `to`.
@@ -113,9 +128,10 @@ impl Playlist {
         let Some(id) = self.id.peek().clone() else {
             return;
         };
-        if from == to || from >= self.tracks.peek().len() {
+        if *self.saving.peek() || from == to || from >= self.tracks.peek().len() {
             return;
         }
+        let before = self.tracks.peek().clone();
         let ids: Vec<String> = {
             let mut tracks = self.tracks.write();
             let track = tracks.remove(from);
@@ -123,26 +139,34 @@ impl Playlist {
             tracks.insert(to, track);
             tracks.iter().map(|t| t.file.id.clone()).collect()
         };
-        self.save(async move {
+        self.save(before, async move {
             let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
             use_playlists::reorder_playlist(&id, &ids).await
         });
     }
 
-    /// Everybody showing playlists reloads afterwards, and so does this one,
-    /// which also takes back what could not be saved.
-    fn save(mut self, request: impl Future<Output = Result<(), String>> + 'static) {
-        self.unsaved += 1;
+    /// One edit at a time so rollback never discards a later edit. A failed
+    /// write must be reversible even when the subsequent refresh also fails.
+    fn save(
+        mut self,
+        before: Vec<TrackResponse>,
+        request: impl Future<Output = Result<(), String>> + 'static,
+    ) {
+        self.revision += 1;
+        let revision = *self.revision.peek();
+        self.saving.set(true);
         self.problem.set(None);
         spawn(async move {
-            if let Err(e) = request.await {
-                self.problem.set(Some(e));
+            let result = request.await;
+            if *self.revision.peek() == revision {
+                if let Err(e) = result {
+                    self.tracks.set(before);
+                    self.problem.set(Some(e));
+                }
+                self.saving.set(false);
             }
-            self.unsaved -= 1;
-            if *self.unsaved.peek() == 0 {
-                let next = self.dirty.peek().0.wrapping_add(1);
-                self.dirty.set(PlaylistDirtyTick(next));
-            }
+            let next = self.dirty.peek().0.wrapping_add(1);
+            self.dirty.set(PlaylistDirtyTick(next));
         });
     }
 }
