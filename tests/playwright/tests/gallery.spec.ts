@@ -1,6 +1,63 @@
 import { test, expect } from "@playwright/test";
 import { randomUUID } from "crypto";
+import type { APIRequestContext, Page } from "@playwright/test";
 import { createFolder, png, upload } from "../helpers/files";
+
+type Answer = "send" | "fail";
+
+/** An album of `total` made-up images whose answers a test can hold back. */
+async function openLongAlbum(page: Page, request: APIRequestContext, total: number) {
+  const folder = await createFolder(request, `long-${randomUUID().slice(0, 8)}`);
+  await request.put(`/api/folders/${folder.id}`, { data: { gallery_include: "include" } });
+  const options = { mimeType: "image/png", parentId: folder.id };
+  const real = await upload(request, "real.png", png(9, 9, 9), options);
+  const names = Array.from({ length: total }, (_, i) => `image-${i}.png`);
+  const files = names.map((name, i) => ({
+    ...real,
+    name,
+    id: i.toString(16).padStart(24, "0"),
+  }));
+
+  const held = new Map<string, Promise<Answer>>();
+  const asked: string[] = [];
+  await page.route(/\/gallery\?/, async (route) => {
+    const query = new URL(route.request().url()).searchParams;
+    const cursor = query.get("cursor");
+    const kind = cursor ?? (query.has("limit") ? "reload" : "first");
+    asked.push(kind);
+    const answer = held.get(kind);
+    held.delete(kind);
+    if ((await answer) === "fail") {
+      await route.fulfill({ status: 503, body: "Too busy" });
+      return;
+    }
+    const start = Number(cursor ?? 0);
+    const end = start + Number(query.get("limit") ?? 60);
+    await route.fulfill({
+      json: {
+        files: files.slice(start, end),
+        next_cursor: end < total ? String(end) : null,
+      },
+    });
+  });
+  await page.goto(`/gallery/album/${folder.id}`);
+  const images = page.locator("div[title^='image-']");
+  await expect(images).toHaveCount(60);
+
+  return {
+    names,
+    images,
+    asked: (kind: string) => asked.filter((k) => k === kind).length,
+    /** Hold back the next answer of this kind until the returned call. */
+    hold(kind: string) {
+      let release!: (answer: Answer) => void;
+      held.set(kind, new Promise((resolve) => (release = resolve)));
+      return release;
+    },
+    change: () => upload(request, `${randomUUID()}.png`, png(1, 1, 1), options),
+    titles: () => images.evaluateAll((all) => all.map((e) => e.getAttribute("title"))),
+  };
+}
 
 test.describe("Gallery", () => {
   test("new images appear without closing the open one", async ({ page, request }) => {
@@ -44,6 +101,8 @@ test.describe("Gallery", () => {
     test.setTimeout(60_000);
     const folder = await createFolder(request, `many-${randomUUID().slice(0, 8)}`);
     await request.put(`/api/folders/${folder.id}`, { data: { gallery_include: "include" } });
+    // Reloads after live updates would remove the error.
+    await page.route(/\/events(\?|$)/, (route) => route.fulfill({ status: 204 }));
     const total = 120;
     for (let start = 0; start < total; start += 10) {
       await Promise.all(
@@ -70,5 +129,49 @@ test.describe("Gallery", () => {
     await expect(images).toHaveCount(total);
     const titles = await images.evaluateAll((all) => all.map((e) => e.getAttribute("title")));
     expect(new Set(titles).size).toBe(total);
+  });
+
+  for (const answer of ["send", "fail"] as const) {
+    const outcome = answer === "send" ? "works" : "fails";
+    test(`scrolling goes on when a live reload in between ${outcome}`, async ({
+      page,
+      request,
+    }) => {
+      const album = await openLongAlbum(page, request, 260);
+      // A reload asks for 200 at a time, so the next one ends at the same place.
+      await album.change();
+      await expect(album.images).toHaveCount(200);
+
+      const releasePage = album.hold("200");
+      await album.images.last().scrollIntoViewIfNeeded();
+      await expect.poll(() => album.asked("200")).toBe(1);
+      const releaseReload = album.hold("reload");
+      const reloads = album.asked("reload");
+      await album.change();
+      await expect.poll(() => album.asked("reload")).toBeGreaterThan(reloads);
+      releaseReload(answer);
+      releasePage("send");
+
+      await expect.poll(album.titles).toEqual(album.names);
+    });
+  }
+
+  test("a page that arrives after a live reload is not added twice", async ({
+    page,
+    request,
+  }) => {
+    const album = await openLongAlbum(page, request, 260);
+    const releaseReload = album.hold("reload");
+    const releasePage = album.hold("60");
+    await album.change();
+    await expect.poll(() => album.asked("reload")).toBe(1);
+    await album.images.last().scrollIntoViewIfNeeded();
+    await expect.poll(() => album.asked("60")).toBe(1);
+    releaseReload("send");
+    await expect.poll(() => album.images.count()).toBeGreaterThanOrEqual(200);
+    releasePage("send");
+
+    await album.images.last().scrollIntoViewIfNeeded();
+    await expect.poll(album.titles).toEqual(album.names);
   });
 });

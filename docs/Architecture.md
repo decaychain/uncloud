@@ -444,6 +444,7 @@ All authenticated routes are mounted under both `/api/...` and `/api/v1/...`. Th
 | `/api/files/{id}` | GET/PUT/DELETE | Get/update/delete file |
 | `/api/files/{id}/download` | GET | Download file (range support) |
 | `/api/files/{id}/copy` | POST | Copy file |
+| `/api/files/{id}/duplicate` | DELETE | Trash one copy of a duplicate; 409 if it or the copy to keep changed since the scan |
 | `/api/files/{id}/thumb` | GET | Get thumbnail |
 | `/api/files/{id}/content` | POST | Replace file content (`?expected_checksum=` refuses with 409 if it changed) |
 | `/api/files/{id}/versions` | GET | List versions |

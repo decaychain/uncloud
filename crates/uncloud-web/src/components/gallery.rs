@@ -165,6 +165,7 @@ fn ImageFeed(folder_id: Option<String>, by_date: bool) -> Element {
     let mut retries = use_signal(|| 0u32);
     // Answers for another folder, or from before the last reload, are dropped.
     let mut generation = use_signal(|| 0u32);
+    let mut finished_reloads = use_signal(|| 0u32);
     let changes = use_library_changes();
 
     let mut folder = use_signal(|| folder_id.clone());
@@ -218,6 +219,7 @@ fn ImageFeed(folder_id: Option<String>, by_date: bool) -> Element {
             }
             loading.set(false);
             loading_more.set(false);
+            finished_reloads += 1;
         });
     });
 
@@ -229,12 +231,15 @@ fn ImageFeed(folder_id: Option<String>, by_date: bool) -> Element {
             return;
         };
         let folder = folder.peek().clone();
-        let mine = *generation.peek();
+        // A page asked for during a reload no longer follows what is shown
+        // once that reload is done.
+        let position = move || (*generation.peek(), *finished_reloads.peek());
+        let mine = position();
         loading_more.set(true);
         more_error.set(None);
         spawn(async move {
             let result = use_files::list_gallery(Some(&cursor), None, folder.as_deref()).await;
-            if *generation.peek() != mine {
+            if position() != mine {
                 return;
             }
             match result {
@@ -312,10 +317,11 @@ fn ImageFeed(folder_id: Option<String>, by_date: bool) -> Element {
                     button { class: "btn btn-sm", onclick: move |_| load_more(), "Retry" }
                 }
             } else {
-                // A new sentinel for every page: one that stays in view does
-                // not report again.
+                // A new sentinel for every page and after every reload, which
+                // drops a page on its way: one that stays in view does not
+                // report again.
                 for cursor in next_cursor() {
-                    div { key: "{cursor}", class: "flex justify-center py-6",
+                    div { key: "{cursor}-{finished_reloads}", class: "flex justify-center py-6",
                         if loading_more() {
                             span { class: "loading loading-spinner loading-sm" }
                         }
