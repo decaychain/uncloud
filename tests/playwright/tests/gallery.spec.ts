@@ -6,7 +6,7 @@ import { createFolder, png, upload } from "../helpers/files";
 type Answer = "send" | "fail";
 
 /** An album of `total` made-up images whose answers a test can hold back. */
-async function openLongAlbum(page: Page, request: APIRequestContext, total: number) {
+async function openLongAlbum(page: Page, request: APIRequestContext, total: number, legacy = false) {
   const folder = await createFolder(request, `long-${randomUUID().slice(0, 8)}`);
   await request.put(`/api/folders/${folder.id}`, { data: { gallery_include: "include" } });
   const options = { mimeType: "image/png", parentId: folder.id };
@@ -25,13 +25,22 @@ async function openLongAlbum(page: Page, request: APIRequestContext, total: numb
   const frozen = new Set<string>();
   const held = new Map<string, Promise<Answer>>();
   const asked: string[] = [];
+  if (legacy) {
+    await page.route(/\/api\/files\/[a-f0-9]{24}$/, (route) => {
+      asked.push("metadata");
+      const file = files.find((f) => route.request().url().endsWith("/" + f.id));
+      return file ? route.fulfill({ json: file }) : route.fulfill({ status: 404 });
+    });
+  }
   await page.route(/\/gallery\?/, async (route) => {
     const query = new URL(route.request().url()).searchParams;
     const fileId = query.get("file_id");
     if (fileId) {
       asked.push("lookup");
       await route.fulfill({
-        json: { files: files.filter((f) => f.id === fileId), next_cursor: null },
+        json: legacy
+          ? { files: files.slice(0, 1), next_cursor: "1" }
+          : { files: files.filter((f) => f.id === fileId), next_cursor: null },
       });
       return;
     }
@@ -344,22 +353,59 @@ test.describe("Gallery", () => {
     expect(album.asked("200")).toBe(0);
   });
 
+  test("a legacy album follows a re-dated photo into older pages", async ({ page, request }) => {
+    const album = await openLongAlbum(page, request, 260, true);
+    await album.images.nth(3).click();
+    await expect(page.getByText("4 / 60")).toBeVisible();
+    album.move(3, 259, "2001-01-01T00:00:00Z");
+    await album.change();
+    await expect(page.getByText("260 / 260")).toBeVisible();
+    await expect(page.locator("p", { hasText: "image-3.png" })).toBeVisible();
+    expect(album.asked("metadata")).toBeGreaterThan(0);
+  });
+
+  test("a legacy album keeps the last visible photo open across an upload", async ({ page, request }) => {
+    const album = await openLongAlbum(page, request, 260, true);
+    await album.change();
+    await expect(album.images).toHaveCount(200);
+    const release = album.hold("200");
+    await album.images.last().click();
+    await expect(page.getByText("200 / 200")).toBeVisible();
+    await expect.poll(() => album.asked("200")).toBeGreaterThan(0);
+    album.prepend();
+    await album.change();
+    await expect(page.getByText("201 / 261")).toBeVisible();
+    await expect(page.locator("p", { hasText: "image-199.png" })).toBeVisible();
+    expect(album.asked("metadata")).toBeGreaterThan(0);
+    release("send");
+  });
+
+  test("a legacy metadata outage keeps the viewer open until recovery", async ({ page, request }) => {
+    const album = await openLongAlbum(page, request, 260, true);
+    await album.images.nth(3).click();
+    await expect(page.getByText("4 / 60")).toBeVisible();
+    album.move(3, 259, "2001-01-01T00:00:00Z");
+    const metadata = /\/api\/files\/[a-f0-9]{24}$/;
+    await page.route(metadata, (route) => route.fulfill({ status: 503 }), { times: 1 });
+    const outage = page.waitForResponse((response) =>
+      metadata.test(response.url()) && response.status() === 503,
+    );
+    await album.change();
+    await outage;
+    await album.change();
+    await expect(page.getByText("260 / 260")).toBeVisible();
+    await expect(page.locator("p", { hasText: "image-3.png" })).toBeVisible();
+  });
+
   test("a server without the file filter does not cause a full scan", async ({ page, request }) => {
-    const album = await openLongAlbum(page, request, 1000);
-    let lookups = 0;
-    await page.route(/file_id=/, (route) => {
-      lookups++;
-      const url = new URL(route.request().url());
-      url.searchParams.delete("file_id");
-      return route.fallback({ url: url.toString() });
-    });
+    const album = await openLongAlbum(page, request, 1000, true);
     await album.images.nth(3).click();
     await expect(page.getByText("4 / 60")).toBeVisible();
     album.remove(3);
     await album.change();
     await expect(page.locator("p", { hasText: "image-3.png" })).toBeHidden();
     await expect(album.images).toHaveCount(200);
-    expect(lookups).toBeGreaterThan(0);
+    expect(album.asked("metadata")).toBeGreaterThan(0);
     expect(album.asked("200")).toBe(0);
   });
 

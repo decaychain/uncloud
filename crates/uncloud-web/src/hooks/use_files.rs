@@ -17,15 +17,25 @@ pub async fn list_contents(
 }
 
 pub async fn get_file(file_id: &str) -> Result<FileResponse, String> {
+    find_file(file_id)
+        .await?
+        .ok_or_else(|| "File not found".into())
+}
+
+/// Only a missing file is definitive. Network and server errors stay errors.
+pub async fn find_file(file_id: &str) -> Result<Option<FileResponse>, String> {
     let response = api::get(&format!("/files/{}", file_id))
         .send()
         .await
         .map_err(|e| e.to_string())?;
 
-    if response.ok() {
+    if response.status() == 404 {
+        Ok(None)
+    } else if response.ok() {
         response
             .json::<FileResponse>()
             .await
+            .map(Some)
             .map_err(|e| e.to_string())
     } else {
         Err(api::error_text(response).await)

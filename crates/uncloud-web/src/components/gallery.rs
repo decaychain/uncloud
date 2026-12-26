@@ -133,9 +133,14 @@ async fn read_page(
     folder_id: Option<&str>,
     file_id: Option<&str>,
 ) -> Result<GalleryResponse, String> {
+    bounded(use_files::list_gallery(cursor, limit, folder_id, file_id)).await
+}
+
+async fn bounded<T>(
+    read: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
     use futures::future::{select, Either};
     let timeout = gloo_timers::future::TimeoutFuture::new(30_000);
-    let read = use_files::list_gallery(cursor, limit, folder_id, file_id);
     futures::pin_mut!(read);
     match select(read, timeout).await {
         Either::Left((result, _)) => result,
@@ -174,6 +179,40 @@ impl ReloadImages {
     }
 }
 
+enum PhotoLocation {
+    Missing,
+    InFeed,
+    // Older servers can confirm existence but not timeline inclusion.
+    Legacy(chrono::DateTime<chrono::FixedOffset>),
+}
+
+fn photo_date(file: &FileResponse) -> Result<chrono::DateTime<chrono::FixedOffset>, String> {
+    chrono::DateTime::parse_from_rfc3339(gallery_date(file)).map_err(|e| e.to_string())
+}
+
+async fn locate_photo(folder_id: Option<&str>, id: &str) -> Result<PhotoLocation, String> {
+    let check = read_page(None, Some(1), folder_id, Some(id)).await?;
+    if check.files.is_empty() {
+        return Ok(PhotoLocation::Missing);
+    }
+    if check.files.iter().any(|file| file.id == id) {
+        return Ok(PhotoLocation::InFeed);
+    }
+
+    // An unrelated image means the server ignored file_id. Use the current
+    // capture date to bound the search, and only display actual gallery rows.
+    let Some(file) = bounded(use_files::find_file(id)).await? else {
+        return Ok(PhotoLocation::Missing);
+    };
+    if file.id != id
+        || !file.mime_type.starts_with("image/")
+        || folder_id.is_some_and(|folder| file.parent_id.as_deref() != Some(folder))
+    {
+        return Ok(PhotoLocation::Missing);
+    }
+    Ok(PhotoLocation::Legacy(photo_date(&file)?))
+}
+
 /// Recheck the visible range after every await. Scrolling and lightbox
 /// navigation can advance while a replacement list is being assembled.
 async fn load_newest(
@@ -184,7 +223,7 @@ async fn load_newest(
     let limit = (!images.peek().is_empty()).then_some(200);
     let mut loaded = ReloadImages::default();
     let mut cursor = None;
-    let mut following = None;
+    let mut following: Option<(String, PhotoLocation)> = None;
     'pages: loop {
         let page = read_page(cursor.as_deref(), limit, folder_id, None).await?;
         loaded.extend(page.files);
@@ -204,22 +243,24 @@ async fn load_newest(
             if loaded.positions.contains_key(&id) {
                 break 'pages;
             }
-            if following.as_ref() == Some(&id) {
-                break;
-            }
-            let check = read_page(None, Some(1), folder_id, Some(&id)).await?;
-            if *open_image.peek() != Some(id.clone()) {
-                continue;
-            }
-            // Older servers ignore `file_id` and answer with another image.
-            if check.files.iter().all(|f| f.id != id) {
-                if loaded.positions.len() >= images.peek().len() {
-                    break 'pages;
+            let Some((_, location)) = following.as_ref().filter(|(target, _)| target == &id) else {
+                let location = locate_photo(folder_id, &id).await?;
+                following = Some((id, location));
+                continue; // scrolling or navigation may have changed the target
+            };
+            match location {
+                PhotoLocation::Missing => break 'pages,
+                PhotoLocation::InFeed => break,
+                PhotoLocation::Legacy(date) => {
+                    // The server sorts by descending date, then descending ID.
+                    if let Some(Some(last)) = loaded.slots.last() {
+                        if (photo_date(last)?, &last.id) <= (*date, &id) {
+                            break 'pages;
+                        }
+                    }
+                    break;
                 }
-                break;
             }
-            following = Some(id);
-            break;
         }
     }
     Ok(GalleryResponse {
