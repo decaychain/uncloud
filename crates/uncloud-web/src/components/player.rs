@@ -99,6 +99,16 @@ fn media_session_metadata_from(state: &PlayerState) {
     media_session::set_metadata(&title, &artist, &album, artwork.as_deref());
 }
 
+/// Where a track goes on when the queue around it changes. One that has played
+/// to its end starts again, or the player would skip it.
+fn resume_position(current: f64, duration: f64) -> f64 {
+    if duration > 0.0 && current >= duration - 0.5 {
+        0.0
+    } else {
+        current
+    }
+}
+
 /// Hash the queue + current index as a simple signature so the native-mode
 /// driver can tell "queue changed" (needs `set_queue`) apart from "user
 /// clicked prev/next inside the same queue" (only needs `seek_to_item`).
@@ -218,7 +228,7 @@ pub fn Player() -> Element {
             // Switching shuffle reorders the queue around the current track,
             // which must not start over.
             let position = if *last_src.peek() == source {
-                *current_secs.peek()
+                resume_position(*current_secs.peek(), *duration.peek())
             } else {
                 duration.set(0.0);
                 0.0
@@ -771,5 +781,18 @@ pub fn Player() -> Element {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_finished_track_starts_again_and_a_playing_one_goes_on() {
+        assert_eq!(resume_position(180.0, 180.0), 0.0);
+        assert_eq!(resume_position(179.8, 180.0), 0.0);
+        assert_eq!(resume_position(42.0, 180.0), 42.0);
+        assert_eq!(resume_position(42.0, 0.0), 42.0);
     }
 }

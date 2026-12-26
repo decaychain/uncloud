@@ -1370,13 +1370,13 @@ async fn soft_delete_folder_contents(
         state.events.emit_file_deleted(user_id, &file).await;
     }
 
-    // Remove deleted files from any playlists
+    // Playlists of people the folder is shared with can hold its tracks too.
     if !deleted_file_ids.is_empty() {
         let _ = state
             .db
             .collection::<bson::Document>("playlists")
             .update_many(
-                doc! { "owner_id": user_id },
+                doc! { "tracks.file_id": { "$in": &deleted_file_ids } },
                 doc! { "$pull": { "tracks": { "file_id": { "$in": &deleted_file_ids } } } },
             )
             .await;

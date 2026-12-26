@@ -178,7 +178,13 @@ async fn subsonic_app_password_browses_and_streams_music() {
         );
     }
 
-    for method in ["star", "unstar", "setRating", "createBookmark", "deleteBookmark"] {
+    for method in [
+        "star",
+        "unstar",
+        "setRating",
+        "createBookmark",
+        "deleteBookmark",
+    ] {
         let response: Value = app
             .server
             .get(&format!("/rest/{method}.view?{base}&id=1"))
@@ -204,8 +210,7 @@ async fn subsonic_app_password_browses_and_streams_music() {
         ))
         .await
         .json();
-    let indexed_folder_id = indexes["subsonic-response"]["indexes"]["index"][0]["artist"][0]
-        ["id"]
+    let indexed_folder_id = indexes["subsonic-response"]["indexes"]["index"][0]["artist"][0]["id"]
         .as_str()
         .expect("indexed folder id");
     let indexed_directory: Value = app
@@ -381,5 +386,125 @@ async fn subsonic_app_password_browses_and_streams_music() {
     stream.assert_status(StatusCode::PARTIAL_CONTENT);
     assert_eq!(stream.as_bytes(), &bytes[..7]);
 
+    app.cleanup().await;
+}
+
+async fn subsonic_login(app: &TestApp, username: &str) -> String {
+    let created: Value = app
+        .server
+        .post("/api/subsonic/credentials")
+        .json(&serde_json::json!({ "label": "test client" }))
+        .await
+        .json();
+    let password = created["app_password"].as_str().expect("app password");
+    let token = hex::encode(Md5::digest(format!("{password}abcdef")));
+    format!("u={username}&t={token}&s=abcdef&v=1.16.1&c=test&f=json")
+}
+
+#[tokio::test]
+async fn playlist_edits_count_only_the_tracks_the_client_was_shown() {
+    let app = TestApp::with_config(|config| {
+        config.secrets.master_key = Some(TEST_KEY.to_string());
+    })
+    .await;
+    app.register_and_login("bob").await;
+    app.register_and_login("alice").await;
+    let folder = async |name: &str, parent: Option<&str>| -> String {
+        let created: Value = app
+            .server
+            .post("/api/folders")
+            .json(&serde_json::json!({ "name": name, "parent_id": parent }))
+            .await
+            .json();
+        created["id"].as_str().unwrap().to_string()
+    };
+    let private = folder("Private", None).await;
+    let shared = folder("Shared", Some(&private)).await;
+    let hidden = folder("Not in the library", Some(&private)).await;
+    for id in [&shared, &hidden] {
+        app.server
+            .post("/api/folder-shares")
+            .json(&serde_json::json!({
+                "folder_id": id,
+                "grantee_username": "bob",
+                "permission": "read_write",
+            }))
+            .await
+            .assert_status(StatusCode::CREATED);
+    }
+    let mut tracks = Vec::new();
+    for (name, folder) in [("0.mp3", &hidden), ("1.mp3", &shared), ("2.mp3", &shared)] {
+        let file = app
+            .upload_to_folder(name, name.as_bytes(), "audio/mpeg", folder)
+            .await;
+        tracks.push(file["id"].as_str().unwrap().to_string());
+    }
+
+    app.login("bob", "password123!").await;
+    app.server
+        .put(&format!("/api/folders/{shared}"))
+        .json(&serde_json::json!({ "music_include": "include" }))
+        .await
+        .assert_status_ok();
+    let playlist: Value = app
+        .server
+        .post("/api/playlists")
+        .json(&serde_json::json!({ "name": "Mix" }))
+        .await
+        .json();
+    let playlist = playlist["id"].as_str().unwrap();
+    app.server
+        .post(&format!("/api/playlists/{playlist}/tracks"))
+        .json(&serde_json::json!({ "file_ids": tracks }))
+        .await
+        .assert_status(StatusCode::NO_CONTENT);
+
+    let base = subsonic_login(&app, "bob").await;
+    let lists: Value = app
+        .server
+        .get(&format!("/rest/getPlaylists.view?{base}"))
+        .await
+        .json();
+    let id = lists["subsonic-response"]["playlists"]["playlist"][0]["id"]
+        .as_str()
+        .unwrap();
+    let shown: Value = app
+        .server
+        .get(&format!("/rest/getPlaylist.view?{base}&id={id}"))
+        .await
+        .json();
+    assert!(!shown.to_string().contains("Private"));
+    let shown = shown["subsonic-response"]["playlist"]["entry"]
+        .as_array()
+        .unwrap();
+    let paths: Vec<_> = shown.iter().map(|s| s["path"].as_str().unwrap()).collect();
+    assert_eq!(
+        paths,
+        [
+            "Unknown Artist/Unknown Album/1.mp3",
+            "Unknown Artist/Unknown Album/2.mp3"
+        ]
+    );
+
+    let updated: Value = app
+        .server
+        .get(&format!(
+            "/rest/updatePlaylist.view?{base}&playlistId={id}&songIndexToRemove=0"
+        ))
+        .await
+        .json();
+    assert_eq!(updated["subsonic-response"]["status"], "ok");
+    let left: Value = app
+        .server
+        .get(&format!("/api/playlists/{playlist}"))
+        .await
+        .json();
+    let left: Vec<_> = left["tracks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(left, [&tracks[0], &tracks[2]]);
     app.cleanup().await;
 }

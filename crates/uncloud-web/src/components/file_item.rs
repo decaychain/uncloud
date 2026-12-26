@@ -134,6 +134,7 @@ pub fn FileItem(
                             rsx! {
                                 img {
                                     class: "w-full h-32 object-cover rounded-t-xl",
+                                    draggable: "false",
                                     src,
                                     onerror: move |_| ver_when_failed.set(Some(thumbnail_ver)),
                                 }

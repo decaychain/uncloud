@@ -14,7 +14,7 @@ use crate::error::{AppError, Result};
 use crate::middleware::AuthUser;
 use crate::models::{File, Folder, FolderShare, MusicCategory};
 use crate::routes::files::{
-    PagePosition, build_folder_path, file_to_response, resolve_included_folder_ids_by,
+    PagePosition, build_folder_path, build_shared_folder_path, file_to_response, resolve_included_folder_ids_by,
 };
 use crate::services::sharing::require_readable_folder;
 use crate::services::sync_log::escape_regex;
@@ -255,7 +255,9 @@ pub async fn list_music_folders(
                 folder_id: folder.id.to_hex(),
                 parent_folder_id,
                 name: folder.name.clone(),
-                path: build_folder_path(folder.id, &shared_by_id),
+                path: build_shared_folder_path(folder.id, &shared_by_id, |id| {
+                    shared_folder_ids.contains(&id)
+                }),
                 track_count: s.track_count,
                 cover_file_id: s.cover_file_id.map(|id| id.to_hex()),
                 has_children: false,
@@ -355,7 +357,7 @@ async fn list_music_folders_by_explicit_ids(
                         folder_effective_music_included(pid, &owned_by_id).then(|| pid.to_hex())
                     }),
                     name: folder.name.clone(),
-                    path: build_owned_folder_path(*folder_id, &owned_by_id),
+                    path: build_loaded_folder_path(*folder_id, &owned_by_id, |_| true),
                     track_count: 0,
                     cover_file_id: None,
                     has_children: false,
@@ -382,7 +384,9 @@ async fn list_music_folders_by_explicit_ids(
                         .then(|| pid.to_hex())
                 }),
                 name: folder.name.clone(),
-                path: build_owned_folder_path(*folder_id, &shared_by_id),
+                path: build_loaded_folder_path(*folder_id, &shared_by_id, |id| {
+                    shared_folder_accessible(id, &shared_by_id, &share_roots_by_owner)
+                }),
                 track_count: 0,
                 cover_file_id: None,
                 has_children: false,
@@ -509,9 +513,13 @@ fn shared_folder_accessible(
     false
 }
 
-fn build_owned_folder_path(folder_id: ObjectId, by_id: &HashMap<ObjectId, Folder>) -> String {
+fn build_loaded_folder_path(
+    folder_id: ObjectId,
+    by_id: &HashMap<ObjectId, Folder>,
+    is_visible: impl Fn(ObjectId) -> bool,
+) -> String {
     let refs: HashMap<ObjectId, &Folder> = by_id.iter().map(|(id, folder)| (*id, folder)).collect();
-    build_folder_path(folder_id, &refs)
+    build_shared_folder_path(folder_id, &refs, is_visible)
 }
 
 async fn explicit_folder_child_parent_ids(

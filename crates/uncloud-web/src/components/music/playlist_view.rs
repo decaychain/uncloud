@@ -95,6 +95,21 @@ pub fn PlaylistView(playlist_id: String) -> Element {
         }
     });
 
+    // Rows are dragged by index, which means another track once the list has
+    // changed elsewhere.
+    let order = use_memo(move || {
+        let tracks = playlist.tracks.read();
+        tracks.iter().map(|t| t.file.id.clone()).collect::<Vec<_>>()
+    });
+    use_effect(move || {
+        let _ = order();
+        drag_idx.set(None);
+        drop_idx.set(None);
+        dragging.set(false);
+        press_origin.set(None);
+        press_seq += 1;
+    });
+
     let pid_for_rename = playlist_id.clone();
     let pid_for_delete = playlist_id.clone();
 

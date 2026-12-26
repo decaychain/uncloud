@@ -177,13 +177,17 @@ pub fn take_chosen(event: &Event<FormData>) -> Vec<web_sys::File> {
     files
 }
 
-/// Whether files, and not some text or element of the page, are being dragged.
+/// Whether files, and not some text or element of a page, are being dragged.
+/// Browsers offer a dragged image as a file too, but along with its HTML.
 pub fn carries_files(event: &Event<DragData>) -> bool {
     event
         .data()
         .downcast::<web_sys::DragEvent>()
         .and_then(|e| e.data_transfer())
-        .is_some_and(|data| data.types().includes(&"Files".into(), 0))
+        .is_some_and(|data| {
+            let types = data.types();
+            types.includes(&"Files".into(), 0) && !types.includes(&"text/html".into(), 0)
+        })
 }
 
 pub fn dropped_files(event: &Event<DragData>) -> Vec<web_sys::File> {

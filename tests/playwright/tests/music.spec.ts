@@ -72,6 +72,37 @@ test.describe("Music", () => {
     await expect.poll(() => titles(page)).toEqual(["a", "c"]);
   });
 
+  test("a list that changes during a drag does not move another track", async ({ page, request }) => {
+    const { files } = await tracks(request, ["a.wav", "b.wav", "c.wav", "d.wav"]);
+    const list = await playlist(request, files);
+    await page.goto(`/music/playlist/${list.id}`);
+    await expect.poll(() => titles(page)).toEqual(["a", "b", "c", "d"]);
+    let reorders = 0;
+    page.on("request", (r) => {
+      if (r.url().endsWith("/reorder")) reorders++;
+    });
+    const row = (n: number) => page.locator("tbody tr").nth(n);
+    const drag = async (from: number, to: number, meanwhile = async () => {}) => {
+      await row(from).locator("td").first().hover();
+      await page.mouse.down();
+      await row(to).hover();
+      await meanwhile();
+      await row(to).hover({ position: { x: 90, y: 8 } });
+      await page.mouse.up();
+    };
+    await drag(2, 1, async () => {
+      await request.delete(`/api/files/${files[0].id}`);
+      await expect.poll(() => titles(page)).toEqual(["b", "c", "d"]);
+    });
+    await page.waitForTimeout(500);
+    expect(reorders).toBe(0);
+    expect(await titles(page)).toEqual(["b", "c", "d"]);
+
+    await drag(2, 0);
+    await expect.poll(() => titles(page)).toEqual(["d", "b", "c"]);
+    expect(reorders).toBe(1);
+  });
+
   test("shuffle plays every track once", async ({ page, request }) => {
     const names = ["1.wav", "2.wav", "3.wav", "4.wav"];
     const { files } = await tracks(request, names);

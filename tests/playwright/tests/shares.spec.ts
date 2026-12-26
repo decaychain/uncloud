@@ -112,4 +112,64 @@ test.describe("Shared folders", () => {
     await page.goto(`/folder/${folder.id}`);
     await expect(page.getByText("plan.txt")).toBeVisible();
   });
+
+  test("each tab shows its own shares when switching between them", async ({
+    page,
+    request,
+    browser,
+    baseURL,
+  }) => {
+    const me = await (await request.get("/api/auth/me")).json();
+    const friend = await openAsFriend(browser, request, baseURL!);
+    try {
+      const mine = await createFolder(request, unique("mine"));
+      const theirs = await createFolder(friend.request, unique("theirs"));
+      const share = async (owner: typeof request, id: string, grantee: string) => {
+        const made = await owner.post("/api/folder-shares", {
+          data: { folder_id: id, grantee_username: grantee, permission: "read_only" },
+        });
+        expect(made.ok()).toBeTruthy();
+      };
+      await share(request, mine.id, FRIEND);
+      await share(friend.request, theirs.id, me.username);
+
+      await page.goto("/shares");
+      const own = page.locator(".card", { hasText: mine.name });
+      const other = page.locator(".card", { hasText: theirs.name });
+      for (let round = 0; round < 2; round++) {
+        await page.getByRole("tab", { name: "Shared by me" }).click();
+        await expect(own.getByTitle("Revoke share")).toBeAttached();
+        await expect(other).toBeHidden();
+        await page.getByRole("tab", { name: "Shared with me" }).click();
+        await expect(other.getByTitle("Leave share")).toBeAttached();
+        await expect(own).toBeHidden();
+      }
+    } finally {
+      await friend.context().close();
+    }
+  });
+
+  test("an outage does not make a folder look unshared", async ({ page, request, browser, baseURL }) => {
+    const folder = await createFolder(request, unique("offline"));
+    const friend = await openAsFriend(browser, request, baseURL!);
+    await friend.context().close();
+    const made = await request.post("/api/folder-shares", {
+      data: { folder_id: folder.id, grantee_username: FRIEND, permission: "read_only" },
+    });
+    expect(made.ok()).toBeTruthy();
+    await page.goto("/");
+    await (await openMenu(page, folder.id)).getByText("Properties").click();
+    const choice = page.locator("select.select-xs");
+    await expect(choice).toHaveValue("read_only");
+    await page.route("**/api/folder-shares/**", (route) =>
+      route.fulfill({ status: 503, json: { error: "Offline" } }),
+    );
+    const reloaded = page.waitForResponse(
+      (r) => r.request().method() === "GET" && r.url().includes("/folder-shares/folder/"),
+    );
+    await choice.selectOption("read_write");
+    await (await reloaded).finished();
+    await expect(page.getByText("Offline").first()).toBeVisible();
+    await expect(page.getByText("This folder is not shared with anyone.")).toBeHidden();
+  });
 });

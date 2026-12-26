@@ -1890,11 +1890,24 @@ pub(crate) fn resolve_included_folder_ids_by(
 
 /// Build a breadcrumb-style path string for a folder.
 pub(crate) fn build_folder_path(folder_id: ObjectId, by_id: &HashMap<ObjectId, &Folder>) -> String {
+    build_shared_folder_path(folder_id, by_id, |_| true)
+}
+
+/// The path from the topmost folder the reader may see. What lies above a
+/// shared folder is private, its name included.
+pub(crate) fn build_shared_folder_path(
+    folder_id: ObjectId,
+    by_id: &HashMap<ObjectId, &Folder>,
+    is_shared: impl Fn(ObjectId) -> bool,
+) -> String {
     let mut segments = Vec::new();
     let mut current = by_id.get(&folder_id);
     while let Some(f) = current {
         segments.push(f.name.clone());
-        current = f.parent_id.and_then(|pid| by_id.get(&pid));
+        current = f
+            .parent_id
+            .filter(|pid| is_shared(*pid))
+            .and_then(|pid| by_id.get(&pid));
     }
     segments.reverse();
     segments.join(" / ")
@@ -2285,7 +2298,9 @@ pub async fn list_gallery_albums(
                 folder_id: folder.id.to_hex(),
                 parent_folder_id,
                 name: folder.name.clone(),
-                path: build_folder_path(folder.id, &shared_by_id),
+                path: build_shared_folder_path(folder.id, &shared_by_id, |id| {
+                    shared_folder_ids.contains(&id)
+                }),
                 image_count: image_count as i64,
                 cover_image_id: cover.map(|f| f.id.to_hex()),
             });

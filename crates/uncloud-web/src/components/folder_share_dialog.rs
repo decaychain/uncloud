@@ -226,6 +226,7 @@ pub fn FolderSharePanel(
                                                         create_error.set(Some(e));
                                                         // The list still shows what was picked.
                                                         shares.write().clear();
+                                                        shares_known.set(false);
                                                     }
                                                     let next = *refresh.peek() + 1;
                                                     refresh.set(next);

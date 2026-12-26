@@ -47,8 +47,13 @@ pub fn SharesPage() -> Element {
 
             match active_tab() {
                 ShareTab::Links => rsx! { ShareLinksPanel {} },
-                ShareTab::SharedByMe => rsx! { FolderSharesPanel { by_me: true } },
-                ShareTab::SharedWithMe => rsx! { FolderSharesPanel { by_me: false } },
+                // Without a key the panel would stay and keep the other list,
+                // where leaving a share revokes one's own.
+                tab => rsx! {
+                    for by_me in [tab == ShareTab::SharedByMe] {
+                        FolderSharesPanel { key: "{by_me}", by_me }
+                    }
+                },
             }
         }
     }

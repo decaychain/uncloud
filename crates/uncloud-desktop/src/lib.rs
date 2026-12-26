@@ -1761,6 +1761,8 @@ fn open_browser(app: &tauri::AppHandle) {
         .title("Uncloud")
         .inner_size(1280.0, 800.0)
         .resizable(true)
+        // Otherwise Tauri takes dropped files and the page never sees them.
+        .disable_drag_drop_handler()
         .build();
 }
 

@@ -1204,6 +1204,13 @@ fn MoveDialog(
 
     let in_conflict = conflict().is_some();
 
+    // The items still to come go to the same place, also after a conflict.
+    let mut open_folder = move |id: Option<String>| {
+        if !working() {
+            picker_parent.set(id);
+        }
+    };
+
     let mut start = move || {
         if working() || picker_loading() || picker_error().is_some() {
             return;
@@ -1280,7 +1287,7 @@ fn MoveDialog(
                             li {
                                 a {
                                     class: "cursor-pointer",
-                                    onclick: move |_| picker_parent.set(None),
+                                    onclick: move |_| open_folder(None),
                                     "Files"
                                 }
                             }
@@ -1290,7 +1297,7 @@ fn MoveDialog(
                                         class: "cursor-pointer",
                                         onclick: {
                                             let id = folder.id.clone();
-                                            move |_| picker_parent.set(Some(id.clone()))
+                                            move |_| open_folder(Some(id.clone()))
                                         },
                                         "{folder.name}"
                                     }
@@ -1320,7 +1327,7 @@ fn MoveDialog(
                                         a {
                                             onclick: {
                                                 let id = folder.id.clone();
-                                                move |_| picker_parent.set(Some(id.clone()))
+                                                move |_| open_folder(Some(id.clone()))
                                             },
                                             IconFolder {}
                                             span { "{folder.name}" }

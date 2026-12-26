@@ -81,6 +81,26 @@ test.describe("Uploads", () => {
     await expect(page.getByText("dropped 2.txt")).toBeVisible();
   });
 
+  test("an image of the page is not taken for a new file", async ({ page, request }) => {
+    const folder = await createFolder(request, unique("drag"));
+    const image = await upload(request, "photo.png", png(1, 2, 3), {
+      mimeType: "image/png",
+      parentId: folder.id,
+    });
+    await page.goto(`/folder/${folder.id}`);
+    await page.locator("button[title='Grid view']").click();
+    await expect(item(page, image.id).locator("img")).toHaveAttribute("draggable", "false");
+    const data = await page.evaluateHandle(() => {
+      const transfer = new DataTransfer();
+      transfer.items.add(new File(["x"], "photo.png", { type: "image/png" }));
+      transfer.setData("text/html", "<img>");
+      return transfer;
+    });
+    await page.locator(".breadcrumbs").dispatchEvent("dragenter", { dataTransfer: data });
+    await page.waitForTimeout(300);
+    await expect(page.getByTestId("drop-target")).toBeHidden();
+  });
+
   test("a refused file does not stop the others and can be retried", async ({
     page,
     request,
@@ -271,6 +291,34 @@ test.describe("Dialogs", () => {
     await move.click();
     await expect(dialog).toBeHidden();
     expect((await (await request.get(`/api/files/${file.id}`)).json()).parent_id).toBe(target.id);
+  });
+
+  test("a move goes on to its destination after a conflict", async ({ page, request }) => {
+    const target = await createFolder(request, unique("target"));
+    const name = unique("same") + ".txt";
+    await upload(request, name, "there", { parentId: target.id });
+    const file = await upload(request, name, "here");
+    await page.goto("/");
+    await (await openMenu(page, file.id)).getByText("Move to").click();
+    const dialog = page.locator(".modal-open");
+    await dialog.getByText(target.name).click();
+    let release = () => {};
+    const held = new Promise<void>((resolve) => (release = resolve));
+    const address = `**/files/${file.id}`;
+    await page.route(address, async (route) => {
+      if (route.request().method() === "PUT") await held;
+      await route.continue();
+    });
+    const asked = page.waitForRequest(address);
+    await dialog.getByRole("button", { name: "Move Here" }).click();
+    await asked;
+    await dialog.locator(".breadcrumbs").getByText("Files").click();
+    await page.waitForTimeout(300);
+    release();
+    await dialog.getByRole("button", { name: "Retry" }).click();
+    await expect(dialog).toBeHidden();
+    const moved = await (await request.get(`/api/files/${file.id}`)).json();
+    expect(moved.parent_id).toBe(target.id);
   });
 
   test("moving onto a taken name suggests a free one", async ({ page, request }) => {

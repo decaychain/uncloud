@@ -115,3 +115,54 @@ async fn playlists_take_tracks_from_shared_folders_while_they_are_shared() {
     assert!(tracks(&app, &playlist).await.is_empty());
     app.cleanup().await;
 }
+
+#[tokio::test]
+async fn deleting_a_shared_folder_removes_its_tracks_from_everybodys_playlists() {
+    let app = TestApp::new().await;
+    app.register_and_login("bob").await;
+    app.register_and_login("alice").await;
+    let folder: Value = app
+        .server
+        .post("/api/folders")
+        .json(&json!({ "name": "Music" }))
+        .await
+        .json();
+    let folder = folder["id"].as_str().unwrap();
+    let shared = app
+        .upload_to_folder("song.mp3", b"song", "audio/mpeg", folder)
+        .await;
+    app.server
+        .post("/api/folder-shares")
+        .json(&json!({
+            "folder_id": folder,
+            "grantee_username": "bob",
+            "permission": "read_only",
+        }))
+        .await
+        .assert_status(StatusCode::CREATED);
+
+    app.login("bob", PASSWORD).await;
+    let playlist = create_playlist(&app).await;
+    let own = upload_track(&app, "own.mp3").await;
+    assert_eq!(
+        add(&app, &playlist, &[shared["id"].as_str().unwrap(), &own]).await,
+        StatusCode::NO_CONTENT
+    );
+
+    app.login("alice", PASSWORD).await;
+    app.server
+        .delete(&format!("/api/folders/{folder}"))
+        .await
+        .assert_status(StatusCode::NO_CONTENT);
+
+    app.login("bob", PASSWORD).await;
+    for query in ["", "?light=true"] {
+        let lists: Vec<Value> = app
+            .server
+            .get(&format!("/api/playlists{query}"))
+            .await
+            .json();
+        assert_eq!(lists[0]["track_count"], 1);
+    }
+    app.cleanup().await;
+}

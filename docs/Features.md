@@ -117,7 +117,7 @@ Music library with artist/album aggregation, folder browsing, playlist managemen
 In-browser file viewing for multiple content types.
 
 - **`file_viewer.rs`**: image lightbox (via `lightbox.rs`), plain text viewer, native external opener for PDFs/unsupported types, audio playback, password-vault opener (KeePass `.kdbx`)
-- **Text editor**: saves only onto the version it loaded. If somebody else changed the file, it asks whether to discard your text or replace theirs; closing with unsaved text asks first. Files above 1 MB or not in UTF-8 are read-only, and Windows line endings are kept
+- **Text editor**: saves only onto the version it loaded. If somebody else changed the file, it asks whether to discard your text or replace theirs; closing the editor with unsaved text asks first (leaving the page does not, see [Roadmap](Roadmap.md#known-problems)). Files above 1 MB or not in UTF-8 are read-only, and Windows line endings are kept
 - **Markdown**: HTML inside a document is shown as text and unsafe links are dropped, so an uploaded file cannot run scripts in the viewer's session
 - Accessed from file item click or context menu
 

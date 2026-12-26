@@ -504,3 +504,32 @@ async fn mounted_folders_show_the_grantees_own_name_and_library_settings() {
     assert_eq!(listed[0]["gallery_include"], "exclude");
     app.cleanup().await;
 }
+
+#[tokio::test]
+async fn library_paths_start_at_the_shared_folder() {
+    let app = TestApp::new().await;
+    app.register_and_login("bob").await;
+    app.register_and_login("alice").await;
+    let medical = create_folder(&app, "Medical", None).await;
+    let shared = create_folder(&app, "2024", Some(&medical)).await;
+    let inner = create_folder(&app, "Scans", Some(&shared)).await;
+    share(&app, &shared, "bob", "read_write").await;
+
+    app.login("bob", PASSWORD).await;
+    app.server
+        .put(&format!("/api/folders/{shared}"))
+        .json(&json!({ "gallery_include": "include", "music_include": "include" }))
+        .await
+        .assert_status_ok();
+    for path in [
+        "gallery/albums".to_string(),
+        "music/folders".to_string(),
+        format!("music/folders?folder_ids={shared},{inner}"),
+    ] {
+        let listed: Vec<Value> = app.server.get(&format!("/api/{path}")).await.json();
+        let mut paths: Vec<_> = listed.iter().map(|f| f["path"].as_str().unwrap()).collect();
+        paths.sort();
+        assert_eq!(paths, ["2024", "2024 / Scans"], "{path}");
+    }
+    app.cleanup().await;
+}

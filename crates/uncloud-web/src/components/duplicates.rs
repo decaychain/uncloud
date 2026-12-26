@@ -2,7 +2,8 @@ use std::collections::{HashMap, HashSet};
 
 use dioxus::prelude::*;
 use uncloud_common::{
-    DeleteDuplicate, DuplicateFolder, DuplicateReport, MirrorCluster, StraySet, SubsetPair,
+    DeleteDuplicate, DuplicateFolder, DuplicateReport, MirrorCluster, StrayFile, StraySet,
+    SubsetPair,
 };
 
 use crate::components::confirm_dialog::ConfirmDialog;
@@ -433,8 +434,7 @@ fn StrayCard(set: StraySet, on_resolved: EventHandler<Resolution>) -> Element {
     let select_all_but_oldest = {
         let files = files.clone();
         move |_| {
-            let ids: HashSet<String> = files.iter().skip(1).map(|f| f.id.clone()).collect();
-            selected.set(ids);
+            selected.set(all_but_oldest(&files));
         }
     };
 
@@ -526,6 +526,19 @@ fn StrayCard(set: StraySet, on_resolved: EventHandler<Resolution>) -> Element {
     }
 }
 
+/// The list is sorted by path, so its first copy need not be the oldest.
+fn all_but_oldest(files: &[StrayFile]) -> HashSet<String> {
+    let oldest = files
+        .iter()
+        .min_by_key(|f| chrono::DateTime::parse_from_rfc3339(&f.created_at).ok())
+        .map(|f| f.id.as_str());
+    files
+        .iter()
+        .filter(|f| Some(f.id.as_str()) != oldest)
+        .map(|f| f.id.clone())
+        .collect()
+}
+
 fn files_move(count: usize) -> String {
     match count {
         1 => "1 file moves".to_string(),
@@ -598,4 +611,26 @@ fn format_bytes(b: i64) -> String {
         unit = u;
     }
     format!("{:.1} {}", value, unit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_oldest_copy_stays_wherever_it_is_listed() {
+        let files = [
+            ("backup", "2024-05-01T10:00:00+00:00"),
+            ("original", "2019-05-01T10:00:00.5+00:00"),
+            ("phone", "2021-05-01T10:00:00+00:00"),
+        ]
+        .map(|(id, created_at)| StrayFile {
+            id: id.into(),
+            name: "photo.jpg".into(),
+            path: format!("{id} / photo.jpg"),
+            created_at: created_at.into(),
+        });
+        let selected = all_but_oldest(&files);
+        assert_eq!(selected, ["backup", "phone"].map(String::from).into());
+    }
 }
