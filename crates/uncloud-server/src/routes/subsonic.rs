@@ -1420,12 +1420,12 @@ async fn get_playlists(
             playlist.id.to_hex(),
         )
         .await?;
-        let duration = playlist_duration(state, user, &playlist).await?;
+        let (song_count, duration) = playlist_stats(state, user, &playlist).await?;
         json_rows.push(json!({
             "id": id,
             "name": playlist.name,
             "comment": playlist.description,
-            "songCount": playlist.tracks.len(),
+            "songCount": song_count,
             "duration": duration,
             "created": playlist.created_at.to_rfc3339(),
             "changed": playlist.updated_at.to_rfc3339(),
@@ -1437,7 +1437,7 @@ async fn get_playlists(
                 .attr("id", id)
                 .attr("name", playlist.name)
                 .opt_attr("comment", playlist.description)
-                .attr("songCount", playlist.tracks.len())
+                .attr("songCount", song_count)
                 .attr("duration", duration)
                 .attr("created", playlist.created_at.to_rfc3339())
                 .attr("changed", playlist.updated_at.to_rfc3339())
@@ -1733,18 +1733,18 @@ async fn playlist_detail(
     Ok((json, xml))
 }
 
-async fn playlist_duration(
+async fn playlist_stats(
     state: &AppState,
     user: &User,
     playlist: &Playlist,
-) -> std::result::Result<i64, SubsonicError> {
+) -> std::result::Result<(usize, i64), SubsonicError> {
     let file_ids: Vec<Bson> = playlist
         .tracks
         .iter()
         .map(|track| Bson::ObjectId(track.file_id))
         .collect();
     if file_ids.is_empty() {
-        return Ok(0);
+        return Ok((0, 0));
     }
     let mut cursor = state
         .db
@@ -1752,17 +1752,19 @@ async fn playlist_duration(
         .find(doc! { "_id": { "$in": file_ids }, "deleted_at": Bson::Null })
         .await
         .map_err(to_subsonic_error)?;
+    let mut song_count = 0;
     let mut duration = 0_i64;
     while cursor.advance().await.map_err(to_subsonic_error)? {
         let file = cursor.deserialize_current().map_err(to_subsonic_error)?;
         if file_is_in_music_library(state, user, &file).await? {
+            song_count += 1;
             duration += extract_audio_meta(&file)
                 .duration_secs
                 .unwrap_or(0.0)
                 .round() as i64;
         }
     }
-    Ok(duration)
+    Ok((song_count, duration))
 }
 
 #[derive(Clone)]

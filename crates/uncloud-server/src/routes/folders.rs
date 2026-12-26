@@ -1377,7 +1377,10 @@ async fn soft_delete_folder_contents(
             .collection::<bson::Document>("playlists")
             .update_many(
                 doc! { "tracks.file_id": { "$in": &deleted_file_ids } },
-                doc! { "$pull": { "tracks": { "file_id": { "$in": &deleted_file_ids } } } },
+                doc! {
+                    "$pull": { "tracks": { "file_id": { "$in": &deleted_file_ids } } },
+                    "$currentDate": { "updated_at": true },
+                },
             )
             .await;
     }

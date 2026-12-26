@@ -477,6 +477,10 @@ async fn playlist_edits_count_only_the_tracks_the_client_was_shown() {
     let shown = shown["subsonic-response"]["playlist"]["entry"]
         .as_array()
         .unwrap();
+    assert_eq!(
+        lists["subsonic-response"]["playlists"]["playlist"][0]["songCount"],
+        shown.len()
+    );
     let paths: Vec<_> = shown.iter().map(|s| s["path"].as_str().unwrap()).collect();
     assert_eq!(
         paths,
@@ -506,5 +510,27 @@ async fn playlist_edits_count_only_the_tracks_the_client_was_shown() {
         .map(|t| t["id"].as_str().unwrap())
         .collect();
     assert_eq!(left, [&tracks[0], &tracks[2]]);
+
+    let detail = async || -> Value {
+        let response: Value = app
+            .server
+            .get(&format!("/rest/getPlaylist.view?{base}&id={id}"))
+            .await
+            .json();
+        response["subsonic-response"]["playlist"].clone()
+    };
+    let before = detail().await;
+    assert_eq!(before["songCount"], 1);
+    app.login("alice", "password123!").await;
+    app.server
+        .delete(&format!("/api/folders/{shared}"))
+        .await
+        .assert_status(StatusCode::NO_CONTENT);
+    let after = detail().await;
+    assert_eq!(after["songCount"], 0);
+    let changed = |item: &Value| {
+        chrono::DateTime::parse_from_rfc3339(item["changed"].as_str().unwrap()).unwrap()
+    };
+    assert!(changed(&after) > changed(&before));
     app.cleanup().await;
 }

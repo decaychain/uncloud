@@ -2,6 +2,7 @@ use crate::components::icons::{
     IconMusic, IconPause, IconPlay, IconRepeat, IconRepeat1, IconShuffle, IconSkipBack,
     IconSkipForward, IconVolume2, IconX,
 };
+use crate::hooks::native_audio::NativeStatus;
 use crate::hooks::{api, media_session, native_audio, use_files::download_url};
 use crate::state::{PlayerState, RepeatMode};
 use dioxus::prelude::*;
@@ -101,8 +102,8 @@ fn media_session_metadata_from(state: &PlayerState) {
 
 /// Where a track goes on when the queue around it changes. One that has played
 /// to its end starts again, or the player would skip it.
-fn resume_position(current: f64, duration: f64) -> f64 {
-    if duration > 0.0 && current >= duration - 0.5 {
+fn resume_position(current: f64, status: &NativeStatus) -> f64 {
+    if *status == NativeStatus::Ended {
         0.0
     } else {
         current
@@ -132,6 +133,7 @@ pub fn Player() -> Element {
     // ExoPlayer. Compared against `queue_signature(player())` to decide
     // whether to dispatch `set_queue` vs `seek_to_item`.
     let mut last_queue_sig: Signal<Option<String>> = use_signal(|| None);
+    let mut native_status = use_signal(|| NativeStatus::Idle);
     let mut last_native_index: Signal<i32> = use_signal(|| -1);
 
     // True on Android (Tauri shell). Drives the native-audio plugin instead
@@ -228,11 +230,12 @@ pub fn Player() -> Element {
             // Switching shuffle reorders the queue around the current track,
             // which must not start over.
             let position = if *last_src.peek() == source {
-                resume_position(*current_secs.peek(), *duration.peek())
+                resume_position(*current_secs.peek(), &native_status.peek())
             } else {
                 duration.set(0.0);
                 0.0
             };
+            native_status.set(NativeStatus::Idle);
             current_secs.set(position);
             last_src.set(source);
             let items: Vec<native_audio::QueueItem> = state
@@ -272,6 +275,7 @@ pub fn Player() -> Element {
         let last_idx = *last_native_index.peek();
         if last_idx != start_index as i32 {
             last_native_index.set(start_index as i32);
+            native_status.set(NativeStatus::Idle);
             current_secs.set(0.0);
             duration.set(0.0);
             last_src.set(state.current_track().map(|t| download_url(&t.file.id)));
@@ -287,6 +291,10 @@ pub fn Player() -> Element {
         // Same queue, same item — just sync playing state. The item may be one
         // ExoPlayer advanced to by itself.
         let source = state.current_track().map(|t| download_url(&t.file.id));
+        if should_play && *native_status.peek() == NativeStatus::Ended {
+            current_secs.set(0.0);
+            native_status.set(NativeStatus::Idle);
+        }
         if *last_src.peek() != source {
             last_src.set(source);
         }
@@ -373,6 +381,7 @@ pub fn Player() -> Element {
                 let Ok(Some(st)) = native_audio::get_state().await else {
                     continue;
                 };
+                native_status.set(st.status.clone());
                 if st.current_time >= 0.0 {
                     current_secs.set(st.current_time);
                 }
@@ -604,6 +613,7 @@ pub fn Player() -> Element {
                                             }
                                         }
                                     } else if cur > 3.0 {
+                                        native_status.set(NativeStatus::Idle);
                                         spawn_local(async move {
                                             let _ = native_audio::seek_to(0.0).await;
                                         });
@@ -672,6 +682,7 @@ pub fn Player() -> Element {
                                     if let Ok(v) = evt.value().parse::<f64>() {
                                         let target_time = (v / 1000.0) * dur;
                                         if native_mode {
+                                            native_status.set(NativeStatus::Idle);
                                             spawn_local(async move {
                                                 let _ = native_audio::seek_to(target_time).await;
                                             });
@@ -749,6 +760,7 @@ pub fn Player() -> Element {
                                 if let Ok(v) = evt.value().parse::<f64>() {
                                     let target_time = (v / 1000.0) * dur;
                                     if native_mode {
+                                        native_status.set(NativeStatus::Idle);
                                         spawn_local(async move {
                                             let _ = native_audio::seek_to(target_time).await;
                                         });
@@ -789,10 +801,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_finished_track_starts_again_and_a_playing_one_goes_on() {
-        assert_eq!(resume_position(180.0, 180.0), 0.0);
-        assert_eq!(resume_position(179.8, 180.0), 0.0);
-        assert_eq!(resume_position(42.0, 180.0), 42.0);
-        assert_eq!(resume_position(42.0, 0.0), 42.0);
+    fn only_a_finished_track_restarts_when_the_queue_changes() {
+        assert_eq!(resume_position(180.0, &NativeStatus::Ended), 0.0);
+        assert_eq!(resume_position(179.8, &NativeStatus::Idle), 179.8);
+        assert_eq!(resume_position(179.8, &NativeStatus::Playing), 179.8);
+        assert_eq!(resume_position(42.0, &NativeStatus::Loading), 42.0);
     }
 }
