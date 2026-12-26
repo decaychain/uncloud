@@ -366,7 +366,7 @@ async fn upload_without_file_part_is_rejected() {
 }
 
 #[tokio::test]
-async fn empty_content_update_is_rejected_and_keeps_existing_content() {
+async fn content_update_without_a_file_is_rejected_and_keeps_existing_content() {
     let app = TestApp::new().await;
     app.register_and_login("alice").await;
 
@@ -379,7 +379,7 @@ async fn empty_content_update_is_rejected_and_keeps_existing_content() {
     let res = app
         .server
         .post(&format!("/api/files/{id}/content"))
-        .multipart(file_form("doc.bin", b""))
+        .multipart(MultipartForm::new().add_text("note", "no file here"))
         .await;
     res.assert_status(StatusCode::BAD_REQUEST);
 

@@ -10,14 +10,15 @@ pub mod playlist_view;
 mod track_list;
 
 use dioxus::prelude::*;
-use uncloud_common::{
-    ArtistResponse, MusicAlbumResponse, MusicCategory, PlaylistSummary, ServerEvent,
-};
+use uncloud_common::{ArtistResponse, MusicAlbumResponse, MusicCategory, PlaylistSummary};
 
-use crate::components::icons::{IconAlertTriangle, IconFolder, IconMusic, IconSearch};
+use crate::components::icons::{IconFolder, IconMusic, IconSearch};
+use crate::components::load_error::LoadError;
+use crate::hooks::use_library_changes::use_library_changes;
 use crate::hooks::use_music::LibraryScope;
 use crate::hooks::{use_music, use_music_categories, use_playlists};
 use crate::router::Route;
+use crate::state::PlaylistDirtyTick;
 
 pub use album_view::AlbumView as MusicAlbumView;
 pub use artist_view::ArtistView as MusicArtistView;
@@ -31,7 +32,12 @@ pub use playlist_view::PlaylistView as MusicPlaylistView;
 enum MetadataNav {
     Artists,
     Artist(String),
-    Album(String, String),
+    Album {
+        artist: String,
+        album: String,
+        /// Opened from the artist's page, so that is where Back leads.
+        from_artist: bool,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -56,31 +62,16 @@ fn MetadataView(scope: LibraryScope) -> Element {
     let mut search_epoch: Signal<u32> = use_signal(|| 0);
     let mut loading = use_signal(|| true);
     let mut error: Signal<Option<String>> = use_signal(|| None);
-    let mut refresh = use_signal(|| 0u32);
-
-    let sse_event = use_context::<Signal<Option<ServerEvent>>>();
-    // Debounce CRUD-driven refreshes: coalesce bursts into one relist.
-    let mut refresh_epoch = use_signal(|| 0u32);
-    use_effect(move || {
-        if let Some(event) = sse_event() {
-            match event {
-                ServerEvent::FileCreated { .. }
-                | ServerEvent::FileDeleted { .. }
-                | ServerEvent::FileUpdated { .. } => {
-                    let epoch = *refresh_epoch.peek() + 1;
-                    refresh_epoch.set(epoch);
-                    spawn(async move {
-                        gloo_timers::future::TimeoutFuture::new(150).await;
-                        if *refresh_epoch.peek() == epoch {
-                            let next = *refresh.peek() + 1;
-                            refresh.set(next);
-                        }
-                    });
-                }
-                _ => {}
-            }
-        }
-    });
+    let mut search_error: Signal<Option<String>> = use_signal(|| None);
+    let mut retries = use_signal(|| 0u32);
+    let mut last_request = use_signal(|| 0u32);
+    let changes = use_library_changes();
+    let playlist_dirty = use_context::<Signal<PlaylistDirtyTick>>();
+    let mut current_scope = use_signal(|| scope.clone());
+    if *current_scope.peek() != scope {
+        current_scope.set(scope.clone());
+        loading.set(true);
+    }
 
     // Reset internal nav when the scope changes (e.g. user picks a new category
     // mid-browse) so we don't show a stale Artist sub-view.
@@ -92,29 +83,37 @@ fn MetadataView(scope: LibraryScope) -> Element {
 
     let cat_dirty = use_context::<Signal<crate::state::MusicCategoryDirtyTick>>();
 
-    let scope_for_effect = scope.clone();
-    use_effect(use_reactive!(|(scope_for_effect, refresh)| {
-        let _ = refresh;
-        let scope = scope_for_effect;
+    use_effect(move || {
+        let _ = changes();
+        let _ = playlist_dirty();
+        let _ = retries();
+        let scope = current_scope();
+        let request = *last_request.peek() + 1;
+        last_request.set(request);
         spawn(async move {
-            // Don't flip `loading` on refresh — only the initial mount shows
-            // the spinner (via use_signal(|| true)). Otherwise an SSE event
-            // would cover any Artist/Album sub-view rendered below.
-            error.set(None);
+            // Refreshing does not touch `loading`, or a server event would
+            // cover the artist or album that is open.
             let (artists_res, playlists_res) = futures::join!(
                 use_music::list_artists_scoped(&scope),
                 use_playlists::list_playlists(),
             );
+            if *last_request.peek() != request {
+                return;
+            }
             match artists_res {
-                Ok(a) => artists.set(a),
-                Err(e) => error.set(Some(e)),
+                Ok(a) => {
+                    artists.set(a);
+                    error.set(None);
+                }
+                Err(e) if *loading.peek() => error.set(Some(e)),
+                Err(_) => {}
             }
             if let Ok(p) = playlists_res {
                 playlists.set(p);
             }
             loading.set(false);
         });
-    }));
+    });
 
     // Categories live on a separate dependency (cat_dirty) so creating /
     // renaming / removing a category from the folder-view modal updates the
@@ -134,14 +133,15 @@ fn MetadataView(scope: LibraryScope) -> Element {
     let scope_for_search = scope.clone();
     use_effect(use_reactive!(|(q_for_effect, scope_for_search)| {
         let q = q_for_effect.trim().to_string();
+        let next_epoch = *search_epoch.peek() + 1;
+        search_epoch.set(next_epoch);
+        search_error.set(None);
         if q.is_empty() {
             search_results.set(None);
             search_loading.set(false);
             return;
         }
         search_loading.set(true);
-        let next_epoch = *search_epoch.peek() + 1;
-        search_epoch.set(next_epoch);
         let scope = scope_for_search.clone();
         spawn(async move {
             gloo_timers::future::TimeoutFuture::new(200).await;
@@ -149,9 +149,13 @@ fn MetadataView(scope: LibraryScope) -> Element {
             if *search_epoch.peek() != next_epoch {
                 return;
             }
-            match use_music::search_music(&q, &scope, None).await {
+            let result = use_music::search_music(&q, &scope, None).await;
+            if *search_epoch.peek() != next_epoch {
+                return;
+            }
+            match result {
                 Ok(r) => search_results.set(Some(r)),
-                Err(_) => {}
+                Err(e) => search_error.set(Some(e)),
             }
             search_loading.set(false);
         });
@@ -167,10 +171,14 @@ fn MetadataView(scope: LibraryScope) -> Element {
 
     if let Some(err) = error() {
         return rsx! {
-            div { class: "flex flex-col items-center justify-center py-20 gap-3",
-                IconAlertTriangle { class: "w-12 h-12 text-warning".to_string() }
-                h3 { class: "text-lg font-semibold", "Error loading artists" }
-                p { class: "text-base-content/60", "{err}" }
+            LoadError {
+                title: "Error loading artists",
+                message: err,
+                on_retry: move |_| {
+                    loading.set(true);
+                    error.set(None);
+                    retries += 1;
+                },
             }
         };
     }
@@ -198,7 +206,6 @@ fn MetadataView(scope: LibraryScope) -> Element {
     };
 
     let scope_for_artist = scope.clone();
-    let scope_for_album_back = scope.clone();
     let scope_for_album = scope.clone();
 
     rsx! {
@@ -249,6 +256,12 @@ fn MetadataView(scope: LibraryScope) -> Element {
             }
         }
 
+        if matches!(nav_state(), MetadataNav::Artists) {
+            if let Some(err) = search_error() {
+                div { class: "alert alert-error text-sm mb-4 break-words", "The search failed. {err}" }
+            }
+        }
+
         match nav_state() {
             MetadataNav::Artists => {
                 // Only switch to the SearchResults layout once the first
@@ -264,7 +277,11 @@ fn MetadataView(scope: LibraryScope) -> Element {
                                 nav_state.set(MetadataNav::Artist(name));
                             },
                             on_album_select: move |a: MusicAlbumResponse| {
-                                nav_state.set(MetadataNav::Album(a.artist, a.name));
+                                nav_state.set(MetadataNav::Album {
+                                    artist: a.artist,
+                                    album: a.name,
+                                    from_artist: false,
+                                });
                             },
                         }
                     }
@@ -290,23 +307,28 @@ fn MetadataView(scope: LibraryScope) -> Element {
                         scope: scope_for_artist.clone(),
                         on_back: move |_| nav_state.set(MetadataNav::Artists),
                         on_album_select: move |album: MusicAlbumResponse| {
-                            nav_state.set(MetadataNav::Album(name_clone.clone(), album.name));
+                            nav_state.set(MetadataNav::Album {
+                                artist: name_clone.clone(),
+                                album: album.name,
+                                from_artist: true,
+                            });
                         },
                     }
                 }
             }
-            MetadataNav::Album(artist, album) => {
-                let scope_back = scope_for_album_back.clone();
+            MetadataNav::Album { artist, album, from_artist } => {
+                let back = if from_artist {
+                    MetadataNav::Artist(artist.clone())
+                } else {
+                    MetadataNav::Artists
+                };
                 let scope_inner = scope_for_album.clone();
                 rsx! {
                     MusicAlbumView {
                         artist,
                         album,
                         scope: scope_inner,
-                        on_back: move |_| {
-                            let _ = scope_back;
-                            nav_state.set(MetadataNav::Artists);
-                        },
+                        on_back: move |_| nav_state.set(back.clone()),
                     }
                 }
             }
@@ -359,20 +381,23 @@ pub fn Music() -> Element {
 
 #[component]
 pub fn MusicScopeCategoryView(id: String) -> Element {
-    let mut name: Signal<Option<String>> = use_signal(|| None);
+    // The name together with the category it belongs to
+    let mut name: Signal<Option<(String, String)>> = use_signal(|| None);
     let id_for_effect = id.clone();
     use_effect(use_reactive!(|id_for_effect| {
         let i = id_for_effect;
         spawn(async move {
             if let Ok(cats) = use_music_categories::list_categories().await {
                 if let Some(c) = cats.into_iter().find(|c| c.id == i) {
-                    name.set(Some(c.name));
+                    name.set(Some((i, c.name)));
                 }
             }
         });
     }));
 
-    let label = name();
+    let label = name()
+        .filter(|(for_id, _)| *for_id == id)
+        .map(|(_, name)| name);
     rsx! {
         div { class: "p-4 space-y-4",
             div { class: "flex items-center justify-between",
@@ -390,20 +415,23 @@ pub fn MusicScopeCategoryView(id: String) -> Element {
 
 #[component]
 pub fn MusicScopeFolderView(id: String) -> Element {
-    let mut folder_name: Signal<Option<String>> = use_signal(|| None);
+    // The name together with the folder it belongs to
+    let mut folder_name: Signal<Option<(String, String)>> = use_signal(|| None);
     let id_for_effect = id.clone();
     use_effect(use_reactive!(|id_for_effect| {
         let i = id_for_effect;
         spawn(async move {
             if let Ok(folders) = use_music::list_music_folders().await {
                 if let Some(f) = folders.into_iter().find(|f| f.folder_id == i) {
-                    folder_name.set(Some(f.name));
+                    folder_name.set(Some((i, f.name)));
                 }
             }
         });
     }));
 
-    let label = folder_name();
+    let label = folder_name()
+        .filter(|(for_id, _)| *for_id == id)
+        .map(|(_, name)| name);
     rsx! {
         div { class: "p-4 space-y-4",
             div { class: "flex items-center justify-between",

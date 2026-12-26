@@ -22,7 +22,7 @@ use crate::middleware::auth::AuthUser;
 use crate::models::file::{File, FileVersion};
 use crate::models::User;
 use crate::routes::audit;
-use crate::routes::files::{check_name_conflict, resolve_storage_path, version_path};
+use crate::routes::files::{check_name_conflict, resolve_storage_path, next_version_number, version_path};
 use crate::AppState;
 
 use super::{mcp_request_meta, ToolError};
@@ -175,12 +175,9 @@ async fn write(args: &Value, state: &Arc<AppState>, user: &AuthUser) -> Result<V
             .map_err(|e| ToolError::exec(format!("storage backend unavailable: {}", e)))?;
 
         let versions_coll = state.db.collection::<FileVersion>("file_versions");
-        let version_number = versions_coll
-            .count_documents(doc! { "file_id": file.id })
+        let version_number = next_version_number(&versions_coll, file.id)
             .await
-            .map_err(|e| ToolError::exec(format!("version count failed: {}", e)))?
-            as i32
-            + 1;
+            .map_err(|e| ToolError::exec(format!("version lookup failed: {}", e)))?;
 
         let ver_path = version_path(&file.storage_path);
         backend

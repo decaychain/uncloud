@@ -62,7 +62,7 @@ pub fn PlaylistList(playlists: Vec<PlaylistSummary>) -> Element {
                                     class: if is_pinned {
                                         "hidden xl:flex absolute top-2 right-2 btn btn-xs btn-circle btn-primary shadow"
                                     } else {
-                                        "hidden xl:flex absolute top-2 right-2 btn btn-xs btn-circle bg-base-100/80 hover:bg-base-100 border-base-300 opacity-0 group-hover:opacity-100 transition-opacity"
+                                        "hidden xl:flex absolute top-2 right-2 btn btn-xs btn-circle bg-base-100/80 hover:bg-base-100 border-base-300 uc-reveal"
                                     },
                                     title: if is_pinned { "Unpin from side panel" } else { "Pin to side panel" },
                                     onclick: move |e: Event<MouseData>| {

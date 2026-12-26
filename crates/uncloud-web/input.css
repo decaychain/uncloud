@@ -87,6 +87,17 @@
 .pt-safe { padding-top: env(safe-area-inset-top); }
 .pb-safe { padding-bottom: max(env(safe-area-inset-bottom), 0.5rem); }
 
+/* Controls that appear when the pointer is over their `.group`. Without a
+   pointer that can hover they would be unreachable, so they always show. */
+.uc-reveal { transition: opacity 150ms; }
+@media (hover: hover) {
+  .uc-reveal { opacity: 0; }
+  .group:hover .uc-reveal,
+  .uc-reveal:hover,
+  .uc-reveal:focus-within,
+  .uc-reveal:focus-visible { opacity: 1; }
+}
+
 /* Bottom reservation for scrolling content when the fixed player bar is
    visible. The rem portion covers the player's content height (which scales
    with the user's font-size preference), and the safe-area portion matches

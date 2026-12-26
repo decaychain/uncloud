@@ -599,7 +599,7 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     // Initialize services
     let auth = AuthService::new(&db, config.auth.clone());
     let storage = StorageService::new(&db, &config.storage).await?;
-    let events = EventService::new();
+    let events = EventService::new(&db);
     let sync_log =
         uncloud_server::services::SyncLog::new(&db, events.clone(), config.sync_audit.enabled);
     let processing = processing::ProcessingService::new(
@@ -714,6 +714,7 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
         .allow_headers([
             CONTENT_TYPE,
             AUTHORIZATION,
+            axum::http::header::RANGE,
             axum::http::HeaderName::from_static("mcp-session-id"),
             axum::http::HeaderName::from_static("mcp-protocol-version"),
         ])

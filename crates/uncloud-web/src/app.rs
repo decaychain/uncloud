@@ -80,6 +80,7 @@ pub fn App() -> Element {
 
     use_context_provider(|| Signal::new(initial_view_mode));
     use_context_provider(|| Signal::new(PlayerState::default()));
+    use_context_provider(|| Signal::new(crate::hooks::use_uploads::Uploads::default()));
     use_context_provider(|| Signal::new(HighlightTarget::default()));
     use_context_provider(|| Signal::new(VaultOpenTarget::default()));
     let mut rescan_state = use_context_provider(|| Signal::new(RescanState::default()));

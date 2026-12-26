@@ -159,7 +159,7 @@ impl TestApp {
         let storage = StorageService::new(&database, &config.storage)
             .await
             .expect("storage service");
-        let events = EventService::new();
+        let events = EventService::new(&database);
         let search = SearchService::new(&config.search)
             .await
             .expect("search service");
@@ -401,7 +401,7 @@ impl BoundTestApp {
         let storage = StorageService::new(&database, &config.storage)
             .await
             .expect("storage service");
-        let events = EventService::new();
+        let events = EventService::new(&database);
         let search = SearchService::new(&config.search)
             .await
             .expect("search service");

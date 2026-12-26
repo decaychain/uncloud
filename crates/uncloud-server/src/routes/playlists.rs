@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
@@ -13,6 +13,7 @@ use crate::error::{AppError, Result};
 use crate::middleware::AuthUser;
 use crate::models::{File, Playlist, PlaylistTrack};
 use crate::routes::files::file_to_response;
+use crate::services::sharing::check_folder_access;
 use crate::AppState;
 use uncloud_common::{
     AddTracksRequest, AudioMeta, CreatePlaylistRequest, PlaylistResponse, PlaylistSummary,
@@ -31,6 +32,43 @@ fn file_to_track(f: &File) -> TrackResponse {
         file: file_resp,
         audio,
     }
+}
+
+/// The live files among `ids` the user may read: their own and those in folders
+/// shared with them.
+async fn readable_files(
+    state: &AppState,
+    user_id: ObjectId,
+    ids: &[ObjectId],
+) -> Result<HashMap<ObjectId, File>> {
+    let mut readable = HashMap::new();
+    let mut shared_folders: HashMap<ObjectId, bool> = HashMap::new();
+    let mut cursor = state
+        .db
+        .collection::<File>("files")
+        .find(doc! { "_id": { "$in": ids }, "deleted_at": bson::Bson::Null })
+        .await?;
+    while cursor.advance().await? {
+        let file: File = cursor.deserialize_current()?;
+        let allowed = match file.parent_id {
+            _ if file.owner_id == user_id => true,
+            None => false,
+            Some(folder_id) => match shared_folders.get(&folder_id) {
+                Some(allowed) => *allowed,
+                None => {
+                    let allowed = check_folder_access(&state.db, user_id, folder_id)
+                        .await?
+                        .can_read();
+                    shared_folders.insert(folder_id, allowed);
+                    allowed
+                }
+            },
+        };
+        if allowed {
+            readable.insert(file.id, file);
+        }
+    }
+    Ok(readable)
 }
 
 /// Build a PlaylistSummary from a Playlist document, looking up cover art info
@@ -150,20 +188,7 @@ pub async fn list_playlists(
     let files_by_id = if all_file_ids.is_empty() {
         HashMap::new()
     } else {
-        let files_coll = state.db.collection::<File>("files");
-        let bson_ids: Vec<bson::Bson> = all_file_ids
-            .iter()
-            .map(|id| bson::Bson::ObjectId(*id))
-            .collect();
-        let mut file_cursor = files_coll
-            .find(doc! { "_id": { "$in": &bson_ids }, "owner_id": user.id })
-            .await?;
-        let mut map = HashMap::new();
-        while file_cursor.advance().await? {
-            let f: File = file_cursor.deserialize_current()?;
-            map.insert(f.id, f);
-        }
-        map
+        readable_files(&state, user.id, &all_file_ids).await?
     };
 
     let summaries: Vec<PlaylistSummary> = playlists
@@ -232,28 +257,11 @@ pub async fn get_playlist(
         .ok_or_else(|| AppError::NotFound("Playlist".to_string()))?;
 
     // Batch-fetch all referenced files
-    let file_ids: Vec<bson::Bson> = playlist
-        .tracks
-        .iter()
-        .map(|t| bson::Bson::ObjectId(t.file_id))
-        .collect();
+    let file_ids: Vec<ObjectId> = playlist.tracks.iter().map(|t| t.file_id).collect();
+    let files_by_id = readable_files(&state, user.id, &file_ids).await?;
 
-    let files_by_id = if file_ids.is_empty() {
-        HashMap::new()
-    } else {
-        let files_coll = state.db.collection::<File>("files");
-        let mut file_cursor = files_coll
-            .find(doc! { "_id": { "$in": &file_ids }, "owner_id": user.id })
-            .await?;
-        let mut map = HashMap::new();
-        while file_cursor.advance().await? {
-            let f: File = file_cursor.deserialize_current()?;
-            map.insert(f.id, f);
-        }
-        map
-    };
-
-    // Build tracks in playlist order, skipping any that no longer exist
+    // Build tracks in playlist order, skipping any that no longer exist or
+    // whose folder is no longer shared
     let tracks: Vec<TrackResponse> = playlist
         .tracks
         .iter()
@@ -384,8 +392,16 @@ pub async fn add_tracks(
         .await?
         .ok_or_else(|| AppError::NotFound("Playlist".to_string()))?;
 
-    // Parse and verify file IDs belong to the user
-    let files_coll = state.db.collection::<File>("files");
+    let file_ids = body
+        .file_ids
+        .iter()
+        .map(|id| {
+            ObjectId::parse_str(id)
+                .map_err(|_| AppError::BadRequest(format!("Invalid file ID: {id}")))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let readable = readable_files(&state, user.id, &file_ids).await?;
+    let mut present: HashSet<ObjectId> = playlist.tracks.iter().map(|t| t.file_id).collect();
     let mut new_tracks: Vec<PlaylistTrack> = Vec::new();
     let mut next_pos = playlist
         .tracks
@@ -396,20 +412,11 @@ pub async fn add_tracks(
 
     let now = Utc::now();
 
-    for fid_str in &body.file_ids {
-        let file_id = ObjectId::parse_str(fid_str)
-            .map_err(|_| AppError::BadRequest(format!("Invalid file ID: {}", fid_str)))?;
-
-        // Verify file belongs to user
-        let exists = files_coll
-            .find_one(doc! { "_id": file_id, "owner_id": user.id })
-            .await?;
-        if exists.is_none() {
-            return Err(AppError::NotFound(format!("File {}", fid_str)));
+    for file_id in file_ids {
+        if !readable.contains_key(&file_id) {
+            return Err(AppError::NotFound(format!("File {file_id}")));
         }
-
-        // Skip if already in playlist
-        if playlist.tracks.iter().any(|t| t.file_id == file_id) {
+        if !present.insert(file_id) {
             continue;
         }
 
@@ -484,26 +491,6 @@ pub async fn remove_tracks(
     )
     .await?;
 
-    // Renumber positions
-    let updated = coll
-        .find_one(doc! { "_id": playlist_id, "owner_id": user.id })
-        .await?;
-    if let Some(mut pl) = updated {
-        for (i, track) in pl.tracks.iter_mut().enumerate() {
-            track.position = (i + 1) as u32;
-        }
-        let bson_tracks: Vec<bson::Bson> = pl
-            .tracks
-            .iter()
-            .map(|t| bson::to_bson(t).unwrap())
-            .collect();
-        coll.update_one(
-            doc! { "_id": playlist_id, "owner_id": user.id },
-            doc! { "$set": { "tracks": bson_tracks } },
-        )
-        .await?;
-    }
-
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -523,25 +510,21 @@ pub async fn reorder_tracks(
         .await?
         .ok_or_else(|| AppError::NotFound("Playlist".to_string()))?;
 
-    // Build a map of existing tracks by file_id
-    let existing: HashMap<ObjectId, PlaylistTrack> = playlist
-        .tracks
-        .into_iter()
-        .map(|t| (t.file_id, t))
-        .collect();
-
-    // Rebuild in new order
     let now = Utc::now();
+    let mut remaining = playlist.tracks;
     let mut new_tracks: Vec<PlaylistTrack> = Vec::new();
-    for (i, fid_str) in body.file_ids.iter().enumerate() {
+    for fid_str in &body.file_ids {
         let file_id = ObjectId::parse_str(fid_str)
             .map_err(|_| AppError::BadRequest(format!("Invalid file ID: {}", fid_str)))?;
-
-        if let Some(mut track) = existing.get(&file_id).cloned() {
-            track.position = (i + 1) as u32;
-            new_tracks.push(track);
+        if let Some(i) = remaining.iter().position(|t| t.file_id == file_id) {
+            new_tracks.push(remaining.remove(i));
         }
-        // Skip file_ids not in the current playlist
+    }
+    // Tracks the client did not mention were added meanwhile, or are hidden
+    // because their file is not readable at the moment.
+    new_tracks.append(&mut remaining);
+    for (i, track) in new_tracks.iter_mut().enumerate() {
+        track.position = (i + 1) as u32;
     }
 
     let bson_tracks: Vec<bson::Bson> = new_tracks

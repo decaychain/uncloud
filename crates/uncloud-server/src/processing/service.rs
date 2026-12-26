@@ -306,7 +306,6 @@ async fn run_task(
 ) {
     let task_type = processor.task_type();
     let file_id = file.id;
-    let owner_id = file.owner_id;
     let type_str = task_type_str(&task_type);
     let collection = state.db.collection::<File>("files");
 
@@ -334,7 +333,7 @@ async fn run_task(
 
             state
                 .events
-                .emit_processing_completed(owner_id, file_id, task_type, true)
+                .emit_processing_completed(&file, task_type, true)
                 .await;
 
             info!(
@@ -359,7 +358,7 @@ async fn run_task(
 
             state
                 .events
-                .emit_processing_completed(owner_id, file_id, task_type, false)
+                .emit_processing_completed(&file, task_type, false)
                 .await;
         }
     }

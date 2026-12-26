@@ -27,7 +27,7 @@ use crate::models::{
     File, Folder, Playlist, PlaylistTrack, ProcessingStatus, SubsonicCredential, SubsonicId,
     SubsonicIdKind, TaskType, User, UserStatus,
 };
-use crate::routes::files::build_folder_path;
+use crate::routes::files::{build_folder_path, build_shared_folder_path};
 use crate::routes::music::{extract_audio_meta, music_included_parent_ids, restrict_to_subtrees};
 use crate::services::SecretCipher;
 use crate::services::sharing::check_file_access;
@@ -1067,8 +1067,14 @@ async fn search_result(
     let mut xml_artists = Vec::new();
     if artist_count > 0 {
         let artists: Vec<_> = if query.is_empty() {
-            artist_rows(state, user, music_folder_id, artist_offset as u64, Some(artist_count))
-                .await?
+            artist_rows(
+                state,
+                user,
+                music_folder_id,
+                artist_offset as u64,
+                Some(artist_count),
+            )
+            .await?
         } else {
             artist_rows(state, user, music_folder_id, 0, None)
                 .await?
@@ -1117,7 +1123,7 @@ async fn search_result(
                 .into_iter()
                 .filter(|album| {
                     album.name.to_lowercase().contains(&query)
-                    || album.artist.to_lowercase().contains(&query)
+                        || album.artist.to_lowercase().contains(&query)
                 })
                 .skip(album_offset)
                 .take(album_count)
@@ -1132,8 +1138,15 @@ async fn search_result(
     let mut json_songs = Vec::new();
     let mut xml_songs = Vec::new();
     if song_count > 0 {
-        let files =
-            search_tracks(state, user, music_folder_id, &query, song_offset, song_count).await?;
+        let files = search_tracks(
+            state,
+            user,
+            music_folder_id,
+            &query,
+            song_offset,
+            song_count,
+        )
+        .await?;
         for track in files {
             let (json, xml) = song_entry(state, user.id, &track.file, &track.audio, None).await?;
             json_songs.push(json);
@@ -1407,12 +1420,12 @@ async fn get_playlists(
             playlist.id.to_hex(),
         )
         .await?;
-        let duration = playlist_duration(state, user, &playlist).await?;
+        let (song_count, duration) = playlist_stats(state, user, &playlist).await?;
         json_rows.push(json!({
             "id": id,
             "name": playlist.name,
             "comment": playlist.description,
-            "songCount": playlist.tracks.len(),
+            "songCount": song_count,
             "duration": duration,
             "created": playlist.created_at.to_rfc3339(),
             "changed": playlist.updated_at.to_rfc3339(),
@@ -1424,7 +1437,7 @@ async fn get_playlists(
                 .attr("id", id)
                 .attr("name", playlist.name)
                 .opt_attr("comment", playlist.description)
-                .attr("songCount", playlist.tracks.len())
+                .attr("songCount", song_count)
                 .attr("duration", duration)
                 .attr("created", playlist.created_at.to_rfc3339())
                 .attr("changed", playlist.updated_at.to_rfc3339())
@@ -1522,6 +1535,25 @@ async fn update_playlist(
         };
     }
 
+    let remove_indexes: HashSet<usize> = params
+        .all("songIndexToRemove")
+        .into_iter()
+        .filter_map(|idx| idx.parse().ok())
+        .collect();
+    if !remove_indexes.is_empty() {
+        // The client counts only the tracks it was shown.
+        let removed: HashSet<ObjectId> = visible_tracks(state, user, &mut playlist)
+            .await?
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| remove_indexes.contains(index))
+            .map(|(_, file)| file.id)
+            .collect();
+        playlist
+            .tracks
+            .retain(|track| !removed.contains(&track.file_id));
+    }
+
     let mut remove_ids: HashSet<ObjectId> = HashSet::new();
     for song_id in params.all("songIdToRemove") {
         remove_ids.insert(file_for_song_id(state, user, song_id).await?.id);
@@ -1530,17 +1562,6 @@ async fn update_playlist(
         playlist
             .tracks
             .retain(|track| !remove_ids.contains(&track.file_id));
-    }
-    let mut remove_indexes: Vec<usize> = params
-        .all("songIndexToRemove")
-        .into_iter()
-        .filter_map(|idx| idx.parse::<usize>().ok())
-        .collect();
-    remove_indexes.sort_unstable_by(|a, b| b.cmp(a));
-    for idx in remove_indexes {
-        if idx < playlist.tracks.len() {
-            playlist.tracks.remove(idx);
-        }
     }
 
     let mut next_position = playlist
@@ -1637,12 +1658,37 @@ async fn playlist_for_id(
         .ok_or_else(|| SubsonicError::not_found("Playlist"))
 }
 
+/// The tracks a client gets to see, in order. Those in the trash or outside
+/// the user's music library stay in the playlist but are not listed.
+async fn visible_tracks(
+    state: &AppState,
+    user: &User,
+    playlist: &mut Playlist,
+) -> std::result::Result<Vec<File>, SubsonicError> {
+    playlist.tracks.sort_by_key(|track| track.position);
+    let mut visible = Vec::new();
+    for track in &playlist.tracks {
+        let file = state
+            .db
+            .collection::<File>("files")
+            .find_one(doc! { "_id": track.file_id, "deleted_at": Bson::Null })
+            .await
+            .map_err(to_subsonic_error)?;
+        if let Some(file) = file {
+            if file_is_in_music_library(state, user, &file).await? {
+                visible.push(file);
+            }
+        }
+    }
+    Ok(visible)
+}
+
 async fn playlist_detail(
     state: &AppState,
     user: &User,
     mut playlist: Playlist,
 ) -> std::result::Result<(Value, XmlElement), SubsonicError> {
-    playlist.tracks.sort_by_key(|track| track.position);
+    let files = visible_tracks(state, user, &mut playlist).await?;
     let id = subsonic_id_for(
         state,
         user.id,
@@ -1653,24 +1699,13 @@ async fn playlist_detail(
     let mut duration = 0_i64;
     let mut json_entries = Vec::new();
     let mut xml_entries = Vec::new();
-    for track in &playlist.tracks {
-        if let Some(file) = state
-            .db
-            .collection::<File>("files")
-            .find_one(doc! { "_id": track.file_id, "deleted_at": Bson::Null })
-            .await
-            .map_err(to_subsonic_error)?
-        {
-            if !file_is_in_music_library(state, user, &file).await? {
-                continue;
-            }
-            let audio = extract_audio_meta(&file);
-            duration += audio.duration_secs.unwrap_or(0.0).round() as i64;
-            let (json, mut xml) = song_entry(state, user.id, &file, &audio, None).await?;
-            xml.name = "entry".to_string();
-            json_entries.push(json);
-            xml_entries.push(xml);
-        }
+    for file in &files {
+        let audio = extract_audio_meta(file);
+        duration += audio.duration_secs.unwrap_or(0.0).round() as i64;
+        let (json, mut xml) = song_entry(state, user.id, file, &audio, None).await?;
+        xml.name = "entry".to_string();
+        json_entries.push(json);
+        xml_entries.push(xml);
     }
     let json = json!({
         "id": id,
@@ -1698,18 +1733,18 @@ async fn playlist_detail(
     Ok((json, xml))
 }
 
-async fn playlist_duration(
+async fn playlist_stats(
     state: &AppState,
     user: &User,
     playlist: &Playlist,
-) -> std::result::Result<i64, SubsonicError> {
+) -> std::result::Result<(usize, i64), SubsonicError> {
     let file_ids: Vec<Bson> = playlist
         .tracks
         .iter()
         .map(|track| Bson::ObjectId(track.file_id))
         .collect();
     if file_ids.is_empty() {
-        return Ok(0);
+        return Ok((0, 0));
     }
     let mut cursor = state
         .db
@@ -1717,17 +1752,19 @@ async fn playlist_duration(
         .find(doc! { "_id": { "$in": file_ids }, "deleted_at": Bson::Null })
         .await
         .map_err(to_subsonic_error)?;
+    let mut song_count = 0;
     let mut duration = 0_i64;
     while cursor.advance().await.map_err(to_subsonic_error)? {
         let file = cursor.deserialize_current().map_err(to_subsonic_error)?;
         if file_is_in_music_library(state, user, &file).await? {
+            song_count += 1;
             duration += extract_audio_meta(&file)
                 .duration_secs
                 .unwrap_or(0.0)
                 .round() as i64;
         }
     }
-    Ok(duration)
+    Ok((song_count, duration))
 }
 
 #[derive(Clone)]
@@ -1799,7 +1836,8 @@ async fn accessible_music_folders(
             if let Some(folder) = by_id.get(&folder_id) {
                 out.push(AccessibleFolder {
                     folder: (*folder).clone(),
-                    path: build_folder_path(folder_id, &by_id),
+                    // Parents are visited before their children.
+                    path: build_shared_folder_path(folder_id, &by_id, |id| seen.contains(&id)),
                 });
             }
             if let Some(child_ids) = children.get(&folder_id) {
@@ -1912,9 +1950,9 @@ async fn artist_rows(
         let name = doc.get_str("_id").unwrap_or("Unknown Artist").to_string();
         let id = subsonic_id_for(state, user.id, SubsonicIdKind::Artist, artist_key(&name)).await?;
         let cover_art = match doc.get_object_id("cover_file_id").ok() {
-            Some(file_id) => Some(
-                subsonic_id_for(state, user.id, SubsonicIdKind::Song, file_id.to_hex()).await?,
-            ),
+            Some(file_id) => {
+                Some(subsonic_id_for(state, user.id, SubsonicIdKind::Song, file_id.to_hex()).await?)
+            }
             None => None,
         };
         rows.push(ArtistRow {
@@ -2462,6 +2500,15 @@ async fn song_entry(
     let artist_id =
         subsonic_id_for(state, owner_id, SubsonicIdKind::Artist, artist_key(&artist)).await?;
 
+    // The storage path of a shared track names private folders of its owner.
+    let path = if file.owner_id == owner_id {
+        file.storage_path.clone()
+    } else {
+        [&artist, &album, &file.name]
+            .map(|part| part.replace('/', "_"))
+            .join("/")
+    };
+
     let json = json!({
         "id": id,
         "parent": parent,
@@ -2476,7 +2523,7 @@ async fn song_entry(
         "suffix": suffix,
         "contentType": file.mime_type,
         "isVideo": false,
-        "path": file.storage_path,
+        "path": path,
         "albumId": album_id,
         "artistId": artist_id,
         "type": "music",
@@ -2499,7 +2546,7 @@ async fn song_entry(
         .attr("suffix", suffix)
         .attr("contentType", &file.mime_type)
         .attr("isVideo", "false")
-        .attr("path", &file.storage_path)
+        .attr("path", path)
         .attr("albumId", album_id)
         .attr("artistId", artist_id)
         .attr("type", "music")

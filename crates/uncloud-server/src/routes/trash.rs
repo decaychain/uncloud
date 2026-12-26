@@ -16,28 +16,11 @@ use crate::models::{File, Folder};
 use crate::routes::files::{check_name_conflict, resolve_storage_path, validate_name};
 use crate::services::purge::{lock_trash, purge_files, purge_trash};
 use crate::AppState;
-use uncloud_common::TrashItemResponse;
+use uncloud_common::{validation::next_free_name, TrashItemResponse};
 
 #[derive(Deserialize, Default)]
 pub struct RestoreRequest {
     pub name: Option<String>,
-}
-
-/// Increment the counter suffix: "foo.txt" -> "foo (1).txt", "foo (1).txt" -> "foo (2).txt".
-fn bump_name(name: &str) -> String {
-    let (base, ext) = match name.rfind('.') {
-        Some(dot) => (&name[..dot], &name[dot..]),
-        None => (name, ""),
-    };
-    if let Some(open) = base.rfind(" (") {
-        let inner = &base[open + 2..];
-        if inner.ends_with(')') {
-            if let Ok(n) = inner[..inner.len() - 1].parse::<u32>() {
-                return format!("{} ({}){}", &base[..open], n + 1, ext);
-            }
-        }
-    }
-    format!("{} (1){}", base, ext)
 }
 
 /// Find the first available name at the given location by querying the DB.
@@ -49,7 +32,8 @@ async fn suggest_name(
     exclude_file: Option<ObjectId>,
     exclude_folder: Option<ObjectId>,
 ) -> Result<String> {
-    let mut candidate = bump_name(name);
+    let is_folder = exclude_folder.is_some();
+    let mut candidate = next_free_name(name, is_folder);
     loop {
         if !check_name_conflict(
             db,
@@ -63,7 +47,7 @@ async fn suggest_name(
         {
             return Ok(candidate);
         }
-        candidate = bump_name(&candidate);
+        candidate = next_free_name(&candidate, is_folder);
     }
 }
 
@@ -253,7 +237,10 @@ pub async fn restore_from_trash(
         // Re-enqueue processing (e.g. rebuild thumbnail)
         let restored = files_coll.find_one(doc! { "_id": item_id }).await?.unwrap();
         state.processing.enqueue(&restored, state.clone()).await;
-        state.events.emit_file_restored(user.id, item_id).await;
+        state
+            .events
+            .emit_restored(user.id, item_id, restored.parent_id)
+            .await;
 
         state
             .sync_log
@@ -332,7 +319,10 @@ pub async fn restore_from_trash(
         )
         .await?;
 
-        state.events.emit_file_restored(user.id, item_id).await;
+        state
+            .events
+            .emit_restored(user.id, item_id, Some(item_id))
+            .await;
 
         // Fetch the restored folder so the path reflects the (possibly
         // renamed) final state.

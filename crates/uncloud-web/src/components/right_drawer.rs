@@ -5,6 +5,8 @@ use crate::components::icons::IconX;
 /// Right-side slide-out panel used by file & folder properties, and any future
 /// detail pane. Renders a click-away backdrop plus a fixed panel on the right.
 ///
+/// Sits above the player bar, whose z-index is 50.
+///
 /// The caller controls open/close state via `open` + `on_close`.
 #[component]
 pub fn RightDrawer(
@@ -24,12 +26,12 @@ pub fn RightDrawer(
     rsx! {
         // Backdrop — closes on click.
         div {
-            class: "fixed inset-0 bg-black/40 z-40",
+            class: "fixed inset-0 bg-black/40 z-[60]",
             onclick: move |_| on_close.call(()),
         }
         // Panel — fixed to the right, full-height, scrollable body.
         div {
-            class: "fixed top-0 right-0 h-full w-full sm:w-[28rem] max-w-full bg-base-100 shadow-2xl z-50 flex flex-col",
+            class: "fixed top-0 right-0 h-full w-full sm:w-[28rem] max-w-full bg-base-100 shadow-2xl z-[60] flex flex-col",
             // Header — extra top padding so the title clears the Android status bar.
             div {
                 class: "flex items-center justify-between px-4 pb-3 border-b border-base-300 shrink-0",

@@ -69,6 +69,11 @@ pub async fn check_folder_access(
             return Ok(AccessLevel::Owner);
         }
 
+        // What is in the owner's trash is no longer shared
+        if folder.deleted_at.is_some() {
+            return Ok(AccessLevel::None);
+        }
+
         // Check for a direct share on this folder
         if let Some(share) = shares_coll
             .find_one(doc! {
@@ -89,6 +94,95 @@ pub async fn check_folder_access(
 
     // Depth limit reached — treat as no access
     Ok(AccessLevel::None)
+}
+
+/// Check if `user_id` can read the live folder `folder_id`.
+pub async fn require_readable_folder(
+    db: &Database,
+    user_id: ObjectId,
+    folder_id: ObjectId,
+) -> Result<()> {
+    let missing = || AppError::NotFound("Folder".to_string());
+    db.collection::<crate::models::Folder>("folders")
+        .find_one(doc! { "_id": folder_id, "deleted_at": null })
+        .await?
+        .ok_or_else(missing)?;
+    if !check_folder_access(db, user_id, folder_id)
+        .await?
+        .can_read()
+    {
+        return Err(missing());
+    }
+    Ok(())
+}
+
+/// Find out who will own something placed into `parent_id`: items in a shared
+/// folder belong to that folder's owner. Fails unless the folder is live and
+/// `user_id` may write to it.
+pub async fn owner_for_destination(
+    db: &Database,
+    user_id: ObjectId,
+    parent_id: Option<ObjectId>,
+) -> Result<ObjectId> {
+    let Some(parent_id) = parent_id else {
+        return Ok(user_id);
+    };
+    let missing = || AppError::NotFound("Destination folder".to_string());
+    let parent = db
+        .collection::<crate::models::Folder>("folders")
+        .find_one(doc! { "_id": parent_id, "deleted_at": null })
+        .await?
+        .ok_or_else(missing)?;
+    let access = check_folder_access(db, user_id, parent_id).await?;
+    if !access.can_read() {
+        return Err(missing());
+    }
+    if !access.can_write() {
+        return Err(AppError::Forbidden(
+            "The destination folder is shared with you as read-only".to_string(),
+        ));
+    }
+    Ok(parent.owner_id)
+}
+
+/// Users other than the owner who can see `folder_id`, through a share of the
+/// folder itself or of one above it.
+pub async fn folder_viewers(
+    db: &Database,
+    owner_id: ObjectId,
+    folder_id: Option<ObjectId>,
+) -> Result<Vec<ObjectId>> {
+    let mut viewers = Vec::new();
+    if folder_id.is_none() {
+        return Ok(viewers);
+    }
+    let mut shares = Vec::new();
+    let mut cursor = db
+        .collection::<FolderShare>("folder_shares")
+        .find(doc! { "owner_id": owner_id })
+        .await?;
+    while cursor.advance().await? {
+        shares.push(cursor.deserialize_current()?);
+    }
+    if shares.is_empty() {
+        return Ok(viewers);
+    }
+
+    let folders = db.collection::<crate::models::Folder>("folders");
+    let mut current = folder_id;
+    for _ in 0..MAX_DEPTH {
+        let Some(id) = current else { break };
+        for share in shares.iter().filter(|share| share.folder_id == id) {
+            if !viewers.contains(&share.grantee_id) {
+                viewers.push(share.grantee_id);
+            }
+        }
+        current = folders
+            .find_one(doc! { "_id": id })
+            .await?
+            .and_then(|folder| folder.parent_id);
+    }
+    Ok(viewers)
 }
 
 /// Check if `user_id` can access a file.

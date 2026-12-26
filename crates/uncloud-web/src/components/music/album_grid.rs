@@ -48,7 +48,7 @@ pub fn AlbumGrid(
                                     // Play button overlay
                                     if on_play_clone.is_some() {
                                         button {
-                                            class: "absolute bottom-2 right-2 btn btn-circle btn-sm btn-primary opacity-0 group-hover:opacity-100 transition-opacity shadow-lg",
+                                            class: "absolute bottom-2 right-2 btn btn-circle btn-sm btn-primary uc-reveal shadow-lg",
                                             onclick: move |evt: Event<MouseData>| {
                                                 evt.stop_propagation();
                                                 if let Some(ref handler) = on_play_clone {

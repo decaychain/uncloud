@@ -67,7 +67,7 @@ pub fn ShareDialog(
             div { class: "modal-box w-full max-w-md",
                 // Header
                 div { class: "flex items-center justify-between mb-4",
-                    h3 { class: "font-bold text-lg", "Share \"{resource_name}\"" }
+                    h3 { class: "font-bold text-lg min-w-0 break-words", "Share \"{resource_name}\"" }
                     button {
                         class: "btn btn-sm btn-circle btn-ghost",
                         onclick: move |_| on_close.call(()),

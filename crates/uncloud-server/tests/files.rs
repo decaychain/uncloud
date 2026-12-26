@@ -507,3 +507,41 @@ async fn upload_after_trash_succeeds_partial_filter() {
         "trashed and live files must be distinct documents"
     );
 }
+
+#[tokio::test]
+async fn saving_can_empty_a_file_and_names_the_new_content() {
+    use axum_test::multipart::{MultipartForm, Part};
+    let app = TestApp::new().await;
+    app.register_and_login("alice").await;
+    let file = app.upload("notes.txt", b"text", "text/plain").await;
+    let url = format!("/api/files/{}/content", file["id"].as_str().unwrap());
+    let save = |content: &'static [u8], checksum: Option<String>| {
+        let form =
+            MultipartForm::new().add_part("file", Part::bytes(content).file_name("notes.txt"));
+        let mut request = app.server.post(&url).multipart(form);
+        if let Some(checksum) = checksum {
+            request = request.add_query_param("expected_checksum", checksum);
+        }
+        request
+    };
+
+    let res = save(b"", None).await;
+    res.assert_status_ok();
+    let emptied: serde_json::Value = res.json();
+    assert_eq!(emptied["size_bytes"], 0);
+    let checksum = emptied["checksum_sha256"].as_str().unwrap().to_string();
+
+    save(b"next", Some(checksum.clone()))
+        .await
+        .assert_status_ok();
+    save(b"stale", Some(checksum))
+        .await
+        .assert_status(StatusCode::CONFLICT);
+
+    app.server
+        .post(&url)
+        .multipart(MultipartForm::new().add_text("other", "x"))
+        .await
+        .assert_status(StatusCode::BAD_REQUEST);
+    app.cleanup().await;
+}

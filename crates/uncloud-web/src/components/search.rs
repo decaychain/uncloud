@@ -1,29 +1,22 @@
 use dioxus::prelude::*;
 use gloo_timers::future::TimeoutFuture;
-use uncloud_common::SearchHit;
+use uncloud_common::{validation::format_bytes, SearchHit};
 
 use crate::components::icons::{file_type_icon, IconSearch, IconX};
 use crate::hooks::use_search::search_files;
 use crate::router::Route;
 use crate::state::HighlightTarget;
 
-fn format_size(bytes: i64) -> String {
-    if bytes < 1024 {
-        format!("{} B", bytes)
-    } else if bytes < 1024 * 1024 {
-        format!("{:.1} KB", bytes as f64 / 1024.0)
-    } else if bytes < 1024 * 1024 * 1024 {
-        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
-    } else {
-        format!("{:.1} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
-    }
-}
-
 #[component]
-pub fn SearchBar() -> Element {
+pub fn SearchBar(
+    /// Called when a result was chosen.
+    #[props(default)]
+    on_done: EventHandler<()>,
+) -> Element {
     let mut query = use_signal(|| String::new());
     let mut results: Signal<Vec<SearchHit>> = use_signal(Vec::new);
     let mut loading = use_signal(|| false);
+    let mut failed = use_signal(|| false);
     let mut show_dropdown = use_signal(|| false);
     let mut debounce_gen = use_signal(|| 0u32);
     let nav = use_navigator();
@@ -32,15 +25,16 @@ pub fn SearchBar() -> Element {
         let val: String = evt.value();
         query.set(val.clone());
 
-        if val.trim().is_empty() {
-            results.set(vec![]);
-            show_dropdown.set(false);
-            return;
-        }
-
         // Bump generation to cancel previous debounce
         let gen = debounce_gen() + 1;
         debounce_gen.set(gen);
+
+        if val.trim().is_empty() {
+            results.set(vec![]);
+            loading.set(false);
+            show_dropdown.set(false);
+            return;
+        }
 
         spawn(async move {
             TimeoutFuture::new(300).await;
@@ -50,17 +44,12 @@ pub fn SearchBar() -> Element {
             }
             loading.set(true);
             show_dropdown.set(true);
-            match search_files(&query(), 20).await {
-                Ok(hits) => {
-                    // Only update if still the latest generation
-                    if debounce_gen() == gen {
-                        results.set(hits);
-                    }
-                }
-                Err(_) => {
-                    results.set(vec![]);
-                }
+            let result = search_files(&val, 20).await;
+            if debounce_gen() != gen {
+                return;
             }
+            failed.set(result.is_err());
+            results.set(result.unwrap_or_default());
             loading.set(false);
         });
     };
@@ -108,7 +97,7 @@ pub fn SearchBar() -> Element {
 
                     if results().is_empty() && !loading() && !query().trim().is_empty() {
                         div { class: "p-4 text-sm text-base-content/50 text-center",
-                            "No results found"
+                            if failed() { "The search failed. Please try again." } else { "No results found" }
                         }
                     }
 
@@ -119,7 +108,7 @@ pub fn SearchBar() -> Element {
                             let hit_name = hit.name.clone();
                             let hit_mime = hit.mime_type.clone();
                             let hit_size = hit.size_bytes;
-                            let size_str = format_size(hit_size);
+                            let size_str = format_bytes(hit_size);
                             let nav = nav.clone();
                             let hit_id_hl = hit_id.clone();
 
@@ -138,6 +127,7 @@ pub fn SearchBar() -> Element {
                                         results.set(vec![]);
                                         show_dropdown.set(false);
                                         nav.push(target);
+                                        on_done.call(());
                                     },
                                     // Icon
                                     span { class: "flex-shrink-0 text-base-content/60",
@@ -176,7 +166,7 @@ pub fn SearchIconMobile() -> Element {
         // the Android system bars.
         if open() {
             div {
-                class: "fixed inset-0 z-50 bg-base-100 px-4 flex flex-col gap-3",
+                class: "fixed inset-0 z-[60] bg-base-100 px-4 flex flex-col gap-3",
                 style: "padding-top: calc(1rem + env(safe-area-inset-top)); padding-bottom: calc(1rem + env(safe-area-inset-bottom))",
                 div { class: "flex items-center gap-2",
                     button {
@@ -185,7 +175,7 @@ pub fn SearchIconMobile() -> Element {
                         IconX {}
                     }
                     div { class: "flex-1",
-                        SearchBar {}
+                        SearchBar { on_done: move |_| open.set(false) }
                     }
                 }
             }

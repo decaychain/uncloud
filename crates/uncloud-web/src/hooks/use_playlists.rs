@@ -5,6 +5,8 @@ use uncloud_common::{
 
 use super::api;
 
+pub const NOT_FOUND: &str = "Playlist not found";
+
 pub async fn list_playlists() -> Result<Vec<PlaylistSummary>, String> {
     let response = api::get("/playlists")
         .send()
@@ -17,7 +19,7 @@ pub async fn list_playlists() -> Result<Vec<PlaylistSummary>, String> {
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err("Failed to load playlists".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -33,7 +35,7 @@ pub async fn list_playlists_light() -> Result<Vec<PlaylistSummary>, String> {
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err("Failed to load playlists".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -60,7 +62,7 @@ pub async fn create_playlist(
     } else if response.status() == 409 {
         Err("CONFLICT".to_string())
     } else {
-        Err("Failed to create playlist".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -76,9 +78,9 @@ pub async fn get_playlist(id: &str) -> Result<PlaylistResponse, String> {
             .await
             .map_err(|e| e.to_string())
     } else if response.status() == 404 {
-        Err("Playlist not found".to_string())
+        Err(NOT_FOUND.to_string())
     } else {
-        Err("Failed to load playlist".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -106,7 +108,7 @@ pub async fn update_playlist(
     } else if response.status() == 409 {
         Err("CONFLICT".to_string())
     } else {
-        Err("Failed to update playlist".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -119,7 +121,7 @@ pub async fn delete_playlist(id: &str) -> Result<(), String> {
     if response.ok() || response.status() == 204 {
         Ok(())
     } else {
-        Err("Failed to delete playlist".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -137,7 +139,7 @@ pub async fn add_to_playlist(playlist_id: &str, file_ids: &[&str]) -> Result<(),
     if response.ok() || response.status() == 204 {
         Ok(())
     } else {
-        Err("Failed to add tracks".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -155,7 +157,7 @@ pub async fn remove_from_playlist(playlist_id: &str, file_ids: &[&str]) -> Resul
     if response.ok() || response.status() == 204 {
         Ok(())
     } else {
-        Err("Failed to remove tracks".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -173,6 +175,6 @@ pub async fn reorder_playlist(playlist_id: &str, file_ids: &[&str]) -> Result<()
     if response.ok() || response.status() == 204 {
         Ok(())
     } else {
-        Err("Failed to reorder playlist".to_string())
+        Err(api::error_text(response).await)
     }
 }

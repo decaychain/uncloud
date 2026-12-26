@@ -56,6 +56,25 @@ pub fn validate_folder_name(name: &str) -> Result<(), &'static str> {
     validate_filename(name)
 }
 
+/// A name to try when `name` is taken: "foo.txt" becomes "foo (1).txt", and
+/// "foo (1).txt" becomes "foo (2).txt". Only files have an extension to keep at
+/// the end; the dot of ".bashrc" does not start one.
+pub fn next_free_name(name: &str, is_folder: bool) -> String {
+    let split = if is_folder { None } else { name.rfind('.') };
+    let (base, ext) = match split {
+        Some(dot) if dot > 0 => name.split_at(dot),
+        _ => (name, ""),
+    };
+    let numbered = base
+        .strip_suffix(')')
+        .and_then(|rest| rest.rsplit_once(" ("))
+        .and_then(|(stem, n)| Some((stem, n.parse::<u32>().ok()?.checked_add(1)?)));
+    match numbered {
+        Some((stem, n)) => format!("{stem} ({n}){ext}"),
+        None => format!("{base} (1){ext}"),
+    }
+}
+
 pub fn format_bytes(bytes: i64) -> String {
     const KB: i64 = 1024;
     const MB: i64 = KB * 1024;
@@ -72,5 +91,25 @@ pub fn format_bytes(bytes: i64) -> String {
         format!("{:.2} KB", bytes as f64 / KB as f64)
     } else {
         format!("{} B", bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::next_free_name;
+
+    #[test]
+    fn free_names_keep_the_extension() {
+        for (name, is_folder, expected) in [
+            ("foo.txt", false, "foo (1).txt"),
+            ("foo (1).txt", false, "foo (2).txt"),
+            ("notes", false, "notes (1)"),
+            (".bashrc", false, ".bashrc (1)"),
+            ("a (b).txt", false, "a (b) (1).txt"),
+            ("Release 1.2", true, "Release 1.2 (1)"),
+            ("Release 1.2 (9)", true, "Release 1.2 (10)"),
+        ] {
+            assert_eq!(next_free_name(name, is_folder), expected);
+        }
     }
 }

@@ -14,7 +14,7 @@ pub enum AppError {
     #[error("Forbidden: {0}")]
     Forbidden(String),
 
-    #[error("{0} not found")]
+    #[error("{}", not_found_message(.0))]
     NotFound(String),
 
     #[error("Bad request: {0}")]
@@ -49,6 +49,15 @@ pub enum AppError {
 
     #[error("{0}")]
     TooManyRequests(String),
+}
+
+/// Callers pass either the name of the missing thing or a whole sentence.
+fn not_found_message(what: &str) -> String {
+    if what.contains("not found") {
+        what.to_string()
+    } else {
+        format!("{what} not found")
+    }
 }
 
 impl IntoResponse for AppError {
@@ -143,6 +152,14 @@ mod tests {
             .to_str()
             .unwrap();
         assert_eq!(content_range, "bytes */5000");
+    }
+
+    #[test]
+    fn not_found_is_said_once() {
+        let whole = AppError::NotFound("File not found".into());
+        assert_eq!(whole.to_string(), "File not found");
+        let name = AppError::NotFound("File".into());
+        assert_eq!(name.to_string(), "File not found");
     }
 
     #[test]

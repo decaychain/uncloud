@@ -1,9 +1,11 @@
+use crate::components::confirm_dialog::ConfirmDialog;
 use crate::components::icons::{file_type_icon, IconTrash};
 use crate::hooks::use_files;
+use crate::local_time;
 use crate::router::Route;
 use crate::state::HighlightTarget;
 use dioxus::prelude::*;
-use uncloud_common::TrashItemResponse;
+use uncloud_common::{ServerEvent, SyncOperation, TrashItemResponse};
 
 #[component]
 pub fn Trash() -> Element {
@@ -16,24 +18,85 @@ pub fn Trash() -> Element {
     let mut delete_target: Signal<Option<String>> = use_signal(|| None);
     // Empty trash confirm
     let mut show_empty_confirm = use_signal(|| false);
-    // Conflict resolution: Some((item_id, suggested_name))
-    let mut conflict_target: Signal<Option<(String, String)>> = use_signal(|| None);
+    // The item whose name is taken where it was
+    let mut conflict_target: Signal<Option<String>> = use_signal(|| None);
     let mut conflict_name: Signal<String> = use_signal(String::new);
+
+    // The item being restored
+    let mut restoring: Signal<Option<String>> = use_signal(|| None);
+    let mut emptying = use_signal(|| false);
+    let mut last_request = use_signal(|| 0u32);
+
+    let sse_event = use_context::<Signal<Option<ServerEvent>>>();
+    use_effect(move || {
+        let changed = match &*sse_event.read() {
+            Some(
+                ServerEvent::FileDeleted { .. }
+                | ServerEvent::FolderDeleted { .. }
+                | ServerEvent::FileRestored { .. },
+            ) => true,
+            Some(ServerEvent::SyncEventAppended { event }) => matches!(
+                event.operation,
+                SyncOperation::Deleted
+                    | SyncOperation::Restored
+                    | SyncOperation::PermanentlyDeleted
+            ),
+            _ => false,
+        };
+        if changed {
+            let next = *refresh.peek() + 1;
+            refresh.set(next);
+        }
+    });
 
     use_effect(move || {
         let _ = refresh();
+        let request = *last_request.peek() + 1;
+        last_request.set(request);
         spawn(async move {
-            loading.set(true);
-            match use_files::list_trash().await {
-                Ok(t) => {
-                    items.set(t);
-                    error.set(None);
-                }
+            let result = use_files::list_trash().await;
+            if *last_request.peek() != request {
+                return;
+            }
+            match result {
+                Ok(t) => items.set(t),
                 Err(e) => error.set(Some(e)),
             }
             loading.set(false);
         });
     });
+
+    let nav = use_navigator();
+    let mut highlight = use_context::<Signal<HighlightTarget>>();
+    let mut restore = move |id: String, name: Option<String>, parent: Option<String>| {
+        if restoring.peek().is_some() {
+            return;
+        }
+        restoring.set(Some(id.clone()));
+        error.set(None);
+        spawn(async move {
+            let result = use_files::restore_from_trash(&id, name.as_deref()).await;
+            restoring.set(None);
+            match result {
+                Ok(()) => {
+                    highlight.set(HighlightTarget { file_id: Some(id) });
+                    let _ = match parent {
+                        Some(id) => nav.push(Route::Folder { id }),
+                        None => nav.push(Route::Home {}),
+                    };
+                }
+                Err(e) if e.starts_with("CONFLICT") => {
+                    let suggestion = match e.strip_prefix("CONFLICT:") {
+                        Some(suggestion) => suggestion.to_string(),
+                        None => name.unwrap_or_default(),
+                    };
+                    conflict_name.set(suggestion);
+                    conflict_target.set(Some(id));
+                }
+                Err(e) => error.set(Some(e)),
+            }
+        });
+    };
 
     let item_list = items();
     let is_empty = item_list.is_empty();
@@ -46,21 +109,36 @@ pub fn Trash() -> Element {
                 if !is_empty {
                     button {
                         class: "btn btn-error btn-sm",
+                        disabled: emptying(),
                         onclick: move |_| show_empty_confirm.set(true),
+                        if emptying() {
+                            span { class: "loading loading-spinner loading-xs" }
+                        }
                         "Empty Trash"
                     }
                 }
             }
 
             if let Some(err) = error() {
-                div { class: "alert alert-error mb-4", "{err}" }
+                div { class: "alert alert-error mb-4",
+                    span { class: "flex-1 break-words", "{err}" }
+                    button {
+                        class: "btn btn-ghost btn-xs",
+                        onclick: move |_| {
+                            error.set(None);
+                            let next = *refresh.peek() + 1;
+                            refresh.set(next);
+                        },
+                        "Reload"
+                    }
+                }
             }
 
             if loading() {
                 div { class: "flex justify-center py-12",
                     span { class: "loading loading-spinner loading-lg" }
                 }
-            } else if is_empty {
+            } else if is_empty && error().is_none() {
                 div { class: "card bg-base-100 shadow",
                     div { class: "card-body items-center text-center py-12",
                         IconTrash { class: "w-12 h-12 mb-4 text-base-content/30".to_string() }
@@ -84,9 +162,7 @@ pub fn Trash() -> Element {
                                 {
                                     let id_restore = item.id.clone();
                                     let id_delete = item.id.clone();
-                                    let id_conflict = item.id.clone();
                                     let id_conflict_submit = item.id.clone();
-                                    let id_conflict_cancel = item.id.clone();
                                     let name = item.name.clone();
                                     let is_folder = item.is_folder;
                                     let mime = item.mime_type.clone().unwrap_or_default();
@@ -98,11 +174,22 @@ pub fn Trash() -> Element {
                                     let parent_for_conflict = item.parent_id.clone();
 
                                     // Check if this item has an active conflict
-                                    let has_conflict = conflict_target().as_ref().map_or(false, |(cid, _)| *cid == id_conflict);
+                                    let has_conflict = conflict_target().as_ref() == Some(&item.id);
 
-                                    let name_for_conflict = name.clone();
+                                    let is_restoring = restoring().as_ref() == Some(&item.id);
+                                    let mut submit = {
+                                        let mut restore = restore.clone();
+                                        move || {
+                                            let name = conflict_name.peek().trim().to_string();
+                                            if !name.is_empty() {
+                                                restore(id_conflict_submit.clone(), Some(name), parent_for_conflict.clone());
+                                            }
+                                        }
+                                    };
+                                    let mut submit_enter = submit.clone();
                                     rsx! {
                                         tr {
+                                            key: "{item.id}",
                                             td {
                                                 div { class: "flex items-center gap-2",
                                                     span { class: "text-base-content/60",
@@ -115,38 +202,16 @@ pub fn Trash() -> Element {
                                                 if is_folder { "Folder" } else { "{mime}" }
                                             }
                                             td { "{size}" }
-                                            td { class: "text-sm opacity-70", "{format_deleted_at(&deleted)}" }
+                                            td { class: "text-sm opacity-70", "{local_time::date_time(&deleted)}" }
                                             td { class: "text-right",
                                                 button {
                                                     class: "btn btn-ghost btn-xs mr-1",
                                                     title: "Restore",
-                                                    onclick: move |_| {
-                                                        let id = id_restore.clone();
-                                                        let parent = parent_for_restore.clone();
-                                                        let _item_name = name_for_conflict.clone();
-                                                        spawn(async move {
-                                                            match use_files::restore_from_trash(&id, None).await {
-                                                                Ok(()) => {
-                                                                    // Navigate to the parent folder and highlight the restored item
-                                                                    let mut hl = consume_context::<Signal<HighlightTarget>>();
-                                                                    hl.set(HighlightTarget { file_id: Some(id.clone()) });
-                                                                    let nav = navigator();
-                                                                    match parent {
-                                                                        Some(pid) => nav.push(Route::Folder { id: pid }),
-                                                                        None => nav.push(Route::Home {}),
-                                                                    };
-                                                                }
-                                                                Err(e) if e.starts_with("CONFLICT:") => {
-                                                                    let suggestion = e[9..].to_string();
-                                                                    conflict_name.set(suggestion.clone());
-                                                                    conflict_target.set(Some((id.clone(), suggestion)));
-                                                                }
-                                                                Err(e) => {
-                                                                    error.set(Some(e));
-                                                                }
-                                                            }
-                                                        });
-                                                    },
+                                                    disabled: restoring().is_some(),
+                                                    onclick: move |_| restore(id_restore.clone(), None, parent_for_restore.clone()),
+                                                    if is_restoring {
+                                                        span { class: "loading loading-spinner loading-xs" }
+                                                    }
                                                     "Restore"
                                                 }
                                                 button {
@@ -174,43 +239,21 @@ pub fn Trash() -> Element {
                                                             oninput: move |e: Event<FormData>| {
                                                                 conflict_name.set(e.value());
                                                             },
+                                                            onkeydown: move |e| {
+                                                                if e.key() == Key::Enter {
+                                                                    submit_enter();
+                                                                }
+                                                            },
                                                         }
                                                         button {
                                                             class: "btn btn-primary btn-sm",
-                                                            onclick: move |_| {
-                                                                let id = id_conflict_submit.clone();
-                                                                let new_name = conflict_name.peek().clone();
-                                                                let parent = parent_for_conflict.clone();
-                                                                conflict_target.set(None);
-                                                                spawn(async move {
-                                                                    match use_files::restore_from_trash(&id, Some(&new_name)).await {
-                                                                        Ok(()) => {
-                                                                            let mut hl = consume_context::<Signal<HighlightTarget>>();
-                                                                            hl.set(HighlightTarget { file_id: Some(id.clone()) });
-                                                                            let nav = navigator();
-                                                                            match parent {
-                                                                                Some(pid) => nav.push(Route::Folder { id: pid }),
-                                                                                None => nav.push(Route::Home {}),
-                                                                            };
-                                                                        }
-                                                                        Err(e) if e == "CONFLICT" => {
-                                                                            // Name still taken; leave dialog open with same name
-                                                                            conflict_target.set(Some((id.clone(), new_name.clone())));
-                                                                        }
-                                                                        Err(e) => {
-                                                                            error.set(Some(e));
-                                                                        }
-                                                                    }
-                                                                });
-                                                            },
+                                                            disabled: restoring().is_some() || conflict_name().trim().is_empty(),
+                                                            onclick: move |_| submit(),
                                                             "Restore as..."
                                                         }
                                                         button {
                                                             class: "btn btn-ghost btn-sm",
-                                                            onclick: move |_| {
-                                                                let _ = &id_conflict_cancel;
-                                                                conflict_target.set(None);
-                                                            },
+                                                            onclick: move |_| conflict_target.set(None),
                                                             "Cancel"
                                                         }
                                                     }
@@ -225,102 +268,47 @@ pub fn Trash() -> Element {
                 }
             }
 
-            // Permanent delete confirm modal
-            if let Some(ref del_id) = delete_target() {
-                {
-                    let did = del_id.clone();
-                    rsx! {
-                        div { class: "modal modal-open",
-                            div { class: "modal-box",
-                                h3 { class: "font-bold text-lg mb-2", "Permanently Delete" }
-                                p { class: "text-base-content/70",
-                                    "This item will be permanently deleted. This cannot be undone."
-                                }
-                                div { class: "modal-action",
-                                    button {
-                                        class: "btn",
-                                        onclick: move |_| delete_target.set(None),
-                                        "Cancel"
-                                    }
-                                    button {
-                                        class: "btn btn-error",
-                                        onclick: move |_| {
-                                            let id = did.clone();
-                                            spawn(async move {
-                                                match use_files::permanently_delete_trash(&id).await {
-                                                    Ok(()) => {
-                                                        delete_target.set(None);
-                                                        let next = *refresh.peek() + 1;
-                                                        refresh.set(next);
-                                                    }
-                                                    Err(e) => {
-                                                        delete_target.set(None);
-                                                        error.set(Some(e));
-                                                    }
-                                                }
-                                            });
-                                        },
-                                        "Delete Permanently"
-                                    }
-                                }
+            if let Some(id) = delete_target() {
+                ConfirmDialog {
+                    title: "Permanently Delete",
+                    text: "This item will be permanently deleted. This cannot be undone.",
+                    confirm: "Delete Permanently",
+                    on_confirm: move |_| {
+                        let id = id.clone();
+                        error.set(None);
+                        spawn(async move {
+                            if let Err(e) = use_files::permanently_delete_trash(&id).await {
+                                error.set(Some(e));
                             }
-                            div { class: "modal-backdrop", onclick: move |_| delete_target.set(None) }
-                        }
-                    }
+                            let next = *refresh.peek() + 1;
+                            refresh.set(next);
+                        });
+                    },
+                    on_close: move |_| delete_target.set(None),
                 }
             }
 
-            // Empty trash confirm modal
             if show_empty_confirm() {
-                div { class: "modal modal-open",
-                    div { class: "modal-box",
-                        h3 { class: "font-bold text-lg mb-2", "Empty Trash" }
-                        p { class: "text-base-content/70",
-                            "All items in the trash will be permanently deleted. This cannot be undone."
-                        }
-                        div { class: "modal-action",
-                            button {
-                                class: "btn",
-                                onclick: move |_| show_empty_confirm.set(false),
-                                "Cancel"
+                ConfirmDialog {
+                    title: "Empty Trash",
+                    text: "All items in the trash will be permanently deleted. This cannot be undone.",
+                    confirm: "Empty Trash",
+                    on_confirm: move |_| {
+                        error.set(None);
+                        emptying.set(true);
+                        spawn(async move {
+                            if let Err(e) = use_files::empty_trash().await {
+                                error.set(Some(e));
                             }
-                            button {
-                                class: "btn btn-error",
-                                onclick: move |_| {
-                                    spawn(async move {
-                                        match use_files::empty_trash().await {
-                                            Ok(()) => {
-                                                show_empty_confirm.set(false);
-                                                let next = *refresh.peek() + 1;
-                                                refresh.set(next);
-                                            }
-                                            Err(e) => {
-                                                show_empty_confirm.set(false);
-                                                // Some items may be gone even so.
-                                                if let Ok(left) = use_files::list_trash().await {
-                                                    items.set(left);
-                                                }
-                                                error.set(Some(e));
-                                            }
-                                        }
-                                    });
-                                },
-                                "Empty Trash"
-                            }
-                        }
-                    }
-                    div { class: "modal-backdrop", onclick: move |_| show_empty_confirm.set(false) }
+                            emptying.set(false);
+                            // Some items may be gone even after an error.
+                            let next = *refresh.peek() + 1;
+                            refresh.set(next);
+                        });
+                    },
+                    on_close: move |_| show_empty_confirm.set(false),
                 }
             }
         }
-    }
-}
-
-fn format_deleted_at(rfc3339: &str) -> String {
-    // Try to parse and display a human-friendly date
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(rfc3339) {
-        dt.format("%Y-%m-%d %H:%M").to_string()
-    } else {
-        rfc3339.to_string()
     }
 }

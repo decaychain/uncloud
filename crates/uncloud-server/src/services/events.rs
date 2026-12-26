@@ -10,6 +10,7 @@ use tokio::sync::{broadcast, RwLock};
 
 use crate::models::{File, Folder, TaskProject, TaskType, UserRole};
 use crate::services::rescan::{RescanConflict, RescanJob, RescanStatus};
+use crate::services::sharing;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
@@ -159,12 +160,14 @@ pub struct EventService {
     // Per-user broadcast channels, tagged with the subscriber's role so we can
     // fan out admin-scoped events without a DB lookup per emit.
     channels: Arc<RwLock<HashMap<ObjectId, Channel>>>,
+    db: Database,
 }
 
 impl EventService {
-    pub fn new() -> Self {
+    pub fn new(db: &Database) -> Self {
         Self {
             channels: Arc::new(RwLock::new(HashMap::new())),
+            db: db.clone(),
         }
     }
 
@@ -205,9 +208,66 @@ impl EventService {
         }
     }
 
-    pub async fn emit_file_created(&self, user_id: ObjectId, file: &File) {
-        self.emit(
-            user_id,
+    /// People other than the owner who are connected and can see `folder_id`.
+    async fn connected_viewers(
+        &self,
+        owner_id: ObjectId,
+        folder_id: Option<ObjectId>,
+    ) -> Vec<ObjectId> {
+        // Bulk changes call this per item; most of the time nobody else is
+        // connected and the share lookup can be skipped.
+        let others: Vec<ObjectId> = {
+            let channels = self.channels.read().await;
+            channels
+                .iter()
+                .filter(|(id, channel)| **id != owner_id && channel.sender.receiver_count() > 0)
+                .map(|(id, _)| *id)
+                .collect()
+        };
+        if others.is_empty() {
+            return others;
+        }
+        let mut viewers = sharing::folder_viewers(&self.db, owner_id, folder_id)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!("Could not look up who sees a shared folder: {e}");
+                Vec::new()
+            });
+        viewers.retain(|id| others.contains(id));
+        viewers
+    }
+
+    /// Tell the owner, and everybody `folder_id` is shared with.
+    async fn emit_in_folder(&self, owner_id: ObjectId, folder_id: Option<ObjectId>, event: Event) {
+        for viewer in self.connected_viewers(owner_id, folder_id).await {
+            self.emit(viewer, event.clone()).await;
+        }
+        self.emit(owner_id, event).await;
+    }
+
+    /// After a move out of `old_folder`: for people who could see the item
+    /// there and cannot at its new place it is gone.
+    async fn emit_moved_away(
+        &self,
+        owner_id: ObjectId,
+        old_folder: Option<ObjectId>,
+        new_folder: Option<ObjectId>,
+        event: Event,
+    ) {
+        let before = self.connected_viewers(owner_id, old_folder).await;
+        if before.is_empty() {
+            return;
+        }
+        let now = self.connected_viewers(owner_id, new_folder).await;
+        for viewer in before.iter().filter(|id| !now.contains(id)) {
+            self.emit(*viewer, event.clone()).await;
+        }
+    }
+
+    pub async fn emit_file_created(&self, owner_id: ObjectId, file: &File) {
+        self.emit_in_folder(
+            owner_id,
+            file.parent_id,
             Event::FileCreated {
                 file: FileEvent::from(file),
             },
@@ -215,9 +275,10 @@ impl EventService {
         .await;
     }
 
-    pub async fn emit_file_updated(&self, user_id: ObjectId, file: &File) {
-        self.emit(
-            user_id,
+    pub async fn emit_file_updated(&self, owner_id: ObjectId, file: &File) {
+        self.emit_in_folder(
+            owner_id,
+            file.parent_id,
             Event::FileUpdated {
                 file: FileEvent::from(file),
             },
@@ -225,19 +286,38 @@ impl EventService {
         .await;
     }
 
-    pub async fn emit_file_deleted(&self, user_id: ObjectId, file_id: ObjectId) {
-        self.emit(
-            user_id,
+    pub async fn emit_file_moved(
+        &self,
+        owner_id: ObjectId,
+        file: &File,
+        old_parent: Option<ObjectId>,
+    ) {
+        self.emit_file_updated(owner_id, file).await;
+        let file_id = file.id.to_hex();
+        self.emit_moved_away(
+            owner_id,
+            old_parent,
+            file.parent_id,
+            Event::FileDeleted { file_id },
+        )
+        .await;
+    }
+
+    pub async fn emit_file_deleted(&self, owner_id: ObjectId, file: &File) {
+        self.emit_in_folder(
+            owner_id,
+            file.parent_id,
             Event::FileDeleted {
-                file_id: file_id.to_hex(),
+                file_id: file.id.to_hex(),
             },
         )
         .await;
     }
 
-    pub async fn emit_folder_created(&self, user_id: ObjectId, folder: &Folder) {
-        self.emit(
-            user_id,
+    pub async fn emit_folder_created(&self, owner_id: ObjectId, folder: &Folder) {
+        self.emit_in_folder(
+            owner_id,
+            Some(folder.id),
             Event::FolderCreated {
                 folder: FolderEvent::from(folder),
             },
@@ -245,9 +325,10 @@ impl EventService {
         .await;
     }
 
-    pub async fn emit_folder_updated(&self, user_id: ObjectId, folder: &Folder) {
-        self.emit(
-            user_id,
+    pub async fn emit_folder_updated(&self, owner_id: ObjectId, folder: &Folder) {
+        self.emit_in_folder(
+            owner_id,
+            Some(folder.id),
             Event::FolderUpdated {
                 folder: FolderEvent::from(folder),
             },
@@ -255,9 +336,27 @@ impl EventService {
         .await;
     }
 
-    pub async fn emit_folder_deleted(&self, user_id: ObjectId, folder_id: ObjectId) {
-        self.emit(
-            user_id,
+    pub async fn emit_folder_moved(
+        &self,
+        owner_id: ObjectId,
+        folder: &Folder,
+        old_parent: Option<ObjectId>,
+    ) {
+        self.emit_folder_updated(owner_id, folder).await;
+        let folder_id = folder.id.to_hex();
+        self.emit_moved_away(
+            owner_id,
+            old_parent,
+            Some(folder.id),
+            Event::FolderDeleted { folder_id },
+        )
+        .await;
+    }
+
+    pub async fn emit_folder_deleted(&self, owner_id: ObjectId, folder_id: ObjectId) {
+        self.emit_in_folder(
+            owner_id,
+            Some(folder_id),
             Event::FolderDeleted {
                 folder_id: folder_id.to_hex(),
             },
@@ -276,23 +375,18 @@ impl EventService {
         .await;
     }
 
-    pub async fn emit_processing_completed(
-        &self,
-        user_id: ObjectId,
-        file_id: ObjectId,
-        task_type: TaskType,
-        success: bool,
-    ) {
+    pub async fn emit_processing_completed(&self, file: &File, task_type: TaskType, success: bool) {
         let task_type_str = match task_type {
             TaskType::Thumbnail => "thumbnail",
             TaskType::AudioMetadata => "audio_metadata",
             TaskType::TextExtract => "text_extract",
             TaskType::SearchIndex => "search_index",
         };
-        self.emit(
-            user_id,
+        self.emit_in_folder(
+            file.owner_id,
+            file.parent_id,
             Event::ProcessingCompleted {
-                file_id: file_id.to_hex(),
+                file_id: file.id.to_hex(),
                 task_type: task_type_str.to_string(),
                 success,
             },
@@ -300,9 +394,15 @@ impl EventService {
         .await;
     }
 
-    pub async fn emit_file_restored(&self, user_id: ObjectId, file_id: ObjectId) {
-        self.emit(
-            user_id,
+    pub async fn emit_restored(
+        &self,
+        owner_id: ObjectId,
+        file_id: ObjectId,
+        folder_id: Option<ObjectId>,
+    ) {
+        self.emit_in_folder(
+            owner_id,
+            folder_id,
             Event::FileRestored {
                 file_id: file_id.to_hex(),
             },
@@ -452,11 +552,5 @@ fn rescan_status_str(status: &RescanStatus) -> &'static str {
         RescanStatus::Completed => "completed",
         RescanStatus::Failed => "failed",
         RescanStatus::Cancelled => "cancelled",
-    }
-}
-
-impl Default for EventService {
-    fn default() -> Self {
-        Self::new()
     }
 }

@@ -2,6 +2,7 @@ use crate::components::icons::{
     IconMusic, IconPause, IconPlay, IconRepeat, IconRepeat1, IconShuffle, IconSkipBack,
     IconSkipForward, IconVolume2, IconX,
 };
+use crate::hooks::native_audio::NativeStatus;
 use crate::hooks::{api, media_session, native_audio, use_files::download_url};
 use crate::state::{PlayerState, RepeatMode};
 use dioxus::prelude::*;
@@ -99,6 +100,16 @@ fn media_session_metadata_from(state: &PlayerState) {
     media_session::set_metadata(&title, &artist, &album, artwork.as_deref());
 }
 
+/// Where a track goes on when the queue around it changes. One that has played
+/// to its end starts again, or the player would skip it.
+fn resume_position(current: f64, status: &NativeStatus) -> f64 {
+    if *status == NativeStatus::Ended {
+        0.0
+    } else {
+        current
+    }
+}
+
 /// Hash the queue + current index as a simple signature so the native-mode
 /// driver can tell "queue changed" (needs `set_queue`) apart from "user
 /// clicked prev/next inside the same queue" (only needs `seek_to_item`).
@@ -122,12 +133,15 @@ pub fn Player() -> Element {
     // ExoPlayer. Compared against `queue_signature(player())` to decide
     // whether to dispatch `set_queue` vs `seek_to_item`.
     let mut last_queue_sig: Signal<Option<String>> = use_signal(|| None);
+    let mut native_status = use_signal(|| NativeStatus::Idle);
     let mut last_native_index: Signal<i32> = use_signal(|| -1);
 
     // True on Android (Tauri shell). Drives the native-audio plugin instead
     // of the HTML `<audio>` element so playback survives screen-off and the
     // system MediaSession notification appears.
     let native_mode = native_audio::is_available();
+    // The source the browser could not play
+    let mut failed_src: Signal<Option<String>> = use_signal(|| None);
 
     let state = player();
 
@@ -212,9 +226,18 @@ pub fn Player() -> Element {
         if queue_changed {
             last_queue_sig.set(Some(sig.clone()));
             last_native_index.set(start_index as i32);
-            current_secs.set(0.0);
-            duration.set(0.0);
-            last_src.set(state.current_track().map(|t| download_url(&t.file.id)));
+            let source = state.current_track().map(|t| download_url(&t.file.id));
+            // Switching shuffle reorders the queue around the current track,
+            // which must not start over.
+            let position = if *last_src.peek() == source {
+                resume_position(*current_secs.peek(), &native_status.peek())
+            } else {
+                duration.set(0.0);
+                0.0
+            };
+            native_status.set(NativeStatus::Idle);
+            current_secs.set(position);
+            last_src.set(source);
             let items: Vec<native_audio::QueueItem> = state
                 .queue
                 .iter()
@@ -238,7 +261,7 @@ pub fn Player() -> Element {
                 })
                 .collect();
             spawn_local(async move {
-                let _ = native_audio::set_queue(&items, start_index, 0.0).await;
+                let _ = native_audio::set_queue(&items, start_index, position).await;
                 if should_play {
                     let _ = native_audio::play().await;
                 } else {
@@ -252,6 +275,7 @@ pub fn Player() -> Element {
         let last_idx = *last_native_index.peek();
         if last_idx != start_index as i32 {
             last_native_index.set(start_index as i32);
+            native_status.set(NativeStatus::Idle);
             current_secs.set(0.0);
             duration.set(0.0);
             last_src.set(state.current_track().map(|t| download_url(&t.file.id)));
@@ -264,7 +288,16 @@ pub fn Player() -> Element {
             return;
         }
 
-        // Same queue, same item — just sync playing state.
+        // Same queue, same item — just sync playing state. The item may be one
+        // ExoPlayer advanced to by itself.
+        let source = state.current_track().map(|t| download_url(&t.file.id));
+        if should_play && *native_status.peek() == NativeStatus::Ended {
+            current_secs.set(0.0);
+            native_status.set(NativeStatus::Idle);
+        }
+        if *last_src.peek() != source {
+            last_src.set(source);
+        }
         spawn_local(async move {
             if should_play {
                 let _ = native_audio::play().await;
@@ -299,7 +332,10 @@ pub fn Player() -> Element {
             return;
         };
         let desired = state.current_track().map(|t| download_url(&t.file.id));
-        if desired != *last_src.peek() {
+        // A source that failed stays failed until it is set again.
+        let try_again = state.playing && desired.is_some() && *failed_src.peek() == desired;
+        if desired != *last_src.peek() || try_again {
+            failed_src.set(None);
             if let Some(ref src) = desired {
                 let _ = audio.pause();
                 audio.set_src(src);
@@ -345,6 +381,7 @@ pub fn Player() -> Element {
                 let Ok(Some(st)) = native_audio::get_state().await else {
                     continue;
                 };
+                native_status.set(st.status.clone());
                 if st.current_time >= 0.0 {
                     current_secs.set(st.current_time);
                 }
@@ -408,6 +445,10 @@ pub fn Player() -> Element {
     let track = state.current_track().cloned();
 
     let is_playing = state.playing;
+    let failed = !is_playing
+        && track
+            .as_ref()
+            .is_some_and(|t| failed_src() == Some(download_url(&t.file.id)));
     let has_prev = state.has_prev();
     let has_next = state.has_next();
     let shuffle_on = state.shuffle;
@@ -473,6 +514,9 @@ pub fn Player() -> Element {
                 }
             },
             oncanplay: move |_| {
+                if failed_src.peek().is_some() {
+                    failed_src.set(None);
+                }
                 if player.peek().playing {
                     if let Some(a) = get_audio_element() {
                         if a.paused() {
@@ -483,6 +527,8 @@ pub fn Player() -> Element {
             },
             onerror: move |_| {
                 web_sys::console::error_1(&"uncloud-player: audio element error event".into());
+                failed_src.set(last_src.peek().clone());
+                player.write().playing = false;
             },
             onended: move |_| {
                 let s = player.peek().clone();
@@ -537,7 +583,11 @@ pub fn Player() -> Element {
                         // controls group and close button sit flush right.
                         div { class: "flex flex-col min-w-0 flex-1 sm:flex-none sm:w-40",
                             div { class: "text-sm font-medium truncate", "{title}" }
-                            div { class: "text-xs text-base-content/60 truncate", "{artist}" }
+                            if failed {
+                                div { class: "text-xs text-error truncate", "Cannot be played" }
+                            } else {
+                                div { class: "text-xs text-base-content/60 truncate", "{artist}" }
+                            }
                         }
 
                         // Controls
@@ -552,6 +602,7 @@ pub fn Player() -> Element {
                             }
                             button {
                                 class: "btn btn-ghost btn-sm btn-circle",
+                                title: "Previous",
                                 disabled: !has_prev && cur <= 3.0,
                                 onclick: move |_| {
                                     if !native_mode {
@@ -562,6 +613,7 @@ pub fn Player() -> Element {
                                             }
                                         }
                                     } else if cur > 3.0 {
+                                        native_status.set(NativeStatus::Idle);
                                         spawn_local(async move {
                                             let _ = native_audio::seek_to(0.0).await;
                                         });
@@ -588,6 +640,7 @@ pub fn Player() -> Element {
                             }
                             button {
                                 class: "btn btn-ghost btn-sm btn-circle",
+                                title: "Next",
                                 disabled: !has_next,
                                 onclick: move |_| {
                                     let s = player.peek().clone();
@@ -629,6 +682,7 @@ pub fn Player() -> Element {
                                     if let Ok(v) = evt.value().parse::<f64>() {
                                         let target_time = (v / 1000.0) * dur;
                                         if native_mode {
+                                            native_status.set(NativeStatus::Idle);
                                             spawn_local(async move {
                                                 let _ = native_audio::seek_to(target_time).await;
                                             });
@@ -706,6 +760,7 @@ pub fn Player() -> Element {
                                 if let Ok(v) = evt.value().parse::<f64>() {
                                     let target_time = (v / 1000.0) * dur;
                                     if native_mode {
+                                        native_status.set(NativeStatus::Idle);
                                         spawn_local(async move {
                                             let _ = native_audio::seek_to(target_time).await;
                                         });
@@ -738,5 +793,18 @@ pub fn Player() -> Element {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_finished_track_restarts_when_the_queue_changes() {
+        assert_eq!(resume_position(180.0, &NativeStatus::Ended), 0.0);
+        assert_eq!(resume_position(179.8, &NativeStatus::Idle), 179.8);
+        assert_eq!(resume_position(179.8, &NativeStatus::Playing), 179.8);
+        assert_eq!(resume_position(42.0, &NativeStatus::Loading), 42.0);
     }
 }

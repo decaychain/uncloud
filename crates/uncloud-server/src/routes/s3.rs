@@ -1106,11 +1106,10 @@ async fn commit_staged(
     let (file, operation) = match target.existing {
         Some(existing) => {
             let versions_coll = state.db.collection::<FileVersion>("file_versions");
-            let version_number = versions_coll
-                .count_documents(doc! { "file_id": existing.id })
-                .await
-                .map_err(internal_error)? as i32
-                + 1;
+            let version_number =
+                crate::routes::files::next_version_number(&versions_coll, existing.id)
+                    .await
+                    .map_err(internal_error)?;
             let archived = version_path(&existing.storage_path);
             target
                 .backend
