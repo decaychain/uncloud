@@ -21,7 +21,8 @@ use crate::error::{AppError, Result};
 use crate::middleware::AuthUser;
 use crate::models::{File, Folder, FolderShare, User};
 use crate::routes::files::{
-    check_name_conflict, is_same_or_inside, move_blob_to_trash, resolve_storage_path, validate_name,
+    check_name_conflict, finish_after_disconnect, is_same_or_inside, lock_content,
+    move_blob_to_trash, resolve_storage_path, validate_name,
 };
 use crate::services::sharing::check_folder_access;
 use crate::AppState;
@@ -521,6 +522,18 @@ pub async fn update_folder(
     let folder_id = ObjectId::parse_str(&id)
         .map_err(|_| AppError::BadRequest("Invalid folder ID".to_string()))?;
 
+    finish_after_disconnect(apply_folder_update(state, user, meta, folder_id, req))
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?
+}
+
+async fn apply_folder_update(
+    state: Arc<AppState>,
+    user: AuthUser,
+    meta: crate::middleware::RequestMeta,
+    folder_id: ObjectId,
+    req: UpdateFolderRequest,
+) -> Result<Json<FolderResponse>> {
     let collection = state.db.collection::<Folder>("folders");
     let folder = collection
         .find_one(doc! { "_id": folder_id, "deleted_at": bson::Bson::Null })
@@ -528,16 +541,13 @@ pub async fn update_folder(
         .ok_or_else(|| AppError::NotFound("Folder not found".to_string()))?;
 
     let access = check_folder_access(&state.db, user.id, folder_id).await?;
-    if !access.can_write() {
-        return Err(if access.can_read() {
-            AppError::Forbidden("Read-only access".into())
-        } else {
-            AppError::NotFound("Folder not found".into())
-        });
+    if !access.can_read() {
+        return Err(AppError::NotFound("Folder not found".into()));
     }
 
     // If the user is a share grantee moving/renaming, update the share mount
-    // instead of the actual folder.
+    // instead of the actual folder. That concerns nobody else, so read access
+    // is enough.
     if folder.owner_id != user.id {
         // Find the share record for this folder (direct share, not inherited)
         let shares_coll = state.db.collection::<FolderShare>("folder_shares");
@@ -596,6 +606,9 @@ pub async fn update_folder(
                 apply_share_settings(&mut resp, &share);
             }
             return Ok(Json(resp));
+        }
+        if !access.can_write() {
+            return Err(AppError::Forbidden("Read-only access".into()));
         }
         // If no direct share found, the user has inherited access — they can modify
         // the actual folder contents but not move/rename the shared root itself.
@@ -939,6 +952,18 @@ async fn collect_tree(
     Ok(())
 }
 
+/// The current row of a file found by listing `folder_id`, to be read under its
+/// content lock. `None` when it was moved or deleted in the meantime.
+async fn still_in_folder(
+    files: &mongodb::Collection<File>,
+    file_id: ObjectId,
+    folder_id: ObjectId,
+) -> Result<Option<File>> {
+    Ok(files
+        .find_one(doc! { "_id": file_id, "parent_id": folder_id, "deleted_at": bson::Bson::Null })
+        .await?)
+}
+
 /// Recursively rename all files within `folder_id` (and its descendants) on
 /// disk and update their `storage_path` in the database.  Called after the
 /// folder's own `name` or `parent_id` has already been persisted to MongoDB,
@@ -958,7 +983,11 @@ async fn update_folder_file_paths(
         .await?;
 
     while cursor.advance().await? {
-        let file: File = cursor.deserialize_current()?;
+        let listed: File = cursor.deserialize_current()?;
+        let _guard = lock_content(listed.id).await;
+        let Some(file) = still_in_folder(&files_coll, listed.id, folder_id).await? else {
+            continue;
+        };
         let new_path =
             resolve_storage_path(&state.db, user_id, username, Some(folder_id), &file.name).await?;
 
@@ -1252,6 +1281,17 @@ pub async fn delete_folder(
     let folder_id = ObjectId::parse_str(&id)
         .map_err(|_| AppError::BadRequest("Invalid folder ID".to_string()))?;
 
+    finish_after_disconnect(trash_folder(state, user, meta, folder_id))
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?
+}
+
+async fn trash_folder(
+    state: Arc<AppState>,
+    user: AuthUser,
+    meta: crate::middleware::RequestMeta,
+    folder_id: ObjectId,
+) -> Result<StatusCode> {
     let folders_collection = state.db.collection::<Folder>("folders");
 
     // Verify folder exists
@@ -1345,7 +1385,11 @@ async fn soft_delete_folder_contents(
 
     let mut deleted_file_ids: Vec<bson::Bson> = Vec::new();
     while cursor.advance().await? {
-        let file: File = cursor.deserialize_current()?;
+        let listed: File = cursor.deserialize_current()?;
+        let _guard = lock_content(listed.id).await;
+        let Some(file) = still_in_folder(&files_collection, listed.id, folder_id).await? else {
+            continue;
+        };
 
         let tp = move_blob_to_trash(state, &file).await?;
         if let Ok(backend) = state.storage.get_backend(file.storage_id).await {

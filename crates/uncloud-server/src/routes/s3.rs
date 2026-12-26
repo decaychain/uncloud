@@ -1275,12 +1275,33 @@ async fn delete_object(
 ) -> S3Result<Response> {
     validate_bucket(user, bucket)?;
     // S3 returns 204 even for non-existent keys
-    if let Some(file) = find_file_by_key(&state, user, key).await? {
-        trash_file(&state, &file, &audit_meta())
-            .await
-            .map_err(internal_error)?;
-    }
+    trash_key(&state, user, key).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+async fn trash_key(state: &Arc<AppState>, user: &S3User, key: &str) -> S3Result<()> {
+    while let Some(found) = find_file_by_key(state, user, key).await? {
+        let guard = super::files::lock_content(found.id).await;
+        // While waiting, the file may have moved away from this key.
+        let Some(file) = find_file_by_key(state, user, key)
+            .await?
+            .filter(|file| file.id == found.id)
+        else {
+            continue;
+        };
+        let state = state.clone();
+        return super::files::finish_after_disconnect(async move {
+            let _guard = guard;
+            trash_file(&state, &file, &audit_meta()).await
+        })
+        .await
+        .map_err(internal_error)?
+        .map_err(|e| {
+            tracing::error!("S3 delete of file {} failed: {e}", found.id);
+            internal_error(e)
+        });
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1306,18 +1327,8 @@ async fn delete_objects(
 
     let mut results = String::new();
     for key in &parse_delete_keys(&body_bytes) {
-        let deleted = match find_file_by_key(&state, user, key).await {
-            // S3 considers non-existent keys as successfully deleted
-            Ok(None) => true,
-            Ok(Some(file)) => match trash_file(&state, &file, &audit_meta()).await {
-                Ok(()) => true,
-                Err(e) => {
-                    tracing::error!("S3 delete of file {} failed: {e}", file.id);
-                    false
-                }
-            },
-            Err(_) => false,
-        };
+        // S3 considers non-existent keys as successfully deleted
+        let deleted = trash_key(&state, user, key).await.is_ok();
         let key = xml_escape(key);
         results.push_str(&if deleted {
             format!("\n  <Deleted>\n    <Key>{key}</Key>\n  </Deleted>")
