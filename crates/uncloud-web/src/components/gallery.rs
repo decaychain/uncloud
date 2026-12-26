@@ -131,10 +131,11 @@ async fn read_page(
     cursor: Option<&str>,
     limit: Option<u32>,
     folder_id: Option<&str>,
+    file_id: Option<&str>,
 ) -> Result<GalleryResponse, String> {
     use futures::future::{select, Either};
     let timeout = gloo_timers::future::TimeoutFuture::new(30_000);
-    let read = use_files::list_gallery(cursor, limit, folder_id);
+    let read = use_files::list_gallery(cursor, limit, folder_id, file_id);
     futures::pin_mut!(read);
     match select(read, timeout).await {
         Either::Left((result, _)) => result,
@@ -150,13 +151,27 @@ fn append_page(shown: &mut Vec<FileResponse>, page: Vec<FileResponse>) {
     shown.extend(page);
 }
 
-// Match the server's descending date/id order. When an open image disappears,
-// stop at its former position instead of downloading the rest of the library.
-fn gallery_position(file: &FileResponse) -> Option<(chrono::DateTime<chrono::FixedOffset>, &str)> {
-    Some((
-        chrono::DateTime::parse_from_rfc3339(gallery_date(file)).ok()?,
-        &file.id,
-    ))
+/// Keep the latest occurrence of each ID without rescanning earlier pages.
+/// Vacated slots are compacted once, when the reload is ready to display.
+#[derive(Default)]
+struct ReloadImages {
+    slots: Vec<Option<FileResponse>>,
+    positions: HashMap<String, usize>,
+}
+
+impl ReloadImages {
+    fn extend(&mut self, files: Vec<FileResponse>) {
+        for file in files {
+            if let Some(old) = self.positions.insert(file.id.clone(), self.slots.len()) {
+                self.slots[old] = None;
+            }
+            self.slots.push(Some(file));
+        }
+    }
+
+    fn finish(self) -> Vec<FileResponse> {
+        self.slots.into_iter().flatten().collect()
+    }
 }
 
 /// Recheck the visible range after every await. Scrolling and lightbox
@@ -167,33 +182,49 @@ async fn load_newest(
     open_image: Signal<Option<String>>,
 ) -> Result<GalleryResponse, String> {
     let limit = (!images.peek().is_empty()).then_some(200);
-    let mut page = read_page(None, limit, folder_id).await?;
-    while let Some(cursor) = page.next_cursor.as_deref() {
-        let covered = {
-            let shown = images.peek();
-            let open_image = open_image.peek();
-            let open = open_image
-                .as_ref()
-                .and_then(|id| shown.iter().find(|f| f.id == *id));
-            page.files.len() >= shown.len()
-                && open.is_none_or(|file| {
-                    page.files.iter().any(|f| f.id == file.id)
-                        || page
-                            .files
-                            .last()
-                            .and_then(gallery_position)
-                            .zip(gallery_position(file))
-                            .is_some_and(|(last, target)| last <= target)
-                })
-        };
-        if covered {
+    let mut loaded = ReloadImages::default();
+    let mut cursor = None;
+    let mut following = None;
+    'pages: loop {
+        let page = read_page(cursor.as_deref(), limit, folder_id, None).await?;
+        loaded.extend(page.files);
+        cursor = page.next_cursor;
+        if cursor.is_none() {
             break;
         }
-        let next = read_page(Some(cursor), limit, folder_id).await?;
-        append_page(&mut page.files, next.files);
-        page.next_cursor = next.next_cursor;
+
+        // Passing the previous capture date doesn't prove the image was
+        // deleted. Check membership in this exact feed before following it
+        // into older pages. A removed image shouldn't trigger a full scan.
+        while loaded.positions.len() >= images.peek().len() {
+            let open = open_image.peek().clone();
+            let Some(id) = open else {
+                break 'pages;
+            };
+            if loaded.positions.contains_key(&id) {
+                break 'pages;
+            }
+            if following.as_ref() == Some(&id) {
+                break;
+            }
+            let check = read_page(None, Some(1), folder_id, Some(&id)).await?;
+            if *open_image.peek() != Some(id.clone()) {
+                continue;
+            }
+            if check.files.is_empty() {
+                if loaded.positions.len() >= images.peek().len() {
+                    break 'pages;
+                }
+                break;
+            }
+            following = Some(id);
+            break;
+        }
     }
-    Ok(page)
+    Ok(GalleryResponse {
+        files: loaded.finish(),
+        next_cursor: cursor,
+    })
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -260,9 +291,10 @@ fn ImageFeed(folder_id: Option<String>, by_date: bool) -> Element {
                             lightbox_index.set(None);
                             open_image.set(None);
                         }
-                        // Only a new boundary invalidates a pending page. A slow
-                        // or failed reload must never hold up the current cursor.
-                        if *next_cursor.peek() != page.next_cursor {
+                        // A pending page can contain older metadata even when
+                        // the boundary is unchanged. Re-arm the sentinel only
+                        // on success so a stalled reload never blocks scrolling.
+                        if *loading_more.peek() || *next_cursor.peek() != page.next_cursor {
                             page_epoch += 1;
                             loading_more.set(false);
                             more_error.set(None);
@@ -296,7 +328,7 @@ fn ImageFeed(folder_id: Option<String>, by_date: bool) -> Element {
         loading_more.set(true);
         more_error.set(None);
         spawn(async move {
-            let result = read_page(Some(&cursor), None, folder.as_deref()).await;
+            let result = read_page(Some(&cursor), None, folder.as_deref(), None).await;
             if *page_epoch.peek() != mine {
                 return;
             }
@@ -381,9 +413,8 @@ fn ImageFeed(folder_id: Option<String>, by_date: bool) -> Element {
                     button { class: "btn btn-sm", onclick: move |_| load_more(), "Retry" }
                 }
             } else {
-                // Re-arm only when the boundary changes.
                 for cursor in next_cursor() {
-                    div { key: "{cursor}", class: "flex justify-center py-6",
+                    div { key: "{cursor}-{page_epoch}", class: "flex justify-center py-6",
                         if loading_more() {
                             span { class: "loading loading-spinner loading-sm" }
                         }
@@ -631,6 +662,37 @@ pub fn GalleryAlbum(id: String) -> Element {
             div { class: "p-4",
                 div { class: "alert alert-error", "Album not found" }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_reload_keeps_the_last_position_and_metadata_of_each_image() {
+        let template: FileResponse = serde_json::from_value(serde_json::json!({
+            "id": "", "name": "", "mime_type": "image/png", "size_bytes": 1,
+            "created_at": "", "updated_at": "", "processing_tasks": []
+        }))
+        .unwrap();
+        let mut loaded = ReloadImages::default();
+        for page in 0..50 {
+            let files = (0..200)
+                .map(|i| FileResponse {
+                    id: (page * 199 + i).to_string(),
+                    name: format!("page-{page}"),
+                    ..template.clone()
+                })
+                .collect();
+            loaded.extend(files);
+        }
+        let files = loaded.finish();
+        assert_eq!(files.len(), 9951);
+        for (i, file) in files.iter().enumerate() {
+            assert_eq!(file.id, i.to_string());
+            assert_eq!(file.name, format!("page-{}", (i / 199).min(49)));
         }
     }
 }

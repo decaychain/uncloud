@@ -468,7 +468,7 @@ All authenticated routes are mounted under both `/api/...` and `/api/v1/...`. Th
 | `/api/folder-shares/with-me` | GET | List folders shared with me |
 | `/api/folder-shares/folder/{id}` | GET | List shares for a specific folder |
 | `/api/folder-shares/{id}` | PUT/DELETE | Update permission / revoke share |
-| `/api/gallery` | GET | Gallery images (timeline) |
+| `/api/gallery` | GET | Gallery timeline or album. Optional `file_id` selects one image within the same scope |
 | `/api/gallery/albums` | GET | Gallery album tree |
 | `/api/music/tracks` | GET | All audio tracks |
 | `/api/music/folders` | GET | Folders with audio; accepts `root=true`, `parent_id`, or comma-separated `folder_ids` for lazy/filtered folder browsing |

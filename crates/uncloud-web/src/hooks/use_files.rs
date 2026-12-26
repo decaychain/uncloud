@@ -358,6 +358,7 @@ pub async fn list_gallery(
     cursor: Option<&str>,
     limit: Option<u32>,
     folder_id: Option<&str>,
+    file_id: Option<&str>,
 ) -> Result<GalleryResponse, String> {
     let mut url = api::api_url("/gallery");
     let mut params = Vec::new();
@@ -374,6 +375,9 @@ pub async fn list_gallery(
     }
     if let Some(fid) = folder_id {
         params.push(format!("folder_id={}", fid));
+    }
+    if let Some(id) = file_id {
+        params.push(format!("file_id={id}"));
     }
     if !params.is_empty() {
         url = format!("{}?{}", url, params.join("&"));

@@ -12,20 +12,31 @@ async function openLongAlbum(page: Page, request: APIRequestContext, total: numb
   const options = { mimeType: "image/png", parentId: folder.id };
   const real = await upload(request, "real.png", png(9, 9, 9), options);
   const names = Array.from({ length: total }, (_, i) => `image-${i}.png`);
-  const files = names.map((name, i) => ({
+  const files: (typeof real & { captured_at?: string })[] = names.map((name, i) => ({
     ...real,
     name,
     id: (total - i).toString(16).padStart(24, "0"),
   }));
 
+  const frozen = new Set<string>();
   const held = new Map<string, Promise<Answer>>();
   const asked: string[] = [];
   await page.route(/\/gallery\?/, async (route) => {
     const query = new URL(route.request().url()).searchParams;
+    const fileId = query.get("file_id");
+    if (fileId) {
+      asked.push("lookup");
+      await route.fulfill({
+        json: { files: files.filter((f) => f.id === fileId), next_cursor: null },
+      });
+      return;
+    }
     const cursor = query.get("cursor");
     const kind = cursor ?? (query.has("limit") ? "reload" : "first");
     asked.push(kind);
     const answer = held.get(kind);
+    // Optionally delay delivery of an already computed response.
+    const snapshot = frozen.delete(kind) ? files.slice() : files;
     held.delete(kind);
     if ((await answer) === "fail") {
       await route.fulfill({ status: 503, body: "Too busy" });
@@ -35,8 +46,8 @@ async function openLongAlbum(page: Page, request: APIRequestContext, total: numb
     const end = start + Number(query.get("limit") ?? 60);
     await route.fulfill({
       json: {
-        files: files.slice(start, end),
-        next_cursor: end < files.length ? String(end) : null,
+        files: snapshot.slice(start, end),
+        next_cursor: end < snapshot.length ? String(end) : null,
       },
     });
   });
@@ -52,14 +63,20 @@ async function openLongAlbum(page: Page, request: APIRequestContext, total: numb
       files.unshift({ ...real, name, id: "f".repeat(24) });
     },
     /** Give an image another date, which puts it elsewhere in the list. */
-    move(from: number, to: number) {
+    move(from: number, to: number, capturedAt?: string) {
       names.splice(to, 0, ...names.splice(from, 1));
       files.splice(to, 0, ...files.splice(from, 1));
+      if (capturedAt) files[to] = { ...files[to], captured_at: capturedAt };
+    },
+    remove(index: number) {
+      names.splice(index, 1);
+      files.splice(index, 1);
     },
     images,
     asked: (kind: string) => asked.filter((k) => k === kind).length,
     /** Hold back the next answer of this kind until the returned call. */
-    hold(kind: string) {
+    hold(kind: string, freeze = false) {
+      if (freeze) frozen.add(kind);
       let release!: (answer: Answer) => void;
       held.set(kind, new Promise((resolve) => (release = resolve)));
       return release;
@@ -274,6 +291,68 @@ test.describe("Gallery", () => {
     await album.change();
     await expect.poll(() => album.asked("reload")).toBeGreaterThan(0);
     await expect.poll(album.titles).toEqual(album.names);
+  });
+
+  test("a delayed page cannot undo a refresh with the same cursor", async ({ page, request }) => {
+    const album = await openLongAlbum(page, request, 260);
+    await album.change();
+    await expect(album.images).toHaveCount(200);
+    const release = album.hold("200", true);
+    await album.images.last().scrollIntoViewIfNeeded();
+    await expect.poll(() => album.asked("200")).toBe(1);
+
+    // Keep the 200th photo unchanged while moving a later photo to the front.
+    album.remove(5);
+    album.move(202, 0, "2030-01-01T00:00:00Z");
+    await album.change();
+    await expect(album.images.first()).toHaveAttribute("title", "image-203.png");
+    await expect.poll(() => album.asked("200")).toBe(2);
+    await expect.poll(album.titles).toEqual(album.names);
+    const delivered = page.waitForResponse((r) => r.url().includes("gallery?cursor=200"));
+    release("send");
+    await (await delivered).finished();
+    await page.evaluate(() =>
+      new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+    );
+    expect(await album.titles()).toEqual(album.names);
+  });
+
+  test("a photo moved beyond the first page stays open", async ({ page, request }) => {
+    const album = await openLongAlbum(page, request, 260);
+    await album.images.nth(3).click();
+    await expect(page.getByText("4 / 60")).toBeVisible();
+    album.move(3, 259, "2001-01-01T00:00:00Z");
+    await album.change();
+    await expect(page.getByText("260 / 260")).toBeVisible();
+    await expect(page.locator("p", { hasText: "image-3.png" })).toBeVisible();
+    expect(album.asked("lookup")).toBeGreaterThan(0);
+  });
+
+  test("removing the open photo does not scan the remaining pages", async ({ page, request }) => {
+    const album = await openLongAlbum(page, request, 1000);
+    await album.images.nth(3).click();
+    await expect(page.getByText("4 / 60")).toBeVisible();
+    album.remove(3);
+    await album.change();
+    await expect(album.images).toHaveCount(200);
+    await expect(page.locator("p", { hasText: "image-3.png" })).toBeHidden();
+    expect(album.asked("lookup")).toBeGreaterThan(0);
+    expect(album.asked("200")).toBe(0);
+  });
+
+  test("the gallery file filter respects the selected album and timeline", async ({ request }) => {
+    const folder = await createFolder(request, randomUUID());
+    const other = await createFolder(request, randomUUID());
+    const options = { mimeType: "image/png", parentId: folder.id };
+    const file = await upload(request, "target.png", png(1, 2, 3), options);
+    await upload(request, "other.png", png(4, 5, 6), options);
+    const url = `/api/gallery?file_id=${file.id}`;
+    const list = async (suffix = "") => (await (await request.get(url + suffix)).json()).files;
+    expect(await list(`&folder_id=${folder.id}`)).toEqual([expect.objectContaining({ id: file.id })]);
+    expect(await list(`&folder_id=${other.id}`)).toEqual([]);
+    expect(await list()).toEqual([]);
+    await request.put(`/api/folders/${folder.id}`, { data: { gallery_include: "include" } });
+    expect(await list()).toEqual([expect.objectContaining({ id: file.id })]);
   });
 
   test("a stalled page offers retry", async ({ page, request }) => {

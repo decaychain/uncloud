@@ -1959,6 +1959,7 @@ pub struct GalleryQuery {
     pub cursor: Option<String>,
     pub limit: Option<u32>,
     pub folder_id: Option<String>,
+    pub file_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -2030,7 +2031,7 @@ pub async fn list_gallery(
     let limit = query.limit.unwrap_or(60).clamp(1, 200) as i64;
 
     // Gallery sort = coalesce(captured_at, created_at) DESC.
-    let match_stage = if let Some(ref folder_id_str) = query.folder_id {
+    let mut match_stage = if let Some(ref folder_id_str) = query.folder_id {
         // Album mode — scope to one folder, which may be a shared one
         let folder_id = ObjectId::parse_str(folder_id_str)
             .map_err(|_| AppError::BadRequest("Invalid folder ID".to_string()))?;
@@ -2078,6 +2079,14 @@ pub async fn list_gallery(
             "deleted_at": mongodb::bson::Bson::Null,
         }
     };
+
+    // A viewer following a re-dated image needs its current position, but
+    // only if it still belongs to this album or timeline.
+    if let Some(id) = query.file_id {
+        let id = ObjectId::parse_str(id)
+            .map_err(|_| AppError::BadRequest("Invalid file ID".to_string()))?;
+        match_stage.insert("_id", id);
+    }
 
     let mut pipeline = vec![
         doc! { "$match": match_stage },

@@ -77,7 +77,7 @@ Photo gallery with timeline view and album organization.
 
 - **API**: `GET /api/gallery` (images in included folders, newest first; pages follow an opaque `cursor` of date and id, so images with the same date are neither skipped nor repeated), `GET /api/gallery/albums` (folder tree of image-containing folders). A folder id is only answered for the owner and people the folder is shared with
 - **Frontend** uses `gallery.rs` for the timeline and album tree. Opening an album navigates to `GalleryAlbum { id }`. The image viewer lives in `lightbox.rs`.
-- **Live updates** preserve the open image and catch up with scrolling while a reload runs. Additional changes queue one follow-up reload. A stalled page offers Retry after 30 seconds.
+- **Live updates** preserve the open image and catch up with scrolling while a reload runs. If processing changes the open photo’s capture date, the viewer checks its membership with `file_id` and follows it into older pages. Additional changes queue one follow-up reload. A stalled page offers Retry after 30 seconds.
 - **Routes**: `/gallery`, `/gallery/album/:id`
 
 ## Music + Playlists
