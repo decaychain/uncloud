@@ -211,7 +211,8 @@ async fn load_newest(
             if *open_image.peek() != Some(id.clone()) {
                 continue;
             }
-            if check.files.is_empty() {
+            // Older servers ignore `file_id` and answer with another image.
+            if check.files.iter().all(|f| f.id != id) {
                 if loaded.positions.len() >= images.peek().len() {
                     break 'pages;
                 }
