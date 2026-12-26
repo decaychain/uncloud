@@ -43,7 +43,7 @@ pub async fn list_music_tracks(
         params.push(format!("folder_id={}", fid));
     }
     if let Some(c) = cursor {
-        params.push(format!("cursor={}", c));
+        params.push(format!("cursor={}", encode(c)));
     }
     if !params.is_empty() {
         url = format!("{}?{}", url, params.join("&"));
@@ -57,7 +57,7 @@ pub async fn list_music_tracks(
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err("Failed to load tracks".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -73,7 +73,7 @@ pub async fn list_music_folders() -> Result<Vec<MusicFolderResponse>, String> {
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err("Failed to load music folders".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -111,7 +111,7 @@ async fn list_music_folder_url(url: &str) -> Result<Vec<MusicFolderResponse>, St
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err("Failed to load music folders".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -125,7 +125,7 @@ pub async fn list_artists_scoped(scope: &LibraryScope) -> Result<Vec<ArtistRespo
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err("Failed to load artists".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -146,7 +146,7 @@ pub async fn list_artist_albums_scoped(
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err("Failed to load albums".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -169,7 +169,7 @@ pub async fn list_album_tracks_scoped(
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err("Failed to load album tracks".to_string())
+        Err(api::error_text(response).await)
     }
 }
 

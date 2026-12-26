@@ -1,151 +1,220 @@
 use dioxus::prelude::*;
-use web_sys::wasm_bindgen::JsCast;
-use web_sys::HtmlInputElement;
+use gloo_timers::future::TimeoutFuture;
+use wasm_bindgen::JsCast;
 
-use crate::components::icons::{IconAlertTriangle, IconFolderOpen};
+use crate::components::icons::{IconAlertTriangle, IconCheck, IconFolderOpen, IconUpload, IconX};
+use crate::hooks::use_uploads::{self, UploadStatus, Uploads};
+use crate::state::AuthState;
 
-pub(crate) const FILE_INPUT_ID: &str = "uc-file-upload";
+const FILE_INPUT_ID: &str = "uc-file-upload";
 
+/// Open the browser's file dialog.
+pub fn choose_files() {
+    if let Some(input) = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.get_element_by_id(FILE_INPUT_ID))
+        .and_then(|e| e.dyn_into::<web_sys::HtmlInputElement>().ok())
+    {
+        input.click();
+    }
+}
+
+/// Takes files dropped anywhere on `children`.
 #[component]
-pub fn UploadZone(
-    parent_id: Option<String>,
-    on_complete: EventHandler<()>,
-    /// When false only the hidden file input is rendered; the visible drop zone is hidden.
-    show_zone: bool,
-) -> Element {
-    let mut uploading = use_signal(|| false);
-    let mut progress = use_signal(|| 0.0f64);
-    let mut dragover = use_signal(|| false);
-    let mut error = use_signal(|| None::<String>);
+pub fn UploadArea(parent_id: Option<String>, children: Element) -> Element {
+    let uploads = use_context::<Signal<Uploads>>();
+    let auth = use_context::<Signal<AuthState>>();
+    let mut dragging = use_signal(|| false);
 
-    // Delegate clicks on the zone to the hidden file input.
-    let on_zone_click = move |_| {
-        if let Some(elem) = web_sys::window()
-            .and_then(|w| w.document())
-            .and_then(|d| d.get_element_by_id(FILE_INPUT_ID))
-        {
-            elem.unchecked_into::<HtmlInputElement>().click();
-        }
-    };
+    let owner = move || auth.peek().user.as_ref().map(|u| u.id.clone());
+    let parent_for_input = parent_id.clone();
 
-    // Called when the user picks files via the dialog.
-    let on_file_change = {
-        let parent_id = parent_id.clone();
-        move |_: Event<FormData>| {
-            let parent_id = parent_id.clone();
+    rsx! {
+        div {
+            class: "relative min-h-[70vh]",
+            ondragenter: move |e| {
+                if use_uploads::carries_files(&e) {
+                    e.prevent_default();
+                    dragging.set(true);
+                }
+            },
 
-            let file_list = web_sys::window()
-                .and_then(|w| w.document())
-                .and_then(|d| d.get_element_by_id(FILE_INPUT_ID))
-                .and_then(|e| e.dyn_into::<HtmlInputElement>().ok())
-                .and_then(|i| i.files());
-
-            let Some(file_list) = file_list else { return };
-            if file_list.length() == 0 {
-                return;
+            input {
+                r#type: "file",
+                id: FILE_INPUT_ID,
+                multiple: true,
+                class: "hidden",
+                onchange: move |e| {
+                    let files = use_uploads::take_chosen(&e);
+                    use_uploads::add(uploads, owner(), parent_for_input.clone(), files);
+                },
             }
 
-            let files: Vec<web_sys::File> = (0..file_list.length())
-                .filter_map(|i| file_list.item(i))
-                .collect();
+            {children}
 
-            uploading.set(true);
-            error.set(None);
-            progress.set(0.0);
-
-            spawn(async move {
-                let total = files.len() as f64;
-
-                for (i, file) in files.iter().enumerate() {
-                    progress.set(i as f64 / total);
-
-                    if let Err(e) =
-                        crate::hooks::use_files::upload_file(file, parent_id.as_deref()).await
-                    {
-                        error.set(Some(e));
-                        uploading.set(false);
-                        return;
+            // Covers the content, so that moving over what is below does not
+            // end the drag.
+            if dragging() {
+                div {
+                    class: "absolute inset-0 z-20 flex items-start justify-center pt-24 rounded-box border-2 border-dashed border-primary bg-primary/10",
+                    "data-testid": "drop-target",
+                    ondragover: move |e| e.prevent_default(),
+                    ondragleave: move |_| dragging.set(false),
+                    ondrop: move |e| {
+                        e.prevent_default();
+                        dragging.set(false);
+                        let files = use_uploads::dropped_files(&e);
+                        use_uploads::add(uploads, owner(), parent_id.clone(), files);
+                    },
+                    div { class: "pointer-events-none flex items-center gap-2 bg-base-100 shadow rounded-box px-4 py-3",
+                        IconUpload { class: "w-5 h-5".to_string() }
+                        span { class: "font-medium", "Drop files to upload them here" }
                     }
                 }
-
-                progress.set(1.0);
-                uploading.set(false);
-                on_complete.call(());
-
-                // Reset so the same file can be re-uploaded if needed.
-                if let Some(input) = web_sys::window()
-                    .and_then(|w| w.document())
-                    .and_then(|d| d.get_element_by_id(FILE_INPUT_ID))
-                    .and_then(|e| e.dyn_into::<HtmlInputElement>().ok())
-                {
-                    input.set_value("");
-                }
-            });
+            }
         }
-    };
+    }
+}
 
-    let on_dragover = move |evt: Event<DragData>| {
-        evt.prevent_default();
-        dragover.set(true);
-    };
+/// What an empty folder shows instead of a list.
+#[component]
+pub fn EmptyFolder() -> Element {
+    rsx! {
+        button {
+            r#type: "button",
+            class: "w-full border-2 border-dashed border-base-300 bg-base-200/50 rounded-box p-8 text-center cursor-pointer hover:border-primary hover:bg-primary/5 transition-all flex flex-col items-center gap-2",
+            onclick: move |_| choose_files(),
+            IconFolderOpen { class: "w-12 h-12 mb-2 text-base-content/40".to_string() }
+            span { class: "text-base-content/60 text-sm", "No files yet" }
+            span { class: "text-sm mt-1",
+                strong { "Click to upload" }
+                " or drag and drop files here"
+            }
+        }
+    }
+}
 
-    let on_dragleave = move |_| {
-        dragover.set(false);
-    };
+/// Progress of all uploads, on every page.
+#[component]
+pub fn UploadPanel() -> Element {
+    let uploads = use_context::<Signal<Uploads>>();
+    let auth = use_context::<Signal<AuthState>>();
 
-    let on_drop = move |evt: Event<DragData>| {
-        evt.prevent_default();
-        dragover.set(false);
-    };
+    use_effect(move || {
+        let current = auth.read().user.as_ref().map(|u| u.id.clone());
+        use_uploads::forget_other_accounts(uploads, current.as_deref());
+    });
 
-    let zone_class = if dragover() {
-        "border-2 border-dashed border-primary bg-primary/10 rounded-box p-8 text-center cursor-pointer transition-all"
+    // Once everything has arrived the panel leaves by itself.
+    use_effect(move || {
+        let (last, all_done) = {
+            let state = uploads.read();
+            (
+                state.items.last().map(|u| u.id),
+                state.items.iter().all(|u| u.status == UploadStatus::Done),
+            )
+        };
+        if last.is_none() || !all_done {
+            return;
+        }
+        spawn(async move {
+            TimeoutFuture::new(4_000).await;
+            let unchanged = uploads.peek().items.last().map(|u| u.id) == last;
+            if unchanged {
+                use_uploads::clear(uploads);
+            }
+        });
+    });
+
+    let state = uploads.read();
+    if state.items.is_empty() {
+        return rsx! {};
+    }
+    let total = state.items.len();
+    let done = state
+        .items
+        .iter()
+        .filter(|u| u.status == UploadStatus::Done)
+        .count();
+    let failed = state
+        .items
+        .iter()
+        .filter(|u| matches!(u.status, UploadStatus::Failed(_)))
+        .count();
+    let active = state.is_active();
+    let title = if active {
+        format!("Uploading {} of {total}", (done + failed + 1).min(total))
+    } else if failed > 0 {
+        format!("{failed} of {total} not uploaded")
+    } else if total == 1 {
+        "1 file uploaded".to_string()
     } else {
-        "border-2 border-dashed border-base-300 bg-base-200/50 rounded-box p-8 text-center cursor-pointer hover:border-primary hover:bg-primary/5 transition-all"
+        format!("{total} files uploaded")
     };
 
     rsx! {
-        // Hidden file input — always present in the DOM so it can be triggered
-        // by both the drop zone click and the toolbar Upload button.
-        input {
-            r#type: "file",
-            id: FILE_INPUT_ID,
-            multiple: true,
-            style: "display: none;",
-            onchange: on_file_change,
-        }
-
-        if show_zone {
-            div {
-                class: zone_class,
-                onclick: on_zone_click,
-                ondrop: on_drop,
-                ondragover: on_dragover,
-                ondragleave: on_dragleave,
-
-                if uploading() {
-                    div { class: "flex flex-col items-center gap-3",
-                        span { class: "loading loading-spinner loading-lg" }
-                        p { class: "text-sm font-medium", "Uploading..." }
-                        progress {
-                            class: "progress progress-primary w-full max-w-xs",
-                            value: "{progress() * 100.0}",
-                            max: "100",
-                        }
-                    }
-                } else if let Some(err) = error() {
-                    div { class: "flex flex-col items-center gap-2",
-                        IconAlertTriangle { class: "w-8 h-8 text-warning".to_string() }
-                        p { class: "text-sm text-error", "{err}" }
-                        p { class: "text-xs opacity-60", "Click to try again" }
-                    }
+        div {
+            class: "fixed right-2 z-50 w-[calc(100vw-1rem)] sm:w-96 rounded-box border border-base-300 bg-base-100 shadow-2xl",
+            style: "bottom: calc(6.5rem + env(safe-area-inset-bottom))",
+            role: "status",
+            "data-testid": "uploads",
+            div { class: "flex items-center gap-2 px-4 pt-3 pb-2",
+                if active {
+                    span { class: "loading loading-spinner loading-sm" }
+                } else if failed > 0 {
+                    IconAlertTriangle { class: "w-4 h-4 text-error".to_string() }
                 } else {
-                    div { class: "flex flex-col items-center gap-2",
-                        IconFolderOpen { class: "w-12 h-12 mb-2 text-base-content/40".to_string() }
-                        p { class: "text-base-content/60 text-sm", "No files yet" }
-                        p { class: "text-sm mt-1",
-                            strong { "Click to upload" }
-                            " or drag and drop files here"
+                    IconCheck { class: "w-4 h-4 text-success".to_string() }
+                }
+                span { class: "flex-1 text-sm font-medium", "{title}" }
+                button {
+                    class: "btn btn-ghost btn-xs",
+                    title: if active { "Skip the files that have not started yet" } else { "Close" },
+                    onclick: move |_| use_uploads::clear(uploads),
+                    if active { "Cancel" } else { "Close" }
+                }
+            }
+            if active {
+                progress {
+                    class: "progress progress-primary w-full h-1 block rounded-none",
+                    value: "{done + failed}",
+                    max: "{total}",
+                }
+            }
+            ul { class: "max-h-48 overflow-y-auto px-4 py-2 text-sm",
+                for upload in state.items.iter().filter(|u| u.status != UploadStatus::Done) {
+                    {
+                        let id = upload.id;
+                        rsx! {
+                            li { key: "{id}", class: "flex items-center gap-2 py-1",
+                                div { class: "flex-1 min-w-0",
+                                    div { class: "truncate", title: "{upload.name}", "{upload.name}" }
+                                    if let UploadStatus::Failed(error) = &upload.status {
+                                        div { class: "text-xs text-error break-words", "{error}" }
+                                    }
+                                }
+                                match upload.status {
+                                    UploadStatus::Uploading => rsx! {
+                                        span { class: "text-xs text-base-content/60", "Uploading\u{2026}" }
+                                    },
+                                    UploadStatus::Failed(_) => rsx! {
+                                        button {
+                                            class: "btn btn-ghost btn-xs",
+                                            onclick: move |_| use_uploads::retry(uploads, id),
+                                            "Retry"
+                                        }
+                                        button {
+                                            class: "btn btn-ghost btn-xs btn-circle",
+                                            title: "Dismiss",
+                                            onclick: move |_| use_uploads::dismiss(uploads, id),
+                                            IconX { class: "w-3.5 h-3.5".to_string() }
+                                        }
+                                    },
+                                    _ => rsx! {
+                                        span { class: "text-xs text-base-content/40", "Waiting" }
+                                    },
+                                }
+                            }
                         }
                     }
                 }

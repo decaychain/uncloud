@@ -73,11 +73,13 @@ pub fn ActivitySection() -> Element {
                 &client.peek(),
                 source_filter.peek().as_ref(),
             ) {
-                let mut list = events.write();
-                list.insert(0, se);
-                if list.len() > LIVE_CAP {
-                    list.truncate(LIVE_CAP);
-                }
+                spawn(async move {
+                    let mut list = events.write();
+                    list.insert(0, se);
+                    if list.len() > LIVE_CAP {
+                        list.truncate(LIVE_CAP);
+                    }
+                });
             }
         }
     });
@@ -90,8 +92,9 @@ pub fn ActivitySection() -> Element {
         let qv = q.peek().clone();
         let cv = client.peek().clone();
         let srcs: Vec<SyncEventSource> = source_filter.peek().into_iter().collect();
+        let my_fetch_gen = *fetch_gen.peek();
+        loading_more.set(true);
         spawn(async move {
-            loading_more.set(true);
             let filter = SyncEventsFilter {
                 q: qv,
                 client: cv,
@@ -99,7 +102,13 @@ pub fn ActivitySection() -> Element {
                 before: Some(before),
                 limit: PAGE_LIMIT,
             };
-            match list_sync_events(filter).await {
+            let result = list_sync_events(filter).await;
+            loading_more.set(false);
+            // The filter has changed since.
+            if *fetch_gen.peek() != my_fetch_gen {
+                return;
+            }
+            match result {
                 Ok(resp) => {
                     let mut list = events.write();
                     list.extend(resp.events);
@@ -108,7 +117,6 @@ pub fn ActivitySection() -> Element {
                 }
                 Err(e) => error.set(Some(e)),
             }
-            loading_more.set(false);
         });
     };
 
@@ -171,6 +179,7 @@ pub fn ActivitySection() -> Element {
                             option { value: "admin", "Admin" }
                             option { value: "public", "Public" }
                             option { value: "system", "System" }
+                            option { value: "mcp", "MCP" }
                         }
                     }
                     div { class: "form-control",
@@ -316,7 +325,9 @@ fn matches_filter(
 }
 
 fn format_ts(dt: DateTime<Utc>) -> String {
-    dt.format("%Y-%m-%d %H:%M:%S").to_string()
+    dt.with_timezone(&chrono::Local)
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string()
 }
 
 fn operation_label(op: SyncOperation) -> &'static str {

@@ -1,10 +1,10 @@
+use crate::components::confirm_dialog::ConfirmDialog;
 use crate::components::icons::IconX;
 use crate::hooks::api::{self, api_url};
+use crate::hooks::use_files;
+use crate::hooks::use_window_keydown::use_window_keydown;
 use dioxus::prelude::*;
-use std::cell::RefCell;
-use std::rc::Rc;
 use uncloud_common::FileResponse;
-use wasm_bindgen::JsCast;
 
 fn is_markdown(file: &FileResponse) -> bool {
     file.mime_type == "text/markdown"
@@ -13,16 +13,183 @@ fn is_markdown(file: &FileResponse) -> bool {
         || file.name.ends_with(".markdown")
 }
 
+/// Whether a link from a document may be followed. Anything but these schemes
+/// could run as a script with the user's session.
+fn is_safe_url(url: &str) -> bool {
+    let end = url.find(['/', '?', '#']).unwrap_or(url.len());
+    match url[..end].split_once(':') {
+        Some((scheme, _)) => ["http", "https", "mailto"]
+            .iter()
+            .any(|allowed| scheme.eq_ignore_ascii_case(allowed)),
+        None => true,
+    }
+}
+
+/// Documents may come from other people, so HTML in them is shown as text.
 fn render_markdown(source: &str) -> String {
-    use pulldown_cmark::{html, Options, Parser};
+    use pulldown_cmark::{html, CowStr, Event, Options, Parser, Tag};
     let mut opts = Options::empty();
     opts.insert(Options::ENABLE_TABLES);
     opts.insert(Options::ENABLE_STRIKETHROUGH);
     opts.insert(Options::ENABLE_TASKLISTS);
-    let parser = Parser::new_ext(source, opts);
+    let checked = |url: CowStr<'_>| {
+        if is_safe_url(&url) {
+            url.into_string().into()
+        } else {
+            CowStr::Borrowed("")
+        }
+    };
+    let events = Parser::new_ext(source, opts).map(|event| match event {
+        Event::Html(text) | Event::InlineHtml(text) => Event::Text(text),
+        Event::Start(Tag::Link {
+            link_type,
+            dest_url,
+            title,
+            id,
+        }) => Event::Start(Tag::Link {
+            link_type,
+            dest_url: checked(dest_url),
+            title,
+            id,
+        }),
+        Event::Start(Tag::Image {
+            link_type,
+            dest_url,
+            title,
+            id,
+        }) => Event::Start(Tag::Image {
+            link_type,
+            dest_url: checked(dest_url),
+            title,
+            id,
+        }),
+        other => other,
+    });
     let mut html_output = String::new();
-    html::push_html(&mut html_output, parser);
-    html_output
+    html::push_html(&mut html_output, events);
+    // All text is escaped, so this only finds links made from Markdown.
+    html_output.replace(
+        "<a href=",
+        "<a target=\"_blank\" rel=\"noopener noreferrer\" href=",
+    )
+}
+
+/// Longer files are only shown in part.
+const MAX_BYTES: i64 = 1_000_000;
+
+#[derive(Clone, PartialEq)]
+struct Document {
+    text: String,
+    /// Names the stored content this text comes from.
+    checksum: Option<String>,
+    /// A text area only knows line feeds.
+    crlf: bool,
+    /// Why this cannot be edited.
+    read_only: Option<&'static str>,
+}
+
+impl Document {
+    fn from_bytes(mut bytes: Vec<u8>, partial: bool, checksum: Option<String>) -> Self {
+        if partial {
+            bytes.truncate(MAX_BYTES as usize);
+        }
+        let (text, valid) = match String::from_utf8(bytes) {
+            Ok(text) => (text, true),
+            Err(e) => (String::from_utf8_lossy(e.as_bytes()).into_owned(), false),
+        };
+        let line_feeds = text.matches('\n').count();
+        let crlf = line_feeds > 0 && text.matches("\r\n").count() == line_feeds;
+        Self {
+            text: text.replace("\r\n", "\n"),
+            checksum,
+            crlf,
+            read_only: if partial {
+                Some(
+                    "Only the first megabyte is shown. Download the file to see or edit all of it.",
+                )
+            } else if !valid {
+                Some("This file is not UTF-8 text, so it can only be viewed.")
+            } else {
+                None
+            },
+        }
+    }
+
+    fn to_stored(&self, text: &str) -> String {
+        if self.crlf {
+            text.replace('\n', "\r\n")
+        } else {
+            text.to_string()
+        }
+    }
+}
+
+async fn load(file_id: &str) -> Result<Document, String> {
+    // The checksum comes first: if the file changes in between, saving reports
+    // a conflict instead of replacing the newer content.
+    let info = use_files::get_file(file_id).await?;
+    let partial = info.size_bytes > MAX_BYTES;
+    let mut request = api::get_raw(&api_url(&format!("/files/{file_id}/download")));
+    if partial {
+        request = request.header("Range", &format!("bytes=0-{}", MAX_BYTES - 1));
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|e| format!("Network error: {e}"))?;
+    if !response.ok() {
+        return Err(api::error_text(response).await);
+    }
+    let bytes = response
+        .binary()
+        .await
+        .map_err(|e| format!("Network error: {e}"))?;
+    Ok(Document::from_bytes(bytes, partial, info.checksum_sha256))
+}
+
+enum SaveError {
+    /// The stored file is not the one the text is based on.
+    Changed,
+    Other(String),
+}
+
+async fn save(
+    file: &FileResponse,
+    text: &str,
+    based_on: Option<&str>,
+) -> Result<FileResponse, SaveError> {
+    let failed = |what: &str| SaveError::Other(what.to_string());
+    let parts = js_sys::Array::new();
+    parts.push(&wasm_bindgen::JsValue::from_str(text));
+    let opts = web_sys::BlobPropertyBag::new();
+    opts.set_type(&file.mime_type);
+    let blob = web_sys::Blob::new_with_str_sequence_and_options(&parts, &opts)
+        .map_err(|_| failed("The text could not be prepared for saving"))?;
+    let form = web_sys::FormData::new()
+        .map_err(|_| failed("The text could not be prepared for saving"))?;
+    form.append_with_blob_and_filename("file", &blob, &file.name)
+        .map_err(|_| failed("The text could not be prepared for saving"))?;
+
+    let mut url = api_url(&format!("/files/{}/content", file.id));
+    if let Some(checksum) = based_on {
+        url.push_str(&format!("?expected_checksum={checksum}"));
+    }
+    let response = api::post_raw(&url)
+        .body(form)
+        .map_err(|e| SaveError::Other(e.to_string()))?
+        .send()
+        .await
+        .map_err(|e| SaveError::Other(format!("Network error: {e}")))?;
+    if response.ok() {
+        response
+            .json()
+            .await
+            .map_err(|e| SaveError::Other(e.to_string()))
+    } else if response.status() == 409 {
+        Err(SaveError::Changed)
+    } else {
+        Err(SaveError::Other(api::error_text(response).await))
+    }
 }
 
 // ── TextViewer ──────────────────────────────────────────────────────────────
@@ -33,138 +200,105 @@ pub fn TextViewer(
     #[props(default = false)] start_editing: bool,
     on_close: EventHandler<()>,
 ) -> Element {
-    let mut content: Signal<Option<Result<String, String>>> = use_signal(|| None);
-    let mut editing = use_signal(move || start_editing);
+    let mut content: Signal<Option<Result<Document, String>>> = use_signal(|| None);
+    let mut editing = use_signal(|| false);
     let mut draft = use_signal(String::new);
     let mut saving = use_signal(|| false);
     let mut save_error: Signal<Option<String>> = use_signal(|| None);
     let mut save_ok = use_signal(|| false);
-    let file_id = file.id.clone();
+    let mut conflict = use_signal(|| false);
+    // Asks before dropping changes; true when the viewer then closes as well.
+    let mut discard: Signal<Option<bool>> = use_signal(|| None);
     let file_name = file.name.clone();
     let markdown = is_markdown(&file);
 
-    // Fetch the file content on mount
-    use_effect(move || {
-        let fid = file_id.clone();
+    let load_id = file.id.clone();
+    let reload = use_callback(move |edit: bool| {
+        let id = load_id.clone();
+        content.set(None);
+        conflict.set(false);
+        save_error.set(None);
         spawn(async move {
-            let url = api_url(&format!("/files/{}/download", fid));
-            let result = async {
-                let resp = crate::hooks::api::get_raw(&url)
-                    .send()
-                    .await
-                    .map_err(|e| format!("Network error: {}", e))?;
-
-                if !resp.ok() {
-                    return Err(format!("HTTP {}", resp.status()));
-                }
-
-                let text = resp
-                    .text()
-                    .await
-                    .map_err(|e| format!("Read error: {}", e))?;
-
-                // Truncate at 1 MB
-                const MAX_LEN: usize = 1_000_000;
-                if text.len() > MAX_LEN {
-                    let truncated = text[..MAX_LEN].to_string();
-                    Ok(format!("{}\n\n[File truncated at 1 MB]", truncated))
-                } else {
-                    Ok(text)
-                }
-            }
-            .await;
-
-            if start_editing {
-                if let Ok(ref text) = result {
-                    draft.set(text.clone());
-                }
+            let result = load(&id).await;
+            let editable = result
+                .as_ref()
+                .ok()
+                .filter(|document| document.read_only.is_none());
+            if let Some(document) = editable.filter(|_| edit) {
+                draft.set(document.text.clone());
+                editing.set(true);
+            } else {
+                editing.set(false);
             }
             content.set(Some(result));
         });
     });
+    use_hook(|| reload.call(start_editing));
 
-    // Escape key to close (only when not editing)
-    {
-        let on_close_kb = on_close.clone();
-        use_effect(move || {
-            let handler = Rc::new(RefCell::new(move |key: String| {
-                if key == "Escape" && !editing() {
-                    on_close_kb.call(());
-                }
-            }));
+    let changed = move || {
+        editing()
+            && matches!(&*content.read(), Some(Ok(document)) if document.text != *draft.read())
+    };
+    let mut leave = move |close: bool| {
+        if saving() {
+            return;
+        }
+        if changed() {
+            discard.set(Some(close));
+        } else if close {
+            on_close.call(());
+        } else {
+            editing.set(false);
+            save_ok.set(false);
+            save_error.set(None);
+        }
+    };
 
-            let handler_clone = handler.clone();
-            let closure =
-                wasm_bindgen::closure::Closure::wrap(Box::new(move |evt: web_sys::KeyboardEvent| {
-                    handler_clone.borrow_mut()(evt.key());
-                })
-                    as Box<dyn FnMut(web_sys::KeyboardEvent)>);
-
-            if let Some(window) = web_sys::window() {
-                let _ = window
-                    .add_event_listener_with_callback("keydown", closure.as_ref().unchecked_ref());
-            }
-            closure.forget();
-        });
-    }
+    use_window_keydown(move |e| {
+        if e.key() == "Escape" && !*editing.peek() {
+            on_close.call(());
+        }
+    });
 
     let download_path = format!("/files/{}/download", file.id);
     let download_url = api::authenticated_media_url(&download_path);
     let native_download_path = download_path.clone();
     let native_download_name = file.name.clone();
     let native_download_mime = file.mime_type.clone();
-    let file_id_save = file.id.clone();
 
-    // Save handler
-    let on_save = move |_| {
-        let fid = file_id_save.clone();
+    let file_to_save = file.clone();
+    let start_save = use_callback(move |overwrite: bool| {
+        let Some(Ok(document)) = content.peek().clone() else {
+            return;
+        };
+        if *saving.peek() {
+            return;
+        }
+        let file = file_to_save.clone();
         saving.set(true);
         save_error.set(None);
         save_ok.set(false);
+        conflict.set(false);
         spawn(async move {
-            let text = draft();
-            let result = async {
-                // Create a Blob from the draft text
-                let blob_parts = js_sys::Array::new();
-                blob_parts.push(&wasm_bindgen::JsValue::from_str(&text));
-                let opts = web_sys::BlobPropertyBag::new();
-                opts.set_type("text/markdown");
-                let blob = web_sys::Blob::new_with_str_sequence_and_options(&blob_parts, &opts)
-                    .map_err(|_| "Failed to create Blob".to_string())?;
-
-                let form = web_sys::FormData::new()
-                    .map_err(|_| "Failed to create FormData".to_string())?;
-                form.append_with_blob_and_filename("file", &blob, "file.md")
-                    .map_err(|_| "Failed to append to FormData".to_string())?;
-
-                let url = api_url(&format!("/files/{}/content", fid));
-                let resp = crate::hooks::api::post_raw(&url)
-                    .body(form)
-                    .map_err(|e| format!("Request error: {:?}", e))?
-                    .send()
-                    .await
-                    .map_err(|e| format!("Network error: {}", e))?;
-
-                if resp.ok() {
-                    Ok(())
-                } else {
-                    let body = resp.text().await.unwrap_or_default();
-                    Err(format!("Save failed (HTTP {}): {}", resp.status(), body))
-                }
-            }
-            .await;
-
-            saving.set(false);
-            match result {
-                Ok(()) => {
-                    // Update the content signal so preview reflects saved state
-                    content.set(Some(Ok(draft())));
+            let text = draft.peek().clone();
+            let based_on = document.checksum.as_deref().filter(|_| !overwrite);
+            match save(&file, &document.to_stored(&text), based_on).await {
+                Ok(stored) => {
+                    // What was typed since then still counts as a change.
+                    content.set(Some(Ok(Document {
+                        text,
+                        checksum: stored.checksum_sha256,
+                        ..document
+                    })));
                     save_ok.set(true);
                 }
-                Err(e) => save_error.set(Some(e)),
+                Err(SaveError::Changed) => conflict.set(true),
+                Err(SaveError::Other(e)) => save_error.set(Some(e)),
             }
+            saving.set(false);
         });
-    };
+    });
+    let editable = matches!(&*content.read(), Some(Ok(document)) if document.read_only.is_none());
 
     let (modal_width, modal_height) = if editing() {
         ("max-w-7xl", "h-[100dvh] sm:h-[85vh]")
@@ -176,9 +310,9 @@ pub fn TextViewer(
         // Backdrop
         div {
             class: if editing() {
-                "fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-0 sm:p-4"
+                "fixed inset-0 z-[60] bg-black/60 flex items-center justify-center p-0 sm:p-4"
             } else {
-                "fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4"
+                "fixed inset-0 z-[60] bg-black/60 flex items-center justify-center p-4"
             },
             onclick: move |_| {
                 if !editing() { on_close.call(()); }
@@ -203,15 +337,12 @@ pub fn TextViewer(
                             span { class: "badge badge-info badge-sm", "Editing" }
                         }
                         button {
-                            class: "btn btn-ghost btn-circle btn-sm",
+                            class: if editing() { "btn btn-ghost btn-sm" } else { "btn btn-ghost btn-circle btn-sm" },
+                            title: if editing() { "Stop editing" } else { "Close" },
+                            disabled: saving(),
                             onclick: move |_| {
-                                if editing() {
-                                    editing.set(false);
-                                    save_ok.set(false);
-                                    save_error.set(None);
-                                } else {
-                                    on_close.call(());
-                                }
+                                let close = !editing();
+                                leave(close);
                             },
                             if editing() {
                                 "Back"
@@ -230,9 +361,16 @@ pub fn TextViewer(
                         }
                     },
                     Some(Err(err)) => rsx! {
-                        div { class: "alert alert-error", "{err}" }
+                        div { class: "alert alert-error",
+                            span { class: "flex-1 break-words", "{err}" }
+                            button {
+                                class: "btn btn-sm",
+                                onclick: move |_| reload.call(start_editing),
+                                "Retry"
+                            }
+                        }
                     },
-                    Some(Ok(text)) => {
+                    Some(Ok(Document { text, .. })) => {
                         if editing() && markdown {
                             // Split editor: textarea + live preview
                             let preview_html = render_markdown(&draft());
@@ -295,31 +433,50 @@ pub fn TextViewer(
                     },
                 }
 
+                if let Some(Ok(Document { read_only: Some(reason), .. })) = &*content.read() {
+                    p { class: "text-sm text-base-content/60 mt-2", "{reason}" }
+                }
+
                 // Footer
                 div { class: "modal-action flex-wrap gap-2",
                     if let Some(err) = save_error() {
-                        div { class: "alert alert-error alert-sm text-sm flex-1", "{err}" }
+                        div { class: "alert alert-error alert-sm text-sm flex-1 break-words", "{err}" }
                     }
-                    if save_ok() {
+                    if conflict() {
+                        div { class: "alert alert-warning text-sm flex-1",
+                            span { class: "flex-1", "Somebody changed this file since you opened it. The version history keeps whatever you replace." }
+                            button {
+                                class: "btn btn-sm",
+                                onclick: move |_| reload.call(true),
+                                "Discard mine"
+                            }
+                            button {
+                                class: "btn btn-sm",
+                                onclick: move |_| start_save.call(true),
+                                "Replace theirs"
+                            }
+                        }
+                    }
+                    if save_ok() && !changed() {
                         div { class: "alert alert-success alert-sm text-sm", "Saved" }
                     }
 
                     if editing() {
                         button {
                             class: "btn btn-primary",
-                            disabled: saving(),
-                            onclick: on_save,
+                            disabled: saving() || !changed(),
+                            onclick: move |_| start_save.call(false),
                             if saving() {
                                 span { class: "loading loading-spinner loading-sm" }
                             }
                             "Save"
                         }
-                    } else {
+                    } else if editable {
                         button {
                             class: "btn btn-primary",
                             onclick: move |_| {
-                                if let Some(Ok(ref text)) = content() {
-                                    draft.set(text.clone());
+                                if let Some(Ok(document)) = &*content.peek() {
+                                    draft.set(document.text.clone());
                                 }
                                 editing.set(true);
                                 save_ok.set(false);
@@ -341,14 +498,89 @@ pub fn TextViewer(
                     }
                     button {
                         class: "btn",
-                        onclick: move |_| {
-                            editing.set(false);
-                            on_close.call(());
-                        },
+                        disabled: saving(),
+                        onclick: move |_| leave(true),
                         "Close"
                     }
                 }
             }
         }
+
+        if let Some(close) = discard() {
+            ConfirmDialog {
+                title: "Discard your changes?",
+                text: "What you changed since the last save will be lost.",
+                confirm: "Discard",
+                on_confirm: move |_| {
+                    editing.set(false);
+                    save_ok.set(false);
+                    save_error.set(None);
+                    conflict.set(false);
+                    if close {
+                        on_close.call(());
+                    }
+                },
+                on_close: move |_| discard.set(None),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_safe_url, render_markdown, Document};
+
+    #[test]
+    fn documents_cannot_run_scripts() {
+        let html = render_markdown("<script>alert(1)</script>\n\na <img src=x onerror=alert(1)> b");
+        assert!(!html.contains("<script"));
+        assert!(!html.contains("<img"));
+        let html = render_markdown("[a](javascript:alert(1)) [b](https://example.org)");
+        assert!(!html.contains("javascript"));
+        assert!(html.contains("href=\"https://example.org\""));
+    }
+
+    #[test]
+    fn only_harmless_links_are_followed() {
+        for url in [
+            "https://a.b",
+            "HTTP://a.b",
+            "mailto:a@b.c",
+            "#x",
+            "a/b:c",
+            "notes.md",
+        ] {
+            assert!(is_safe_url(url), "{url}");
+        }
+        for url in [
+            "javascript:x",
+            "java\tscript:x",
+            " javascript:x",
+            "data:text/html,x",
+        ] {
+            assert!(!is_safe_url(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn line_endings_survive_editing() {
+        let windows = Document::from_bytes(b"a\r\nb\r\n".to_vec(), false, None);
+        assert_eq!(windows.text, "a\nb\n");
+        assert_eq!(windows.to_stored("a\nc\n"), "a\r\nc\r\n");
+        let unix = Document::from_bytes(b"a\nb".to_vec(), false, None);
+        assert_eq!(unix.to_stored(&unix.text), "a\nb");
+    }
+
+    #[test]
+    fn only_whole_utf8_files_can_be_edited() {
+        assert!(Document::from_bytes(b"a".to_vec(), false, None)
+            .read_only
+            .is_none());
+        assert!(Document::from_bytes(vec![0xe9], false, None)
+            .read_only
+            .is_some());
+        assert!(Document::from_bytes(b"a".to_vec(), true, None)
+            .read_only
+            .is_some());
     }
 }

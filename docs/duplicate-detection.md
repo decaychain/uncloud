@@ -65,7 +65,7 @@ show:
 
 > *"247 files (12.3 GB) are duplicated across 3 folders"*
 > `Photos/2023`, `Backup/Photos/2023`, `Old/2023`
-> [Keep ▾ `Photos/2023`] [Delete the others]
+> [Keep ▾ `Photos/2023`] [Delete the other copies]
 
 One card per connected component of the equal-folders graph. The card lists
 every member folder, the file count and total size, and a single "keep one,
@@ -73,18 +73,22 @@ delete the rest" affordance. Default keep-pick is the shallowest path that
 doesn't match a backup-style segment (see [Smart picker](#smart-picker)
 below); user can override per card.
 
+Only files with a copy count when folders are compared, so a member may also
+hold files that exist nowhere else. The report therefore names the counted
+files (`file_ids`), and deleting touches those only, never the whole folder.
+Before deleting, the UI checks that the copies in the kept folder still exist
+and asks for confirmation.
+
 Resolving a mirror cluster removes the duplicate-set rows it explains from
 the stray bucket.
 
 ### 2. Subset folders
 
-> *"`Photos/2023-favourites` is already inside `Photos/2023`"*
+> *"Duplicates in `Photos/2023-favourites` are all in `Photos/2023`"*
 > 38 files · 412 MB
-> [Delete subset]
+> [Delete these copies]
 
-One card per (subset, superset) pair. Default action is "delete subset"; user
-can flip via a smaller "delete superset's matching files instead" affordance
-on the card if they prefer.
+One card per (subset, superset) pair. The action deletes the subset's copies.
 
 A subset card likewise removes its files from the stray bucket once
 resolved.
@@ -133,7 +137,7 @@ heavy as the duplicate count, not the total file count.
     {
       "id": "mc-1",
       "folders": [
-        { "id": "...", "path": "Photos/2023", "file_count": 247 },
+        { "id": "...", "path": "Photos/2023", "file_count": 247, "file_ids": ["..."] },
         { "id": "...", "path": "Backup/Photos/2023", "file_count": 247 },
         { "id": "...", "path": "Old/2023", "file_count": 247 }
       ],

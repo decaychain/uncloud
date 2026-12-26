@@ -2,9 +2,10 @@ use std::collections::{HashMap, HashSet};
 
 use super::manage_categories::ManageCategoriesModal;
 use crate::components::icons::{
-    IconAlertTriangle, IconChevronDown, IconChevronRight, IconFolder, IconFolderOpen,
-    IconMoreVertical, IconMusic, IconPause, IconPlay,
+    IconChevronDown, IconChevronRight, IconFolder, IconFolderOpen, IconMoreVertical, IconMusic,
+    IconPause, IconPlay,
 };
+use crate::components::load_error::LoadError;
 use crate::hooks::{use_music, use_player};
 use crate::router::Route;
 use crate::state::PlayerState;
@@ -27,10 +28,15 @@ pub fn FolderTreeView(root_folder_id: Option<String>) -> Element {
     let mut category_modal: Signal<Option<(String, String)>> = use_signal(|| None);
     let mut loading_root = use_signal(|| true);
     let mut error: Signal<Option<String>> = use_signal(|| None);
+    let mut retries = use_signal(|| 0u32);
+    let mut last_request = use_signal(|| 0u32);
 
     let root_folder_id_for_effect = root_folder_id.clone();
     use_effect(use_reactive!(|root_folder_id_for_effect| {
         let root_folder_id = root_folder_id_for_effect;
+        let _ = retries();
+        let request = *last_request.peek() + 1;
+        last_request.set(request);
         spawn(async move {
             loading_root.set(true);
             error.set(None);
@@ -55,6 +61,9 @@ pub fn FolderTreeView(root_folder_id: Option<String>) -> Element {
                 use_music::list_music_root_folders().await
             };
 
+            if *last_request.peek() != request {
+                return;
+            }
             match result {
                 Ok(root_folders) => folders.set(root_folders),
                 Err(err) => error.set(Some(err)),
@@ -73,10 +82,10 @@ pub fn FolderTreeView(root_folder_id: Option<String>) -> Element {
 
     if let Some(err) = error() {
         return rsx! {
-            div { class: "flex flex-col items-center justify-center py-20 gap-3",
-                IconAlertTriangle { class: "w-12 h-12 text-warning".to_string() }
-                h3 { class: "text-lg font-semibold", "Error loading folders" }
-                p { class: "text-base-content/60", "{err}" }
+            LoadError {
+                title: "Error loading folders",
+                message: err,
+                on_retry: move |_| retries += 1,
             }
         };
     }
@@ -167,7 +176,6 @@ pub fn FolderTreeView(root_folder_id: Option<String>) -> Element {
                                                     track_cursors,
                                                     loading_tracks,
                                                     track_errors,
-                                                    error,
                                                 );
                                             },
                                             if is_disclosure_loading {
@@ -201,7 +209,6 @@ pub fn FolderTreeView(root_folder_id: Option<String>) -> Element {
                                                     track_cursors,
                                                     loading_tracks,
                                                     track_errors,
-                                                    error,
                                                 );
                                             },
                                             if is_expanded {
@@ -266,6 +273,8 @@ pub fn FolderTreeView(root_folder_id: Option<String>) -> Element {
                                                 span { class: "loading loading-spinner loading-xs" }
                                                 span { "Loading tracks..." }
                                             }
+                                        } else if folder_tracks.is_empty() && !has_direct_tracks {
+                                            // Only an error to show
                                         } else if folder_tracks.is_empty() {
                                             div { class: "flex items-center gap-2 text-sm text-base-content/50",
                                                 IconMusic { class: "w-4 h-4".to_string() }
@@ -351,7 +360,6 @@ fn toggle_folder(
     mut track_cursors: Signal<HashMap<String, Option<String>>>,
     mut loading_tracks: Signal<HashSet<String>>,
     mut track_errors: Signal<HashMap<String, String>>,
-    mut error: Signal<Option<String>>,
 ) {
     if expanded.peek().contains(&folder_id) {
         expanded.write().remove(&folder_id);
@@ -359,6 +367,7 @@ fn toggle_folder(
     }
 
     expanded.write().insert(folder_id.clone());
+    track_errors.write().remove(&folder_id);
 
     if has_children
         && !loaded_children.peek().contains(&folder_id)
@@ -381,7 +390,9 @@ fn toggle_folder(
                     );
                     loaded_children.write().insert(parent_id.clone());
                 }
-                Err(err) => error.set(Some(err)),
+                Err(err) => {
+                    track_errors.write().insert(parent_id.clone(), err);
+                }
             }
             loading_children.write().remove(&parent_id);
         });
@@ -392,7 +403,6 @@ fn toggle_folder(
         && !loading_tracks.peek().contains(&folder_id)
     {
         loading_tracks.write().insert(folder_id.clone());
-        track_errors.write().remove(&folder_id);
         let id = folder_id.clone();
         spawn(async move {
             match use_music::list_music_tracks(Some(&id), None).await {

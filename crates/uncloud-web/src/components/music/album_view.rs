@@ -1,5 +1,6 @@
 use super::track_list::TrackList;
-use crate::components::icons::{IconAlertTriangle, IconMusic, IconPlay};
+use crate::components::icons::{IconMusic, IconPlay};
+use crate::components::load_error::LoadError;
 use crate::hooks::use_music::LibraryScope;
 use crate::hooks::{api, use_music, use_player};
 use crate::state::PlayerState;
@@ -17,6 +18,8 @@ pub fn AlbumView(
     let mut tracks: Signal<Vec<TrackResponse>> = use_signal(Vec::new);
     let mut loading = use_signal(|| true);
     let mut error: Signal<Option<String>> = use_signal(|| None);
+    let mut retries = use_signal(|| 0u32);
+    let mut last_request = use_signal(|| 0u32);
 
     let artist_effect = artist.clone();
     let album_effect = album.clone();
@@ -29,10 +32,17 @@ pub fn AlbumView(
         let a = artist_effect;
         let b = album_effect;
         let s = scope_effect;
+        let _ = retries();
+        let request = *last_request.peek() + 1;
+        last_request.set(request);
+        loading.set(true);
+        error.set(None);
         spawn(async move {
-            loading.set(true);
-            error.set(None);
-            match use_music::list_album_tracks_scoped(&a, &b, &s).await {
+            let result = use_music::list_album_tracks_scoped(&a, &b, &s).await;
+            if *last_request.peek() != request {
+                return;
+            }
+            match result {
                 Ok(t) => tracks.set(t),
                 Err(e) => error.set(Some(e)),
             }
@@ -50,10 +60,10 @@ pub fn AlbumView(
 
     if let Some(err) = error() {
         return rsx! {
-            div { class: "flex flex-col items-center justify-center py-20 gap-3",
-                IconAlertTriangle { class: "w-12 h-12 text-warning".to_string() }
-                h3 { class: "text-lg font-semibold", "Error loading album" }
-                p { class: "text-base-content/60", "{err}" }
+            LoadError {
+                title: "Error loading album",
+                message: err,
+                on_retry: move |_| retries += 1,
             }
         };
     }

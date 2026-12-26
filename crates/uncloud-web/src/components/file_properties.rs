@@ -32,6 +32,8 @@ pub fn FilePropertiesDrawer(
     if *fid_signal.peek() != fid_prop {
         fid_signal.set(fid_prop);
         tab.set(Tab::Info);
+        file.set(None);
+        error.set(None);
     }
 
     // Fetch when the file id or refresh counter changes.
@@ -45,7 +47,11 @@ pub fn FilePropertiesDrawer(
         spawn(async move {
             loading.set(true);
             error.set(None);
-            match use_files::get_file(&id).await {
+            let result = use_files::get_file(&id).await;
+            if fid_signal.peek().as_deref() != Some(id.as_str()) {
+                return;
+            }
+            match result {
                 Ok(f) => file.set(Some(f)),
                 Err(e) => {
                     file.set(None);
@@ -141,10 +147,10 @@ fn InfoTab(file: FileResponse) -> Element {
             InfoRow { label: "Name", value: file.name.clone() }
             InfoRow { label: "Type", value: file.mime_type.clone() }
             InfoRow { label: "Size", value: size }
-            InfoRow { label: "Created", value: format_dt(&file.created_at) }
-            InfoRow { label: "Modified", value: format_dt(&file.updated_at) }
+            InfoRow { label: "Created", value: crate::local_time::date_time(&file.created_at) }
+            InfoRow { label: "Modified", value: crate::local_time::date_time(&file.updated_at) }
             if let Some(captured) = file.captured_at.as_ref() {
-                InfoRow { label: "Captured", value: format_dt(captured) }
+                InfoRow { label: "Captured", value: format_captured(captured) }
             }
             InfoRow { label: "ID", value: file.id.clone() }
         }
@@ -216,10 +222,10 @@ fn TaskCard(task: ProcessingTaskInfo) -> Element {
                     span { class: "text-base-content/60", "Attempts" }
                     span { "{task.attempts}" }
                     span { class: "text-base-content/60", "Queued" }
-                    span { {format_dt(&task.queued_at)} }
+                    span { {crate::local_time::date_time(&task.queued_at)} }
                     if let Some(done) = task.completed_at.as_ref() {
                         span { class: "text-base-content/60", "Completed" }
-                        span { {format_dt(done)} }
+                        span { {crate::local_time::date_time(done)} }
                     }
                 }
 
@@ -243,9 +249,9 @@ fn task_type_label(raw: &str) -> &str {
     }
 }
 
-/// Render an ISO-8601 timestamp as a locale-friendly short string. Falls back
-/// to the raw string on parse failure so the user sees something either way.
-fn format_dt(raw: &str) -> String {
+/// The time a camera wrote into a photo. It has no time zone, and only looks
+/// like UTC in storage, so it must not be converted.
+fn format_captured(raw: &str) -> String {
     match chrono::DateTime::parse_from_rfc3339(raw) {
         Ok(dt) => dt.format("%Y-%m-%d %H:%M:%S").to_string(),
         Err(_) => raw.to_string(),

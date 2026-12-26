@@ -173,6 +173,8 @@ pub fn Layout() -> Element {
             | Route::MusicArtist { .. }
             | Route::MusicAlbum { .. }
             | Route::MusicFolder { .. }
+            | Route::MusicScopeFolder { .. }
+            | Route::MusicScopeCategory { .. }
     );
     let show_playlist_panel = on_music_route && pinned().0.is_some();
     let disabled_route_feature =
@@ -266,6 +268,7 @@ pub fn Layout() -> Element {
                 }
             }
             crate::components::player::Player {}
+            crate::components::upload::UploadPanel {}
             crate::components::download_toast::DownloadToast {}
             crate::components::session_toast::SessionExpiredToast {}
         }
@@ -362,6 +365,8 @@ fn Navbar() -> Element {
             | Route::MusicArtist { .. }
             | Route::MusicAlbum { .. }
             | Route::MusicFolder { .. }
+            | Route::MusicScopeFolder { .. }
+            | Route::MusicScopeCategory { .. }
             | Route::MusicPlaylist { .. }
     ) {
         "Music"

@@ -14,7 +14,7 @@ pub async fn list_categories() -> Result<Vec<MusicCategory>, String> {
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err("Failed to load categories".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -38,7 +38,7 @@ pub async fn create_category(name: &str, folder_ids: Vec<String>) -> Result<Musi
     } else if response.status() == 409 {
         Err("CONFLICT".to_string())
     } else {
-        Err("Failed to create category".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -66,6 +66,6 @@ pub async fn update_category(
     } else if response.status() == 409 {
         Err("CONFLICT".to_string())
     } else {
-        Err("Failed to update category".to_string())
+        Err(api::error_text(response).await)
     }
 }

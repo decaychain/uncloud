@@ -1,6 +1,8 @@
-use crate::components::icons::{IconAlertTriangle, IconImage};
+use crate::components::icons::IconImage;
 use crate::components::lightbox::Lightbox;
+use crate::components::load_error::LoadError;
 use crate::components::scroll_sentinel::ScrollSentinel;
+use crate::hooks::use_library_changes::use_library_changes;
 use crate::hooks::{api, use_files};
 use crate::router::Route;
 use dioxus::prelude::*;
@@ -98,146 +100,224 @@ fn GalleryThumbnail(
     }
 }
 
-// ── TimelineView ─────────────────────────────────────────────────────────────
+// ── Shared states ────────────────────────────────────────────────────────────
 
 #[component]
-fn TimelineView() -> Element {
+fn Loading() -> Element {
+    rsx! {
+        div { class: "flex items-center justify-center py-20",
+            span { class: "loading loading-spinner loading-lg" }
+        }
+    }
+}
+
+#[component]
+fn NothingIncluded(title: String) -> Element {
+    rsx! {
+        div { class: "flex flex-col items-center justify-center py-20 gap-3",
+            IconImage { class: "w-12 h-12 text-base-content/30".to_string() }
+            h3 { class: "text-lg font-semibold", "{title}" }
+            p { class: "text-base-content/60 text-center max-w-md",
+                "Right-click a folder in Files, open \"Properties\" and include it on the Gallery tab."
+            }
+        }
+    }
+}
+
+// ── ImageFeed ────────────────────────────────────────────────────────────────
+
+struct Page {
+    images: Vec<FileResponse>,
+    next_cursor: Option<String>,
+}
+
+/// The newest images, at least `wanted` of them when there are as many.
+async fn load_newest(folder_id: Option<&str>, wanted: usize) -> Result<Page, String> {
+    const MAX_LIMIT: u32 = 200;
+    let limit = (wanted > 0).then_some(MAX_LIMIT);
+    let first = use_files::list_gallery(None, limit, folder_id).await?;
+    let mut page = Page {
+        images: first.files,
+        next_cursor: first.next_cursor,
+    };
+    while page.images.len() < wanted {
+        let Some(cursor) = page.next_cursor.take() else {
+            break;
+        };
+        let next = use_files::list_gallery(Some(&cursor), limit, folder_id).await?;
+        page.images.extend(next.files);
+        page.next_cursor = next.next_cursor;
+    }
+    Ok(page)
+}
+
+/// All images of the gallery, or those of one folder.
+#[component]
+fn ImageFeed(folder_id: Option<String>, by_date: bool) -> Element {
     let mut images: Signal<Vec<FileResponse>> = use_signal(Vec::new);
     let mut next_cursor: Signal<Option<String>> = use_signal(|| None);
     let mut loading = use_signal(|| true);
     let mut loading_more = use_signal(|| false);
     let mut error: Signal<Option<String>> = use_signal(|| None);
+    let mut more_error: Signal<Option<String>> = use_signal(|| None);
     let mut thumb_vers: Signal<HashMap<String, u32>> = use_signal(HashMap::new);
     let mut lightbox_index: Signal<Option<usize>> = use_signal(|| None);
-    let mut refresh = use_signal(|| 0u32);
+    let mut retries = use_signal(|| 0u32);
+    // Answers for another folder, or from before the last reload, are dropped.
+    let mut generation = use_signal(|| 0u32);
+    let changes = use_library_changes();
+
+    let mut folder = use_signal(|| folder_id.clone());
+    if *folder.peek() != folder_id {
+        folder.set(folder_id);
+        loading.set(true);
+        images.write().clear();
+        next_cursor.set(None);
+        lightbox_index.set(None);
+    }
 
     let sse_event = use_context::<Signal<Option<ServerEvent>>>();
     use_effect(move || {
-        if let Some(event) = sse_event() {
-            match event {
-                ServerEvent::ProcessingCompleted {
-                    file_id,
-                    task_type,
-                    success,
-                } => {
-                    if task_type == "thumbnail" && success {
-                        *thumb_vers.write().entry(file_id).or_insert(0) += 1;
-                    }
-                }
-                ServerEvent::FileCreated { .. } | ServerEvent::FileDeleted { .. } => {
-                    let next = *refresh.peek() + 1;
-                    refresh.set(next);
-                }
-                _ => {}
+        if let Some(ServerEvent::ProcessingCompleted {
+            file_id,
+            task_type,
+            success: true,
+        }) = sse_event()
+        {
+            if task_type == "thumbnail" {
+                *thumb_vers.write().entry(file_id).or_insert(0) += 1;
             }
         }
     });
 
     use_effect(move || {
-        let _ = refresh();
+        let _ = changes();
+        let _ = retries();
+        let folder = folder();
+        let mine = *generation.peek() + 1;
+        generation.set(mine);
+        let wanted = images.peek().len();
         spawn(async move {
-            loading.set(true);
-            error.set(None);
-            match use_files::list_gallery(None, None, None).await {
-                Ok(resp) => {
-                    images.set(resp.files);
-                    next_cursor.set(resp.next_cursor);
+            let result = load_newest(folder.as_deref(), wanted).await;
+            if *generation.peek() != mine {
+                return;
+            }
+            match result {
+                Ok(page) => {
+                    images.set(page.images);
+                    next_cursor.set(page.next_cursor);
+                    error.set(None);
+                    more_error.set(None);
                 }
-                Err(e) => error.set(Some(e)),
+                // What is on screen stays there: the next change tries again.
+                Err(e) if images.peek().is_empty() => error.set(Some(e)),
+                Err(_) => {}
             }
             loading.set(false);
+            loading_more.set(false);
         });
     });
 
-    let load_more = move || {
+    let mut load_more = move || {
         if *loading_more.peek() {
             return;
         }
         let Some(cursor) = next_cursor.peek().clone() else {
             return;
         };
+        let folder = folder.peek().clone();
+        let mine = *generation.peek();
+        loading_more.set(true);
+        more_error.set(None);
         spawn(async move {
-            loading_more.set(true);
-            match use_files::list_gallery(Some(&cursor), None, None).await {
-                Ok(resp) => {
-                    images.write().extend(resp.files);
-                    next_cursor.set(resp.next_cursor);
+            let result = use_files::list_gallery(Some(&cursor), None, folder.as_deref()).await;
+            if *generation.peek() != mine {
+                return;
+            }
+            match result {
+                Ok(page) => {
+                    images.write().extend(page.files);
+                    next_cursor.set(page.next_cursor);
                 }
-                Err(e) => error.set(Some(e)),
+                Err(e) => more_error.set(Some(e)),
             }
             loading_more.set(false);
         });
     };
 
     if loading() {
-        return rsx! {
-            div { class: "flex items-center justify-center py-20",
-                span { class: "loading loading-spinner loading-lg" }
-            }
-        };
+        return rsx! { Loading {} };
     }
-
     if let Some(err) = error() {
         return rsx! {
-            div { class: "flex flex-col items-center justify-center py-20 gap-3",
-                IconAlertTriangle { class: "w-12 h-12 text-warning".to_string() }
-                h3 { class: "text-lg font-semibold", "Error loading gallery" }
-                p { class: "text-base-content/60", "{err}" }
+            LoadError {
+                title: "Error loading images",
+                message: err,
+                on_retry: move |_| {
+                    loading.set(true);
+                    retries += 1;
+                },
             }
         };
     }
-
     let imgs = images();
     if imgs.is_empty() {
-        return rsx! {
-            div { class: "flex flex-col items-center justify-center py-20 gap-3",
-                IconImage { class: "w-12 h-12 text-base-content/30".to_string() }
-                h3 { class: "text-lg font-semibold", "No images in your Gallery yet" }
-                p { class: "text-base-content/60 text-center max-w-md",
-                    "Right-click a folder in Files and select \"Gallery settings\" to include it."
+        return if folder.read().is_none() {
+            rsx! { NothingIncluded { title: "No images in your Gallery yet" } }
+        } else {
+            rsx! {
+                div { class: "flex flex-col items-center justify-center py-20 gap-3",
+                    IconImage { class: "w-12 h-12 text-base-content/30".to_string() }
+                    h3 { class: "text-lg font-semibold", "No images in this album" }
                 }
             }
         };
     }
 
-    let groups = group_by_date(&imgs);
+    let groups = if by_date {
+        group_by_date(&imgs)
+    } else {
+        vec![(String::new(), (0..imgs.len()).collect())]
+    };
 
     rsx! {
         div { class: "space-y-1",
             for (date_label, indices) in groups {
                 div {
-                    div { class: "sticky top-16 z-10 bg-base-100/90 backdrop-blur-sm py-2 -mx-4 px-4",
-                        h2 { class: "text-sm font-semibold text-base-content/70 uppercase tracking-wide", "{date_label}" }
+                    if !date_label.is_empty() {
+                        div { class: "sticky top-16 z-10 bg-base-100/90 backdrop-blur-sm py-2 -mx-4 px-4",
+                            h2 { class: "text-sm font-semibold text-base-content/70 uppercase tracking-wide", "{date_label}" }
+                        }
                     }
                     div { class: "grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-8 gap-1 mt-2",
                         for idx in indices {
-                            {
-                                let file = &imgs[idx];
-                                let id = file.id.clone();
-                                let name = file.name.clone();
-                                let ver = *thumb_vers.read().get(&file.id).unwrap_or(&0);
-                                let lb_idx = idx;
-                                rsx! {
-                                    GalleryThumbnail {
-                                        key: "{id}",
-                                        id: id.clone(),
-                                        name,
-                                        thumb_ver: ver,
-                                        on_click: move |_| lightbox_index.set(Some(lb_idx)),
-                                    }
-                                }
+                            GalleryThumbnail {
+                                key: "{imgs[idx].id}",
+                                id: imgs[idx].id.clone(),
+                                name: imgs[idx].name.clone(),
+                                thumb_ver: thumb_vers.read().get(&imgs[idx].id).copied().unwrap_or(0),
+                                on_click: move |_| lightbox_index.set(Some(idx)),
                             }
                         }
                     }
                 }
             }
 
-            if next_cursor().is_some() {
-                div { class: "flex justify-center py-6",
-                    if loading_more() {
-                        span { class: "loading loading-spinner loading-sm" }
+            if let Some(err) = more_error() {
+                div { class: "flex flex-wrap items-center justify-center gap-3 py-6 text-sm",
+                    span { class: "text-error break-words", "{err}" }
+                    button { class: "btn btn-sm", onclick: move |_| load_more(), "Retry" }
+                }
+            } else {
+                // A new sentinel for every page: one that stays in view does
+                // not report again.
+                for cursor in next_cursor() {
+                    div { key: "{cursor}", class: "flex justify-center py-6",
+                        if loading_more() {
+                            span { class: "loading loading-spinner loading-sm" }
+                        }
+                        ScrollSentinel { on_visible: move |_| load_more() }
                     }
-                    ScrollSentinel { on_visible: move |_| load_more() }
                 }
             }
         }
@@ -259,47 +339,52 @@ fn AlbumsGrid(on_select: EventHandler<AlbumResponse>) -> Element {
     let mut albums: Signal<Vec<AlbumResponse>> = use_signal(Vec::new);
     let mut loading = use_signal(|| true);
     let mut error: Signal<Option<String>> = use_signal(|| None);
+    let mut retries = use_signal(|| 0u32);
+    let mut generation = use_signal(|| 0u32);
+    let changes = use_library_changes();
 
     use_effect(move || {
+        let _ = changes();
+        let _ = retries();
+        let mine = *generation.peek() + 1;
+        generation.set(mine);
         spawn(async move {
-            loading.set(true);
-            match use_files::list_gallery_albums().await {
-                Ok(a) => albums.set(a),
-                Err(e) => error.set(Some(e)),
+            let result = use_files::list_gallery_albums().await;
+            if *generation.peek() != mine {
+                return;
+            }
+            match result {
+                Ok(a) => {
+                    albums.set(a);
+                    error.set(None);
+                }
+                Err(e) if albums.peek().is_empty() => error.set(Some(e)),
+                Err(_) => {}
             }
             loading.set(false);
         });
     });
 
     if loading() {
-        return rsx! {
-            div { class: "flex items-center justify-center py-20",
-                span { class: "loading loading-spinner loading-lg" }
-            }
-        };
+        return rsx! { Loading {} };
     }
 
     if let Some(err) = error() {
         return rsx! {
-            div { class: "flex flex-col items-center justify-center py-20 gap-3",
-                IconAlertTriangle { class: "w-12 h-12 text-warning".to_string() }
-                h3 { class: "text-lg font-semibold", "Error loading albums" }
-                p { class: "text-base-content/60", "{err}" }
+            LoadError {
+                title: "Error loading albums",
+                message: err,
+                on_retry: move |_| {
+                    loading.set(true);
+                    retries += 1;
+                },
             }
         };
     }
 
     let album_list = albums();
     if album_list.is_empty() {
-        return rsx! {
-            div { class: "flex flex-col items-center justify-center py-20 gap-3",
-                IconImage { class: "w-12 h-12 text-base-content/30".to_string() }
-                h3 { class: "text-lg font-semibold", "No albums yet" }
-                p { class: "text-base-content/60 text-center max-w-md",
-                    "Right-click a folder in Files and select \"Gallery settings\" to include it."
-                }
-            }
-        };
+        return rsx! { NothingIncluded { title: "No albums yet" } };
     }
 
     rsx! {
@@ -309,9 +394,13 @@ fn AlbumsGrid(on_select: EventHandler<AlbumResponse>) -> Element {
                     let album_clone = album.clone();
                     let cover_src = album.cover_image_id.as_ref()
                         .map(|id| api::authenticated_media_url(&format!("/files/{}/thumb", id)));
-                    let count = album.image_count;
+                    let count = match album.image_count {
+                        1 => "1 image".to_string(),
+                        n => format!("{n} images"),
+                    };
                     rsx! {
                         div {
+                            key: "{album.folder_id}",
                             class: "card bg-base-100 shadow-sm border border-base-300 cursor-pointer hover:shadow-md hover:ring-2 hover:ring-primary transition-all",
                             onclick: move |_| on_select.call(album_clone.clone()),
                             div { class: "card-body p-0 gap-0",
@@ -327,7 +416,7 @@ fn AlbumsGrid(on_select: EventHandler<AlbumResponse>) -> Element {
                                 }
                                 div { class: "p-3 text-center",
                                     div { class: "text-sm font-medium truncate", "{album.name}" }
-                                    div { class: "text-xs text-base-content/50", "{count} images" }
+                                    div { class: "text-xs text-base-content/50", "{count}" }
                                     div { class: "text-xs text-base-content/40 truncate", "{album.path}" }
                                 }
                             }
@@ -343,87 +432,6 @@ fn AlbumsGrid(on_select: EventHandler<AlbumResponse>) -> Element {
 
 #[component]
 fn AlbumView(album: AlbumResponse, on_back: EventHandler<()>) -> Element {
-    let mut images: Signal<Vec<FileResponse>> = use_signal(Vec::new);
-    let mut next_cursor: Signal<Option<String>> = use_signal(|| None);
-    let mut loading = use_signal(|| true);
-    let mut loading_more = use_signal(|| false);
-    let mut error: Signal<Option<String>> = use_signal(|| None);
-    let mut thumb_vers: Signal<HashMap<String, u32>> = use_signal(HashMap::new);
-    let mut lightbox_index: Signal<Option<usize>> = use_signal(|| None);
-
-    let folder_id = album.folder_id.clone();
-    let folder_id_more = album.folder_id.clone();
-
-    let sse_event = use_context::<Signal<Option<ServerEvent>>>();
-    use_effect(move || {
-        if let Some(ServerEvent::ProcessingCompleted {
-            file_id,
-            task_type,
-            success,
-        }) = sse_event()
-        {
-            if task_type == "thumbnail" && success {
-                *thumb_vers.write().entry(file_id).or_insert(0) += 1;
-            }
-        }
-    });
-
-    use_effect(move || {
-        let fid = folder_id.clone();
-        spawn(async move {
-            loading.set(true);
-            match use_files::list_gallery(None, None, Some(&fid)).await {
-                Ok(resp) => {
-                    images.set(resp.files);
-                    next_cursor.set(resp.next_cursor);
-                }
-                Err(e) => error.set(Some(e)),
-            }
-            loading.set(false);
-        });
-    });
-
-    let load_more = move || {
-        if *loading_more.peek() {
-            return;
-        }
-        let Some(cursor) = next_cursor.peek().clone() else {
-            return;
-        };
-        let fid = folder_id_more.clone();
-        spawn(async move {
-            loading_more.set(true);
-            match use_files::list_gallery(Some(&cursor), None, Some(&fid)).await {
-                Ok(resp) => {
-                    images.write().extend(resp.files);
-                    next_cursor.set(resp.next_cursor);
-                }
-                Err(e) => error.set(Some(e)),
-            }
-            loading_more.set(false);
-        });
-    };
-
-    if loading() {
-        return rsx! {
-            div { class: "flex items-center justify-center py-20",
-                span { class: "loading loading-spinner loading-lg" }
-            }
-        };
-    }
-
-    if let Some(err) = error() {
-        return rsx! {
-            div { class: "flex flex-col items-center justify-center py-20 gap-3",
-                IconAlertTriangle { class: "w-12 h-12 text-warning".to_string() }
-                h3 { class: "text-lg font-semibold", "Error loading album" }
-                p { class: "text-base-content/60", "{err}" }
-            }
-        };
-    }
-
-    let imgs = images();
-
     rsx! {
         div {
             div { class: "flex items-center gap-3 mb-4",
@@ -432,53 +440,10 @@ fn AlbumView(album: AlbumResponse, on_back: EventHandler<()>) -> Element {
                     onclick: move |_| on_back.call(()),
                     "← Back"
                 }
-                h2 { class: "text-xl font-bold", "{album.name}" }
-                span { class: "text-sm text-base-content/50", "{album.path}" }
+                h2 { class: "text-xl font-bold truncate", "{album.name}" }
+                span { class: "text-sm text-base-content/50 truncate", "{album.path}" }
             }
-
-            if imgs.is_empty() {
-                div { class: "flex flex-col items-center justify-center py-20 gap-3",
-                    IconImage { class: "w-12 h-12 text-base-content/30".to_string() }
-                    h3 { class: "text-lg font-semibold", "No images in this album" }
-                }
-            } else {
-                div { class: "grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-8 gap-1",
-                    for (idx, file) in imgs.iter().enumerate() {
-                        {
-                            let id = file.id.clone();
-                            let name = file.name.clone();
-                            let ver = *thumb_vers.read().get(&file.id).unwrap_or(&0);
-                            let lb_idx = idx;
-                            rsx! {
-                                GalleryThumbnail {
-                                    key: "{id}",
-                                    id: id.clone(),
-                                    name,
-                                    thumb_ver: ver,
-                                    on_click: move |_| lightbox_index.set(Some(lb_idx)),
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if next_cursor().is_some() {
-                    div { class: "flex justify-center py-6",
-                        if loading_more() {
-                            span { class: "loading loading-spinner loading-sm" }
-                        }
-                        ScrollSentinel { on_visible: move |_| load_more() }
-                    }
-                }
-            }
-        }
-
-        if let Some(idx) = lightbox_index() {
-            Lightbox {
-                images: imgs.clone(),
-                initial_index: idx,
-                on_close: move |_| lightbox_index.set(None),
-            }
+            ImageFeed { folder_id: album.folder_id, by_date: false }
         }
     }
 }
@@ -520,7 +485,7 @@ pub fn Gallery() -> Element {
                 AlbumView { album, on_back: move |_| active_album.set(None) }
             } else {
                 match view() {
-                    GalleryView::Timeline => rsx! { TimelineView {} },
+                    GalleryView::Timeline => rsx! { ImageFeed { folder_id: None, by_date: true } },
                     GalleryView::Albums => rsx! { AlbumsGrid { on_select: move |a| active_album.set(Some(a)) } },
                 }
             }
@@ -532,42 +497,50 @@ pub fn Gallery() -> Element {
 
 #[component]
 pub fn GalleryAlbum(id: String) -> Element {
-    let mut album: Signal<Option<AlbumResponse>> = use_signal(|| None);
-    let mut loading = use_signal(|| true);
-    let mut error: Signal<Option<String>> = use_signal(|| None);
+    // The answer together with the album it is for
+    let mut answer: Signal<Option<(String, Result<Option<AlbumResponse>, String>)>> =
+        use_signal(|| None);
+    let mut retries = use_signal(|| 0u32);
     let nav = use_navigator();
 
-    use_effect(use_reactive!(|id| {
-        let target_id = id;
+    let mut wanted = use_signal(|| id.clone());
+    if *wanted.peek() != id {
+        wanted.set(id.clone());
+    }
+    use_effect(move || {
+        let _ = retries();
+        let target = wanted();
         spawn(async move {
-            loading.set(true);
-            match use_files::list_gallery_albums().await {
-                Ok(albums) => {
-                    album.set(albums.into_iter().find(|a| a.folder_id == target_id));
-                }
-                Err(e) => error.set(Some(e)),
+            let found = use_files::list_gallery_albums()
+                .await
+                .map(|albums| albums.into_iter().find(|a| a.folder_id == target));
+            if *wanted.peek() == target {
+                answer.set(Some((target, found)));
             }
-            loading.set(false);
         });
-    }));
+    });
 
-    if loading() {
-        return rsx! {
-            div { class: "flex items-center justify-center py-20",
-                span { class: "loading loading-spinner loading-lg" }
-            }
-        };
-    }
+    let album = match answer() {
+        Some((for_id, result)) if for_id == id => result,
+        _ => return rsx! { Loading {} },
+    };
+    let album = match album {
+        Ok(album) => album,
+        Err(err) => {
+            return rsx! {
+                LoadError {
+                    title: "Error loading album",
+                    message: err,
+                    on_retry: move |_| {
+                        answer.set(None);
+                        retries += 1;
+                    },
+                }
+            };
+        }
+    };
 
-    if let Some(err) = error() {
-        return rsx! {
-            div { class: "p-4",
-                div { class: "alert alert-error", "{err}" }
-            }
-        };
-    }
-
-    if let Some(a) = album() {
+    if let Some(a) = album {
         rsx! {
             div { class: "p-4",
                 AlbumView {

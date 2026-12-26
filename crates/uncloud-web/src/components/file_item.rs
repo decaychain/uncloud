@@ -1,3 +1,4 @@
+use crate::components::context_menu::ContextMenu;
 use crate::components::icons::{
     file_type_icon, IconClipboard, IconDownload, IconEye, IconFolderOpen, IconHistory, IconInfo,
     IconLink, IconMoreVertical, IconPencil, IconTrash, IconUsers,
@@ -6,35 +7,6 @@ use crate::hooks::api;
 use crate::router::Route;
 use crate::state::ViewMode;
 use dioxus::prelude::*;
-
-/// Clamp menu coordinates so the menu stays inside the viewport.
-/// Uses conservative fixed dimensions: 180 × 260 px.
-fn clamp_menu_pos(x: f64, y: f64) -> (f64, f64) {
-    let (vw, vh) = web_sys::window()
-        .map(|w| {
-            let vw = w
-                .inner_width()
-                .ok()
-                .and_then(|v| v.as_f64())
-                .unwrap_or(1024.0);
-            let vh = w
-                .inner_height()
-                .ok()
-                .and_then(|v| v.as_f64())
-                .unwrap_or(768.0);
-            (vw, vh)
-        })
-        .unwrap_or((1024.0, 768.0));
-
-    let menu_w = 180.0_f64;
-    let menu_h = 260.0_f64;
-
-    let cx = if x + menu_w > vw { vw - menu_w } else { x };
-    // If not enough space below, flip above the cursor.
-    let cy = if y + menu_h > vh { y - menu_h } else { y };
-
-    (cx.max(0.0), cy.max(0.0))
-}
 
 #[component]
 pub fn FileItem(
@@ -56,13 +28,12 @@ pub fn FileItem(
     on_version_history_request: EventHandler<()>,
     on_folder_settings_request: EventHandler<()>,
     #[props(default)] on_properties_request: EventHandler<()>,
-    #[props(default)] on_share_folder_request: EventHandler<()>,
     #[props(default)] on_share_link_request: EventHandler<()>,
     #[props(default)] shared_by: Option<String>,
     #[props(default)] shared_with_count: u32,
 ) -> Element {
     let nav = use_navigator();
-    // None = hidden; Some((x, y)) = visible at clamped viewport coordinates.
+    // None = hidden; Some((x, y)) = opened at these viewport coordinates.
     let mut menu_pos: Signal<Option<(f64, f64)>> = use_signal(|| None);
 
     // Tracks which thumbnail version last failed to load.
@@ -101,7 +72,7 @@ pub fn FileItem(
     let on_context_menu = move |evt: Event<MouseData>| {
         evt.prevent_default();
         let c = evt.client_coordinates();
-        menu_pos.set(Some(clamp_menu_pos(c.x, c.y)));
+        menu_pos.set(Some((c.x, c.y)));
     };
 
     let dom_id = format!("file-{}", id);
@@ -122,12 +93,12 @@ pub fn FileItem(
                 },
                 oncontextmenu: on_context_menu,
 
-                // Checkbox — always visible on mobile, hover-reveal on desktop
+                // Checkbox — always visible on touch screens, hover-reveal otherwise
                 div {
                     class: if selected {
                         "absolute top-2 left-2 z-10"
                     } else {
-                        "absolute top-2 left-2 z-10 opacity-0 group-hover:opacity-100 transition-opacity"
+                        "absolute top-2 left-2 z-10 uc-reveal"
                     },
                     onclick: move |e| {
                         e.stop_propagation();
@@ -141,14 +112,14 @@ pub fn FileItem(
                     }
                 }
 
-                // ⋮ button — always visible on mobile, hover-reveal on lg+
+                // ⋮ button — always visible on touch screens, hover-reveal otherwise
                 button {
-                    class: "absolute top-1 right-1 z-10 btn btn-ghost btn-xs btn-circle opacity-100 lg:opacity-0 lg:group-hover:opacity-100 transition-opacity",
+                    class: "absolute top-1 right-1 z-10 btn btn-ghost btn-xs btn-circle uc-reveal",
                     title: "More options",
                     onclick: move |e| {
                         e.stop_propagation();
                         let c = e.client_coordinates();
-                        menu_pos.set(Some(clamp_menu_pos(c.x, c.y)));
+                        menu_pos.set(Some((c.x, c.y)));
                     },
                     IconMoreVertical { class: "w-4 h-4".to_string() }
                 }
@@ -213,7 +184,6 @@ pub fn FileItem(
                         on_version_history: move |_| on_version_history_request.call(()),
                         on_folder_settings: move |_| on_folder_settings_request.call(()),
                         on_properties: move |_| on_properties_request.call(()),
-                        on_share_folder: move |_| on_share_folder_request.call(()),
                         on_share_link: move |_| on_share_link_request.call(()),
                     }
                 }
@@ -280,7 +250,7 @@ pub fn FileItem(
                         onclick: move |e| {
                             e.stop_propagation();
                             let c = e.client_coordinates();
-                            menu_pos.set(Some(clamp_menu_pos(c.x, c.y)));
+                            menu_pos.set(Some((c.x, c.y)));
                         },
                         IconMoreVertical { class: "w-4 h-4".to_string() }
                     }
@@ -305,7 +275,6 @@ pub fn FileItem(
                     on_version_history: move |_| on_version_history_request.call(()),
                     on_folder_settings: move |_| on_folder_settings_request.call(()),
                     on_properties: move |_| on_properties_request.call(()),
-                    on_share_folder: move |_| on_share_folder_request.call(()),
                     on_share_link: move |_| on_share_link_request.call(()),
                 }
             }
@@ -315,9 +284,7 @@ pub fn FileItem(
 
 #[component]
 fn FileContextMenu(
-    /// Viewport X coordinate (already clamped to stay on-screen).
     x: f64,
-    /// Viewport Y coordinate (already clamped to stay on-screen).
     y: f64,
     id: String,
     name: String,
@@ -334,7 +301,6 @@ fn FileContextMenu(
     on_version_history: EventHandler<()>,
     on_folder_settings: EventHandler<()>,
     on_properties: EventHandler<()>,
-    on_share_folder: EventHandler<()>,
     on_share_link: EventHandler<()>,
 ) -> Element {
     let is_editable_text = !is_folder
@@ -356,14 +322,7 @@ fn FileContextMenu(
     };
 
     rsx! {
-        div {
-            class: "fixed inset-0 z-40",
-            onclick: move |_| on_close.call(()),
-        }
-        ul {
-            class: "menu menu-sm bg-base-100 rounded-box shadow-lg border border-base-300 w-44 p-1 z-50",
-            style: "position: fixed; left: {x:.0}px; top: {y:.0}px;",
-            onclick: move |evt| evt.stop_propagation(),
+        ContextMenu { x, y, on_close,
 
             if !is_folder {
                 li {
@@ -443,7 +402,7 @@ fn FileContextMenu(
                     class: "text-error",
                     onclick: move |_| { on_delete_request.call(()); on_close.call(()); },
                     IconTrash {}
-                    span { "Delete" }
+                    span { if is_folder && shared_by.is_some() { "Leave share" } else { "Delete" } }
                 }
             }
         }

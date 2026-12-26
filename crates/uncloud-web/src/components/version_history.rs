@@ -70,7 +70,7 @@ pub fn VersionHistoryModal(
                                         let fid_download = file_id_sig().clone();
                                         let name_download = file_name.clone();
                                         let size_str = uncloud_common::validation::format_bytes(ver.size_bytes);
-                                        let date_str = format_version_date(&ver.created_at);
+                                        let date_str = crate::local_time::date_time(&ver.created_at);
                                         let is_restoring = restoring() == Some(ver.id.clone());
                                         rsx! {
                                             tr {
@@ -90,7 +90,7 @@ pub fn VersionHistoryModal(
                                                     button {
                                                         class: "btn btn-ghost btn-xs btn-primary",
                                                         title: "Restore this version",
-                                                        disabled: is_restoring,
+                                                        disabled: restoring().is_some(),
                                                         onclick: move |_| {
                                                             let fid = fid_restore.clone();
                                                             let vid = vid_restore.clone();
@@ -132,13 +132,5 @@ pub fn VersionHistoryModal(
             }
             div { class: "modal-backdrop", onclick: move |_| on_close.call(()) }
         }
-    }
-}
-
-fn format_version_date(rfc3339: &str) -> String {
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(rfc3339) {
-        dt.format("%Y-%m-%d %H:%M").to_string()
-    } else {
-        rfc3339.to_string()
     }
 }

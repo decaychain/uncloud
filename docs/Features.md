@@ -4,16 +4,16 @@ Detailed feature inventory. For the route table see [Architecture.md](Architectu
 
 ## File Management
 
-- **Upload**: drag-and-drop zone (shown only when folder is empty) + toolbar Upload button; hidden `<input>` always present for the button; supports simple upload and chunked upload for large files; `POST /api/uploads/init`, `POST /api/uploads/{id}/chunk`, `POST /api/uploads/{id}/complete`; also `POST /api/uploads/simple` for single-request uploads, which the server streams to storage rather than buffering (see [Architecture → Streaming uploads](Architecture.md#streaming-uploads))
+- **Upload**: drop files anywhere on the file browser, or use the toolbar Upload button. Uploads run in an app-level queue (`use_uploads.rs`), so they go on while other pages are open; the panel in the corner shows progress and lists files that failed, each with Retry. Supports simple upload and chunked upload for large files; `POST /api/uploads/init`, `POST /api/uploads/{id}/chunk`, `POST /api/uploads/{id}/complete`; also `POST /api/uploads/simple` for single-request uploads, which the server streams to storage rather than buffering (see [Architecture → Streaming uploads](Architecture.md#streaming-uploads))
 - **Download**: `GET /api/files/{id}/download` with range request support; desktop-native downloads show a toast while saving, then a shortened Downloads location with Open and Copy path actions
-- **Update content**: `POST /api/files/{id}/content` replaces file content (creates a new version). With `?expected_checksum=<sha256>` it answers 409 when the stored file is not the one the change was based on
+- **Update content**: `POST /api/files/{id}/content` replaces file content (creates a new version; the new content may be empty) and returns the new `checksum_sha256`. With `?expected_checksum=<sha256>` it answers 409 when the stored file is not the one the change was based on
 - **Rename**: file and folder, via context menu -> modal
 - **Move**: file and folder (single and bulk), via context menu or selection toolbar -> folder-picker dialog; recursive storage-path sync on folder move
 - **Copy**: file (single and bulk) and folder (single and bulk, recursive); `POST /api/files/{id}/copy`, `POST /api/folders/{id}/copy`
-- **Delete**: soft delete to trash; file and folder (single and bulk); single uses a DaisyUI confirmation modal; bulk uses a separate confirmation modal; folder delete is recursive
-- **Conflict resolution**: 409 responses during move/copy trigger an inline rename prompt inside the move/copy dialog; `suggest_name()` generates "foo (1).txt" style alternatives
+- **Delete**: soft delete to trash; file and folder (single and bulk); one confirmation dialog for both, which stays open with the reason and "Try again" when something could not be deleted; folder delete is recursive. For a folder shared by somebody else the menu offers "Leave share" instead
+- **Conflict resolution**: 409 responses during move/copy trigger an inline rename prompt inside the move/copy dialog; `uncloud_common::validation::next_free_name()` generates "foo (1).txt" style alternatives
 - **Multi-select**: checkbox on each item; bulk Move, Copy, Delete from selection toolbar
-- **Context menu**: right-click (desktop) or three-dot button (always visible on mobile, hover-revealed on desktop); fixed-position to escape `overflow: hidden` containers; viewport-clamped to stay on screen
+- **Context menu**: right-click (desktop) or three-dot button (always visible on mobile, hover-revealed on desktop); measured after it is rendered and placed so that all of it is on screen; Escape or a click elsewhere closes it
 - **View modes**: grid and list, persisted to localStorage
 - **Breadcrumb navigation**: clickable chain built from folder ancestry; `GET /api/folders/{id}/breadcrumb`
 - **File properties**: side panel (`file_properties.rs`) shows metadata, hash, processing status, version count
@@ -32,7 +32,7 @@ Deletes are soft. Files and folders go to trash and can be recovered. Auto-purge
 
 - **DB**: `deleted_at: Option<DateTime<Utc>>` and `trash_path: Option<String>` on `File` and `Folder` docs; all normal queries filter `deleted_at: null`
 - **API**: `GET /api/trash` (list), `POST /api/trash/{id}/restore`, `DELETE /api/trash/{id}` (permanent), `DELETE /api/trash` (empty all)
-- **Frontend**: `trash.rs` component accessible from the sidebar; shows deleted files with original path and deletion date; Restore / Permanently Delete actions
+- **Frontend**: `trash.rs` component accessible from the sidebar; shows deleted files with original path and deletion date; Restore / Permanently Delete actions; follows deletions and restores made elsewhere
 - **Auto-purge**: background `tokio::spawn` task in `main.rs` checks hourly and purges trashed files older than `versioning.trash_retention_days`; also cleans up associated versions and updates user byte quotas
 - **Restore**: files return to the current location of their folder, even if it was renamed or moved since. Restoring a folder brings back what was deleted together with it; items trashed earlier on their own stay in the trash
 - **Purging**: `services/purge.rs` is the one place that removes files for good (blob, versions, thumbnail, rows, quota). Deleting an account or expiring a demo revokes access and shares. The account stays disabled, reserving its username and retaining files, trash and versions indefinitely. Use Disable for temporary suspensions. Only a separate administrator action permanently removes a deleted account, files, mail and finance data. Shared tasks and shopping lists remain. The purge first checks for files the database does not know and refuses, without deleting anything, until they are rescanned or removed; leftovers inside the user's `.uncloud` directory (such as messages of a removed mail account) are deleted with the account. A storage error can still leave a purge half done; retry it once the storage works. When emptying or auto-purging the trash, a file whose storage fails stays in the trash with its folders and does not hold up the others
@@ -75,8 +75,8 @@ Full-text search powered by Meilisearch. Runs as a separate process alongside th
 
 Photo gallery with timeline view and album organization.
 
-- **API**: `GET /api/gallery` (all images for user, sorted by date), `GET /api/gallery/albums` (folder tree of image-containing folders)
-- **Frontend**: `gallery.rs` component with timeline view and album tree; clicking an album navigates to `GalleryAlbum { id }` route; images use lightbox overlay (`lightbox.rs`)
+- **API**: `GET /api/gallery` (images in included folders, newest first; pages follow an opaque `cursor` of date and id, so images with the same date are neither skipped nor repeated), `GET /api/gallery/albums` (folder tree of image-containing folders). A folder id is only answered for the owner and people the folder is shared with
+- **Frontend**: `gallery.rs` component with timeline view and album tree; clicking an album navigates to `GalleryAlbum { id }` route; images use lightbox overlay (`lightbox.rs`). New images appear live without closing the open one
 - **Routes**: `/gallery`, `/gallery/album/:id`
 
 ## Music + Playlists
@@ -99,6 +99,7 @@ Music library with artist/album aggregation, folder browsing, playlist managemen
   - `POST /api/playlists/{id}/tracks` — add tracks
   - `DELETE /api/playlists/{id}/tracks` — remove tracks
   - `PUT /api/playlists/{id}/tracks/reorder` — reorder tracks
+- **Playback**: shuffle plays every track once before it stops or repeats; a track the browser cannot decode is marked "Cannot be played"
 - **DB**: `Playlist` model with `tracks: Vec<PlaylistTrack>` (each has `file_id` and `position`); `MusicCategory` model `{ owner_id, name, folder_ids }` for user-defined library scopes
 - **Music Categories**: user labels attached to one or more music folders. The Library view shows a category dropdown + live filter; categorized folders are the only folders shown in the Music sidebar and open the library scoped to that folder's subtree. Categories are managed from a folder's "⋮ → Manage categories…" menu.
 - **Frontend**:
@@ -108,13 +109,15 @@ Music library with artist/album aggregation, folder browsing, playlist managemen
   - `player.rs`: persistent audio player bar with play/pause, skip, queue display, progress
   - `PlayerState` context with queue, current index, playing state
   - **Lock-screen / OS controls**: `hooks/media_session.rs` integrates with the browser MediaSession API; `hooks/native_audio.rs` is the Tauri/Android bridge for background playback
-  - Hooks: `use_music.rs` (with `LibraryScope` enum), `use_player.rs`, `use_playlists.rs`, `use_music_categories.rs`
+  - Hooks: `use_music.rs` (with `LibraryScope` enum), `use_player.rs`, `use_playlists.rs`, `use_playlist.rs` (one open playlist; a refused change puts the stored order back), `use_music_categories.rs`
 
 ## File Viewer
 
 In-browser file viewing for multiple content types.
 
 - **`file_viewer.rs`**: image lightbox (via `lightbox.rs`), plain text viewer, native external opener for PDFs/unsupported types, audio playback, password-vault opener (KeePass `.kdbx`)
+- **Text editor**: saves only onto the version it loaded. If somebody else changed the file, it asks whether to discard your text or replace theirs; closing with unsaved text asks first. Files above 1 MB or not in UTF-8 are read-only, and Windows line endings are kept
+- **Markdown**: HTML inside a document is shown as text and unsafe links are dropped, so an uploaded file cannot run scripts in the viewer's session
 - Accessed from file item click or context menu
 
 ## Public Share Links
@@ -133,7 +136,7 @@ Share files and folders via public links with optional access controls.
 Share a folder directly with another Uncloud user (in addition to anonymous public links).
 
 - **DB**: `folder_shares` collection; `FolderShare` model with `folder_id`, `owner_id`, `shared_with_user_id`, `permission` (`SharePermissionModel::Read | Write`), `created_at`
-- **Authorisation**: `services/sharing.rs` walks up the folder ancestry to resolve the effective permission for a path — a parent share grants access to all descendants
+- **Authorisation**: `services/sharing.rs` walks up the folder ancestry to resolve the effective permission for a path — a parent share grants access to all descendants. Moving something out of a shared folder needs the owner; what a grantee creates inside belongs to the owner. Grantees keep their own mount name and gallery and music settings; the sync default is the owner's
 - **API**:
   - `POST /api/folder-shares` — create
   - `GET /api/folder-shares/by-me` — folders I've shared with others
@@ -141,8 +144,8 @@ Share a folder directly with another Uncloud user (in addition to anonymous publ
   - `GET /api/folder-shares/folder/{id}` — shares for a specific folder I own
   - `PUT /api/folder-shares/{id}` — change permission
   - `DELETE /api/folder-shares/{id}` — revoke
-- **SSE**: `FolderShared` / `FolderShareRevoked` events fire to both sides so UIs update live
-- **Frontend**: `folder_share_dialog.rs` (per-folder share dialog), `shared_with_me.rs` (inbox), `shares_page.rs` (overview)
+- **SSE**: `FolderShared` / `FolderShareRevoked` events fire to both sides so UIs update live; file and folder changes inside a shared folder reach everybody it is shared with
+- **Frontend**: `folder_share_dialog.rs` (per-folder share dialog), `shares_page.rs` (share links, shared by me, shared with me)
 
 ## Two-Factor Auth (TOTP)
 

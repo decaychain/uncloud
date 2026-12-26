@@ -1,0 +1,355 @@
+import { test, expect } from "@playwright/test";
+import type { Page } from "@playwright/test";
+import { randomUUID } from "crypto";
+import { openAsFriend } from "../helpers/friend";
+import { createFolder, item, openMenu, png, upload } from "../helpers/files";
+
+const unique = (name: string) => `${name}-${randomUUID().slice(0, 8)}`;
+
+async function dropFiles(page: Page, files: Record<string, string>) {
+  const data = await page.evaluateHandle((entries) => {
+    const transfer = new DataTransfer();
+    for (const [name, text] of Object.entries(entries)) {
+      transfer.items.add(new File([text], name, { type: "text/plain" }));
+    }
+    return transfer;
+  }, files);
+  await page.locator(".breadcrumbs").dispatchEvent("dragenter", { dataTransfer: data });
+  const target = page.getByTestId("drop-target");
+  await expect(target).toBeVisible();
+  await target.dispatchEvent("drop", { dataTransfer: data });
+}
+
+test.describe("Item menu", () => {
+  test("stays on screen wherever it is opened", async ({ page, request }) => {
+    const folder = await createFolder(request, unique("menu"));
+    const files = [];
+    for (const n of [1, 2, 3, 4, 5, 6, 7, 8]) {
+      files.push(await upload(request, `file ${n}.txt`, "text", { parentId: folder.id }));
+    }
+    const window = { width: 420, height: 520 };
+    await page.setViewportSize(window);
+    await page.goto(`/folder/${folder.id}`);
+
+    for (const file of [files[0], files[5], files[7]]) {
+      await item(page, file.id).scrollIntoViewIfNeeded();
+      const menu = await openMenu(page, file.id);
+      const box = (await menu.boundingBox())!;
+      expect(box.x).toBeGreaterThanOrEqual(0);
+      expect(box.y).toBeGreaterThanOrEqual(0);
+      expect(box.x + box.width).toBeLessThanOrEqual(window.width);
+      expect(box.y + box.height).toBeLessThanOrEqual(window.height);
+      await page.keyboard.press("Escape");
+      await expect(menu).toBeHidden();
+    }
+  });
+
+  test("stays open when the list changes", async ({ page, request }) => {
+    const folder = await createFolder(request, unique("menu-live"));
+    const parentId = folder.id;
+    const file = await upload(request, "first.txt", "text", { parentId });
+    await page.goto(`/folder/${folder.id}`);
+    const menu = await openMenu(page, file.id);
+    const added = await upload(request, "second.txt", "text", { parentId });
+    await expect(item(page, added.id)).toBeVisible();
+    await expect(menu).toBeVisible();
+    await menu.getByText("Rename").click();
+    await expect(page.locator(".modal-open input")).toHaveValue("first.txt");
+  });
+
+  test("closing it does not open the folder", async ({ page, request }) => {
+    const folder = await createFolder(request, unique("menu-folder"));
+    await page.goto("/");
+    await page.locator("button[title='Grid view']").click();
+    const menu = await openMenu(page, folder.id);
+    await page.mouse.click(5, 5);
+    await expect(menu).toBeHidden();
+    await expect(page).toHaveURL(/\/$/);
+  });
+});
+
+test.describe("Uploads", () => {
+  test("files can be dropped on a folder that is not empty", async ({ page, request }) => {
+    const folder = await createFolder(request, unique("drop"));
+    await upload(request, "there.txt", "text", { parentId: folder.id });
+    await page.goto(`/folder/${folder.id}`);
+    await expect(page.getByText("there.txt")).toBeVisible();
+    await dropFiles(page, { "dropped 1.txt": "a", "dropped 2.txt": "b" });
+    await expect(page.getByTestId("uploads")).toContainText("2 files uploaded");
+    await expect(page.getByTestId("uploads")).toBeHidden({ timeout: 10_000 });
+    await expect(page.getByText("dropped 1.txt")).toBeVisible();
+    await expect(page.getByText("dropped 2.txt")).toBeVisible();
+  });
+
+  test("a refused file does not stop the others and can be retried", async ({
+    page,
+    request,
+  }) => {
+    const folder = await createFolder(request, unique("upload"));
+    const taken = await upload(request, "taken.txt", "old", { parentId: folder.id });
+    await page.goto(`/folder/${folder.id}`);
+    await page.setInputFiles("#uc-file-upload", [
+      { name: "taken.txt", mimeType: "text/plain", buffer: Buffer.from("new") },
+      { name: "fine.txt", mimeType: "text/plain", buffer: Buffer.from("new") },
+    ]);
+    const panel = page.getByTestId("uploads");
+    await expect(panel).toContainText("1 of 2 not uploaded");
+    await expect(panel).toContainText("taken.txt");
+    await expect(item(page, taken.id)).toBeVisible();
+    await expect(page.getByText("fine.txt")).toBeVisible();
+
+    await request.delete(`/api/files/${taken.id}`);
+    await panel.getByRole("button", { name: "Retry" }).click();
+    await expect(panel).toContainText("uploaded");
+    await expect(page.getByText("taken.txt")).toBeVisible();
+  });
+
+  test("uploads go on while another page is open", async ({ page, request }) => {
+    const folder = await createFolder(request, unique("background"));
+    await page.goto(`/folder/${folder.id}`);
+    let release = () => {};
+    const held = new Promise<void>((resolve) => (release = resolve));
+    await page.route("**/uploads/simple", async (route) => {
+      await held;
+      await route.continue();
+    });
+    await page.setInputFiles("#uc-file-upload", [
+      { name: "one.txt", mimeType: "text/plain", buffer: Buffer.from("1") },
+      { name: "two.txt", mimeType: "text/plain", buffer: Buffer.from("2") },
+    ]);
+    const panel = page.getByTestId("uploads");
+    await expect(panel).toContainText("Uploading 1 of 2");
+    await page.locator("a[href='/trash']").first().click();
+    await expect(page).toHaveURL(/trash/);
+    await expect(panel).toContainText("Uploading 1 of 2");
+    release();
+    await expect(panel).toContainText("2 files uploaded");
+    const stored = await (await request.get(`/api/files?parent_id=${folder.id}`)).json();
+    expect(stored.map((f: any) => f.name).sort()).toEqual(["one.txt", "two.txt"]);
+  });
+});
+
+test.describe("Text files", () => {
+  const editor = (page: Page) => page.locator("textarea");
+
+  test("editing asks before dropping changes and saves what was typed", async ({
+    page,
+    request,
+  }) => {
+    const file = await upload(request, unique("notes") + ".txt", "first\r\nsecond\r\n");
+    await page.goto("/");
+    await (await openMenu(page, file.id)).getByText("Edit", { exact: true }).click();
+    await expect(editor(page)).toHaveValue("first\nsecond\n");
+    await editor(page).fill("first\nchanged\n");
+
+    await page.getByRole("button", { name: "Close", exact: true }).click();
+    const question = page.locator(".modal-open", { hasText: "Discard your changes?" });
+    await question.getByRole("button", { name: "Cancel" }).click();
+    await expect(editor(page)).toHaveValue("first\nchanged\n");
+
+    await page.getByRole("button", { name: "Save" }).click();
+    await expect(page.getByText("Saved", { exact: true })).toBeVisible();
+    const stored = await request.get(`/api/files/${file.id}/download`);
+    expect(await stored.text()).toBe("first\r\nchanged\r\n");
+
+    await editor(page).fill("");
+    await page.getByRole("button", { name: "Save" }).click();
+    await expect(page.getByText("Saved", { exact: true })).toBeVisible();
+    expect(await (await request.get(`/api/files/${file.id}/download`)).text()).toBe("");
+    await page.getByRole("button", { name: "Close", exact: true }).click();
+    await expect(editor(page)).toBeHidden();
+  });
+
+  test("somebody else's newer version is not overwritten silently", async ({
+    page,
+    request,
+  }) => {
+    const file = await upload(request, unique("conflict") + ".txt", "original");
+    await page.goto("/");
+    await (await openMenu(page, file.id)).getByText("Edit", { exact: true }).click();
+    await editor(page).fill("mine");
+    await request.post(`/api/files/${file.id}/content`, {
+      multipart: {
+        file: { name: file.name, mimeType: "text/plain", buffer: Buffer.from("theirs") },
+      },
+    });
+    await page.getByRole("button", { name: "Save" }).click();
+    await expect(page.getByText("Somebody changed this file")).toBeVisible();
+    expect(await (await request.get(`/api/files/${file.id}/download`)).text()).toBe("theirs");
+
+    await page.getByRole("button", { name: "Replace theirs" }).click();
+    await expect(page.getByText("Saved", { exact: true })).toBeVisible();
+    expect(await (await request.get(`/api/files/${file.id}/download`)).text()).toBe("mine");
+  });
+
+  test("a file that did not load cannot be saved", async ({ page, request }) => {
+    const file = await upload(request, unique("broken") + ".txt", "precious");
+    await page.goto("/");
+    await page.route(`**/files/${file.id}/download`, (route) =>
+      route.fulfill({ status: 503, body: "Busy" }),
+    );
+    await (await openMenu(page, file.id)).getByText("Edit", { exact: true }).click();
+    await expect(page.getByText("Busy")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Save" })).toBeHidden();
+    await page.unroute(`**/files/${file.id}/download`);
+    await page.getByRole("button", { name: "Retry" }).click();
+    await expect(editor(page)).toHaveValue("precious");
+  });
+
+  test("long and binary files can only be viewed", async ({ page, request }) => {
+    const long = await upload(request, unique("long") + ".txt", "x".repeat(1_200_000));
+    const latin = await upload(
+      request,
+      unique("latin") + ".txt",
+      Buffer.from([0x63, 0x61, 0x66, 0xe9]),
+    );
+    await page.goto("/");
+    for (const [file, reason] of [
+      [long, "Only the first megabyte"],
+      [latin, "not UTF-8"],
+    ] as const) {
+      await (await openMenu(page, file.id)).getByText("Edit", { exact: true }).click();
+      await expect(page.getByText(reason)).toBeVisible();
+      await expect(editor(page)).toBeHidden();
+      await expect(page.getByRole("button", { name: "Edit" })).toBeHidden();
+      await page.keyboard.press("Escape");
+      await expect(page.getByText(reason)).toBeHidden();
+    }
+  });
+
+  test("scripts in Markdown do not run", async ({ page, request }) => {
+    const file = await upload(
+      request,
+      unique("evil") + ".md",
+      "# Title\n\n<img src=x onerror=\"window.hacked = true\">\n\n[link](javascript:alert(1))\n",
+      { mimeType: "text/markdown" },
+    );
+    await page.goto("/");
+    await item(page, file.id).dblclick();
+    const text = page.locator(".prose");
+    await expect(text.locator("h1")).toHaveText("Title");
+    await expect(text.locator("img")).toHaveCount(0);
+    await expect(text.locator("a")).toHaveAttribute("href", "");
+    expect(await page.evaluate(() => (window as any).hacked)).toBeUndefined();
+  });
+});
+
+test.describe("Dialogs", () => {
+  test("a failed deletion is reported", async ({ page, request }) => {
+    const file = await upload(request, unique("keep") + ".txt", "text");
+    await page.goto("/");
+    await page.route(`**/files/${file.id}`, (route) =>
+      route.request().method() === "DELETE"
+        ? route.fulfill({ status: 500, json: { error: "Storage is offline" } })
+        : route.continue(),
+    );
+    await (await openMenu(page, file.id)).getByText("Delete").click();
+    const dialog = page.locator(".modal-open");
+    await expect(dialog).toContainText("It moves to the trash.");
+    await dialog.getByRole("button", { name: "Delete" }).click();
+    await expect(dialog).toContainText("Storage is offline");
+    await page.unroute(`**/files/${file.id}`);
+    await dialog.getByRole("button", { name: "Try again" }).click();
+    await expect(dialog).toBeHidden();
+    await expect(item(page, file.id)).toBeHidden();
+  });
+
+  test("moving onto a taken name suggests a free one", async ({ page, request }) => {
+    const target = await createFolder(request, unique("target"));
+    const name = unique("same") + ".txt";
+    await upload(request, name, "there", { parentId: target.id });
+    const file = await upload(request, name, "here");
+    await page.goto("/");
+    await (await openMenu(page, file.id)).getByText("Move to").click();
+    const dialog = page.locator(".modal-open");
+    await dialog.getByText(target.name).click();
+    await dialog.getByRole("button", { name: "Move Here" }).click();
+    const input = dialog.locator("input");
+    await expect(input).toHaveValue(name.replace(".txt", " (1).txt"));
+    await input.press("Enter");
+    await expect(dialog).toBeHidden();
+    const moved = await (await request.get(`/api/files/${file.id}`)).json();
+    expect(moved.name).toBe(name.replace(".txt", " (1).txt"));
+  });
+
+  test("a folder that fails to load can be retried", async ({ page, request }) => {
+    const folder = await createFolder(request, unique("flaky"));
+    await upload(request, "inside.txt", "text", { parentId: folder.id });
+    await page.route("**/files?parent_id=*", (route) =>
+      route.fulfill({ status: 502, body: "<html>Bad gateway</html>" }),
+    );
+    await page.goto(`/folder/${folder.id}`);
+    await expect(page.getByText("Error loading files")).toBeVisible();
+    await page.unroute("**/files?parent_id=*");
+    await page.getByRole("button", { name: "Retry" }).click();
+    await expect(page.getByText("inside.txt")).toBeVisible();
+  });
+
+  test("the trash follows changes made elsewhere", async ({ page, request }) => {
+    const file = await upload(request, unique("gone") + ".txt", "text");
+    await page.goto("/trash");
+    await expect(page.getByRole("heading", { name: "Trash", exact: true })).toBeVisible();
+    await expect(page.getByText(file.name)).toBeHidden();
+    await request.delete(`/api/files/${file.id}`);
+    await expect(page.getByText(file.name)).toBeVisible();
+    await request.delete(`/api/trash/${file.id}`);
+    await expect(page.getByText(file.name)).toBeHidden();
+  });
+});
+
+test.describe("Images", () => {
+  test("the viewer steps through the images and closes with Escape", async ({
+    page,
+    request,
+  }) => {
+    const folder = await createFolder(request, unique("images"));
+    const parentId = folder.id;
+    const mimeType = "image/png";
+    // Listed newest first
+    await upload(request, "c.png", "not an image", { mimeType, parentId });
+    await upload(request, "b.png", png(0, 200, 0), { mimeType, parentId });
+    const first = await upload(request, "a.png", png(200, 0, 0), { mimeType, parentId });
+    await page.goto(`/folder/${folder.id}`);
+    await item(page, first.id).dblclick();
+    await expect(page.getByText("1 / 3")).toBeVisible();
+    await page.keyboard.press("ArrowRight");
+    await expect(page.getByText("2 / 3")).toBeVisible();
+    await page.keyboard.press("ArrowRight");
+    await expect(page.getByText("This image cannot be shown here")).toBeVisible();
+    await page.keyboard.press("ArrowRight");
+    await expect(page.getByText("3 / 3")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(page.getByText("3 / 3")).toBeHidden();
+  });
+});
+
+test.describe("Duplicates", () => {
+  test("only the copies are deleted, not the rest of the folder", async ({
+    browser,
+    request: admin,
+    baseURL,
+  }) => {
+    const page = await openAsFriend(browser, admin, baseURL!);
+    try {
+      const request = page.request;
+      const name = unique("Project");
+      const kept = await createFolder(request, name);
+      const other = await createFolder(request, `${name} backup`);
+      await upload(request, "LICENSE", name, { parentId: kept.id });
+      await upload(request, "LICENSE", name, { parentId: other.id });
+      await upload(request, "only here.txt", `only in ${name}`, { parentId: other.id });
+      await page.goto("/duplicates");
+      const card = page.locator(".card", { hasText: name });
+      await card.locator("select").selectOption({ label: name });
+      await card.getByRole("button", { name: "Delete the other copies" }).click();
+      const dialog = page.locator(".modal-open");
+      await expect(dialog).toContainText("1 file moves to the trash");
+      await dialog.getByRole("button", { name: "Delete" }).click();
+      await expect(card).toBeHidden();
+      const left = await (await request.get(`/api/files?parent_id=${other.id}`)).json();
+      expect(left.map((f: any) => f.name)).toEqual(["only here.txt"]);
+    } finally {
+      await page.context().close();
+    }
+  });
+});

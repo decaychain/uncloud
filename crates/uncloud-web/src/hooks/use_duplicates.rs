@@ -7,8 +7,8 @@ pub async fn get_duplicate_report() -> Result<DuplicateReport, String> {
         .send()
         .await
         .map_err(|e| e.to_string())?;
-    if !response.status() == 200 {
-        return Err(format!("Failed to load duplicates ({})", response.status()));
+    if !response.ok() {
+        return Err(api::error_text(response).await);
     }
     response
         .json::<DuplicateReport>()
@@ -23,9 +23,10 @@ pub async fn delete_file(file_id: &str) -> Result<(), String> {
         .send()
         .await
         .map_err(|e| e.to_string())?;
-    match response.status() {
-        204 | 200 => Ok(()),
-        s => Err(format!("Delete failed ({})", s)),
+    if response.ok() {
+        Ok(())
+    } else {
+        Err(api::error_text(response).await)
     }
 }
 

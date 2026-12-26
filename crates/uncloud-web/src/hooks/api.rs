@@ -265,10 +265,15 @@ fn error_message(status: u16, body: &str) -> String {
         // A proxy answers with a whole HTML page, or JSON of its own.
         .or_else(|| (!body.trim_start().starts_with(['<', '{'])).then(|| body.trim().to_string()))
         .unwrap_or_default();
-    let message = ["Bad request: ", "Validation error: ", "Conflict: "]
-        .iter()
-        .find_map(|prefix| message.strip_prefix(prefix))
-        .unwrap_or(&message);
+    let message = [
+        "Bad request: ",
+        "Validation error: ",
+        "Conflict: ",
+        "Forbidden: ",
+    ]
+    .iter()
+    .find_map(|prefix| message.strip_prefix(prefix))
+    .unwrap_or(&message);
     if message.is_empty() {
         format!("The server answered with an error (HTTP {status}).")
     } else {

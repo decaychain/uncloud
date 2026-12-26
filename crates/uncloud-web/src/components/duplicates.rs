@@ -1,10 +1,11 @@
 use std::collections::HashSet;
 
 use dioxus::prelude::*;
-use uncloud_common::{DuplicateReport, MirrorCluster, StraySet, SubsetPair};
+use uncloud_common::{DuplicateFolder, DuplicateReport, MirrorCluster, StraySet, SubsetPair};
 
+use crate::components::confirm_dialog::ConfirmDialog;
 use crate::components::icons::{IconCopy, IconRefreshCw, IconTrash};
-use crate::hooks::use_duplicates;
+use crate::hooks::{use_duplicates, use_files};
 
 /// What a card reports back to the page after a successful resolve, so the
 /// page can mutate the report locally without a full refetch (which would
@@ -15,7 +16,8 @@ enum Resolution {
     MirrorRemoved(String),
     SubsetRemoved(String),
     StrayFilesRemoved(String, Vec<String>),
-    Refetch,
+    /// Read the report again, after these problems.
+    Refetch(String),
 }
 
 #[component]
@@ -24,6 +26,8 @@ pub fn DuplicatesPage() -> Element {
     let mut loading = use_signal(|| true);
     let mut error: Signal<Option<String>> = use_signal(|| None);
     let mut refresh = use_signal(|| 0u32);
+    // Outlives the cards, which a new report replaces.
+    let mut problem: Signal<Option<String>> = use_signal(|| None);
 
     use_effect(move || {
         let _ = refresh();
@@ -39,11 +43,13 @@ pub fn DuplicatesPage() -> Element {
     });
 
     let do_rescan = move |_| {
+        problem.set(None);
         refresh.set(refresh() + 1);
     };
 
     let on_resolution = move |action: Resolution| {
-        if matches!(action, Resolution::Refetch) {
+        if let Resolution::Refetch(message) = action {
+            problem.set(Some(message));
             refresh.set(refresh() + 1);
             return;
         }
@@ -62,7 +68,7 @@ pub fn DuplicatesPage() -> Element {
                 // duplicate set — drop it entirely.
                 r.stray_sets.retain(|s| s.files.len() >= 2);
             }
-            Resolution::Refetch => unreachable!(),
+            Resolution::Refetch(_) => unreachable!(),
         }
         recompute_totals(&mut r);
         report.set(Some(r));
@@ -87,6 +93,9 @@ pub fn DuplicatesPage() -> Element {
             if let Some(err) = error() {
                 div { class: "alert alert-error mb-4", "{err}" }
             }
+            if let Some(message) = problem() {
+                div { class: "alert alert-warning mb-4", "{message}" }
+            }
 
             if loading() {
                 div { class: "flex justify-center py-12",
@@ -105,7 +114,7 @@ pub fn DuplicatesPage() -> Element {
                 }
 
                 if !r.mirror_clusters.is_empty() {
-                    h3 { class: "text-lg font-semibold mt-6 mb-3", "Mirror folders" }
+                    h3 { class: "text-lg font-semibold mt-6 mb-3", "Folders with the same duplicates" }
                     div { class: "flex flex-col gap-3",
                         for cluster in r.mirror_clusters.iter() {
                             MirrorCard {
@@ -195,43 +204,35 @@ fn MirrorCard(cluster: MirrorCluster, on_resolved: EventHandler<Resolution>) -> 
     let bytes_label = format_bytes(cluster.total_bytes);
     let cluster_total_files: u32 = cluster.folders.iter().map(|f| f.file_count).sum();
 
-    let do_delete = {
-        let folders = folders.clone();
-        let cluster_id = cluster_id.clone();
-        move |_| {
-            let folders = folders.clone();
-            let cluster_id = cluster_id.clone();
-            spawn(async move {
-                deleting.set(true);
-                error.set(None);
-                let keep = keep_id();
-                let to_delete: HashSet<String> = folders
-                    .iter()
-                    .filter(|f| f.id != keep)
-                    .map(|f| f.id.clone())
-                    .collect();
+    let mut confirming = use_signal(|| false);
 
-                let resolution = match collect_files_in_folders(&to_delete).await {
-                    Ok(file_ids) => {
-                        let (_ok, errs) = use_duplicates::delete_files(file_ids).await;
-                        if errs.is_empty() {
-                            Some(Resolution::MirrorRemoved(cluster_id))
-                        } else {
-                            error.set(Some(format!("{} deletions failed", errs.len())));
-                            Some(Resolution::Refetch)
-                        }
-                    }
-                    Err(e) => {
-                        error.set(Some(e));
-                        None
-                    }
-                };
-                deleting.set(false);
-                if let Some(r) = resolution {
-                    on_resolved.call(r);
-                }
-            });
-        }
+    let kept = folders.iter().find(|f| f.id == keep_id()).cloned();
+    let extra: Vec<String> = folders
+        .iter()
+        .filter(|f| f.id != keep_id())
+        .flat_map(|f| f.file_ids.clone())
+        .collect();
+    let confirm_text = format!(
+        "{} to the trash. The copies in {} stay, and so does everything that exists only once.",
+        files_move(extra.len()),
+        kept.as_ref()
+            .map_or("the folder you keep", |f| f.path.as_str()),
+    );
+
+    let do_delete = move |_| {
+        let Some(kept) = kept.clone() else { return };
+        let extra = extra.clone();
+        let cluster_id = cluster_id.clone();
+        spawn(async move {
+            deleting.set(true);
+            error.set(None);
+            match delete_copies(&kept, extra).await {
+                Ok(()) => on_resolved.call(Resolution::MirrorRemoved(cluster_id)),
+                Err(DeleteError::NothingDone(e)) => error.set(Some(e)),
+                Err(DeleteError::Partly(e)) => on_resolved.call(Resolution::Refetch(e)),
+            }
+            deleting.set(false);
+        });
     };
 
     rsx! {
@@ -250,7 +251,7 @@ fn MirrorCard(cluster: MirrorCluster, on_resolved: EventHandler<Resolution>) -> 
                     for f in folders.iter() {
                         li { key: "{f.id}",
                             span { class: "font-mono", "{f.path}" }
-                            span { class: "text-base-content/60", " ({f.file_count} files)" }
+                            span { class: "text-base-content/60", " ({f.file_count} duplicated)" }
                         }
                     }
                 }
@@ -273,15 +274,24 @@ fn MirrorCard(cluster: MirrorCluster, on_resolved: EventHandler<Resolution>) -> 
                     button {
                         class: "btn btn-error btn-sm",
                         disabled: deleting(),
-                        onclick: do_delete,
+                        onclick: move |_| confirming.set(true),
                         IconTrash { class: "w-4 h-4".to_string() }
-                        if deleting() { "Deleting…" } else { "Delete the others" }
+                        if deleting() { "Deleting…" } else { "Delete the other copies" }
                     }
                 }
 
                 if let Some(err) = error() {
                     div { class: "alert alert-error mt-2 text-sm", "{err}" }
                 }
+            }
+        }
+        if confirming() {
+            ConfirmDialog {
+                title: "Delete the other copies?",
+                text: confirm_text,
+                confirm: "Delete",
+                on_confirm: do_delete,
+                on_close: move |_| confirming.set(false),
             }
         }
     }
@@ -294,38 +304,28 @@ fn SubsetCard(pair: SubsetPair, on_resolved: EventHandler<Resolution>) -> Elemen
 
     let bytes_label = format_bytes(pair.total_bytes);
     let pair_id = pair.id.clone();
-    let subset_id = pair.subset.id.clone();
     let subset_path = pair.subset.path.clone();
     let superset_path = pair.superset.path.clone();
     let file_count = pair.file_count;
 
+    let mut confirming = use_signal(|| false);
+    let confirm_text = format!(
+        "{} from {} to the trash. The copies in {} stay, and so does everything that exists only once.",
+        files_move(file_count as usize), pair.subset.path, pair.superset.path,
+    );
+
     let do_delete = move |_| {
-        let subset_id = subset_id.clone();
+        let pair = pair.clone();
         let pair_id = pair_id.clone();
         spawn(async move {
             deleting.set(true);
             error.set(None);
-            let mut folders = HashSet::new();
-            folders.insert(subset_id);
-            let resolution = match collect_files_in_folders(&folders).await {
-                Ok(file_ids) => {
-                    let (_ok, errs) = use_duplicates::delete_files(file_ids).await;
-                    if errs.is_empty() {
-                        Some(Resolution::SubsetRemoved(pair_id))
-                    } else {
-                        error.set(Some(format!("{} deletions failed", errs.len())));
-                        Some(Resolution::Refetch)
-                    }
-                }
-                Err(e) => {
-                    error.set(Some(e));
-                    None
-                }
-            };
-            deleting.set(false);
-            if let Some(r) = resolution {
-                on_resolved.call(r);
+            match delete_copies(&pair.superset, pair.subset.file_ids).await {
+                Ok(()) => on_resolved.call(Resolution::SubsetRemoved(pair_id)),
+                Err(DeleteError::NothingDone(e)) => error.set(Some(e)),
+                Err(DeleteError::Partly(e)) => on_resolved.call(Resolution::Refetch(e)),
             }
+            deleting.set(false);
         });
     };
 
@@ -335,25 +335,36 @@ fn SubsetCard(pair: SubsetPair, on_resolved: EventHandler<Resolution>) -> Elemen
                 div { class: "flex justify-between items-start flex-wrap gap-2",
                     div {
                         h4 { class: "font-semibold",
+                            "Duplicates in "
                             span { class: "font-mono", "{subset_path}" }
-                            " is already inside "
+                            " are all in "
                             span { class: "font-mono", "{superset_path}" }
                         }
                         p { class: "text-sm text-base-content/70",
-                            "{file_count} files · {bytes_label} recoverable"
+                            if file_count == 1 { "1 file" } else { "{file_count} files" }
+                            " · {bytes_label} recoverable"
                         }
                     }
                     button {
                         class: "btn btn-error btn-sm",
                         disabled: deleting(),
-                        onclick: do_delete,
+                        onclick: move |_| confirming.set(true),
                         IconTrash { class: "w-4 h-4".to_string() }
-                        if deleting() { "Deleting…" } else { "Delete subset" }
+                        if deleting() { "Deleting…" } else { "Delete these copies" }
                     }
                 }
                 if let Some(err) = error() {
                     div { class: "alert alert-error mt-2 text-sm", "{err}" }
                 }
+            }
+        }
+        if confirming() {
+            ConfirmDialog {
+                title: "Delete these copies?",
+                text: confirm_text,
+                confirm: "Delete",
+                on_confirm: do_delete,
+                on_close: move |_| confirming.set(false),
             }
         }
     }
@@ -364,19 +375,23 @@ fn StrayCard(set: StraySet, on_resolved: EventHandler<Resolution>) -> Element {
     // Default to nothing selected — user actively picks what to remove.
     let mut selected: Signal<HashSet<String>> = use_signal(HashSet::new);
     let mut deleting = use_signal(|| false);
-    let mut error: Signal<Option<String>> = use_signal(|| None);
 
     let bytes_label = format_bytes(set.size_bytes);
     let total_files = set.files.len();
     let files = set.files.clone();
     let set_id = set.id.clone();
     let selected_count = selected().len();
+    let mut confirming = use_signal(|| false);
+    let confirm_text = if selected_count == total_files {
+        "Every copy of this file moves to the trash. None stays.".to_string()
+    } else {
+        format!("{selected_count} of {total_files} copies move to the trash.")
+    };
 
     let do_delete = move |_| {
         let set_id = set_id.clone();
         spawn(async move {
             deleting.set(true);
-            error.set(None);
             let ids: Vec<String> = selected().iter().cloned().collect();
             let attempted = ids.clone();
             let (_ok, errs) = use_duplicates::delete_files(ids).await;
@@ -385,8 +400,7 @@ fn StrayCard(set: StraySet, on_resolved: EventHandler<Resolution>) -> Element {
                 selected.set(HashSet::new());
                 Resolution::StrayFilesRemoved(set_id, attempted)
             } else {
-                error.set(Some(format!("{} deletions failed", errs.len())));
-                Resolution::Refetch
+                Resolution::Refetch(some_failed(&errs))
             };
             deleting.set(false);
             on_resolved.call(resolution);
@@ -418,7 +432,7 @@ fn StrayCard(set: StraySet, on_resolved: EventHandler<Resolution>) -> Element {
                     button {
                         class: "btn btn-error btn-sm",
                         disabled: deleting() || selected_count == 0,
-                        onclick: do_delete,
+                        onclick: move |_| confirming.set(true),
                         IconTrash { class: "w-4 h-4".to_string() }
                         if deleting() {
                             "Deleting…"
@@ -475,59 +489,63 @@ fn StrayCard(set: StraySet, on_resolved: EventHandler<Resolution>) -> Element {
                         }
                     }
                 }
-                if let Some(err) = error() {
-                    div { class: "alert alert-error mt-2 text-sm", "{err}" }
-                }
+            }
+        }
+        if confirming() {
+            ConfirmDialog {
+                title: "Delete the checked copies?",
+                text: confirm_text,
+                confirm: "Delete",
+                on_confirm: do_delete,
+                on_close: move |_| confirming.set(false),
             }
         }
     }
 }
 
-/// Walk the user's folder tree (limited to one level — folders only) and
-/// collect the IDs of every live file inside `folder_ids` and their
-/// subtrees. Reuses the existing `/files?parent_id=` and `/folders?parent_id=`
-/// listing endpoints.
-async fn collect_files_in_folders(folder_ids: &HashSet<String>) -> Result<Vec<String>, String> {
-    use crate::hooks::api;
-    use serde::Deserialize;
-
-    #[derive(Deserialize)]
-    struct FileLite {
-        id: String,
+fn files_move(count: usize) -> String {
+    match count {
+        1 => "1 file moves".to_string(),
+        n => format!("{n} files move"),
     }
-    #[derive(Deserialize)]
-    struct FolderLite {
-        id: String,
+}
+
+enum DeleteError {
+    NothingDone(String),
+    /// Some files are in the trash, some are not.
+    Partly(String),
+}
+
+fn some_failed(errors: &[String]) -> String {
+    format!(
+        "{} files could not be deleted: {}",
+        errors.len(),
+        errors.first().map_or("", String::as_str)
+    )
+}
+
+/// Trash `extra` after making sure that the copies in `kept` are still there.
+/// The report may be hours old.
+async fn delete_copies(kept: &DuplicateFolder, extra: Vec<String>) -> Result<(), DeleteError> {
+    let present = use_files::list_files(Some(&kept.id))
+        .await
+        .map_err(DeleteError::NothingDone)?;
+    if !kept
+        .file_ids
+        .iter()
+        .all(|id| present.iter().any(|f| f.id == *id))
+    {
+        return Err(DeleteError::NothingDone(format!(
+            "{} has changed since the scan. Scan again first.",
+            kept.path
+        )));
     }
-
-    let mut to_visit: Vec<String> = folder_ids.iter().cloned().collect();
-    let mut all_file_ids = Vec::new();
-
-    while let Some(fid) = to_visit.pop() {
-        let files: Vec<FileLite> = api::get(&format!("/files?parent_id={}", fid))
-            .send()
-            .await
-            .map_err(|e| e.to_string())?
-            .json()
-            .await
-            .map_err(|e| e.to_string())?;
-        for f in files {
-            all_file_ids.push(f.id);
-        }
-
-        let subfolders: Vec<FolderLite> = api::get(&format!("/folders?parent_id={}", fid))
-            .send()
-            .await
-            .map_err(|e| e.to_string())?
-            .json()
-            .await
-            .map_err(|e| e.to_string())?;
-        for sub in subfolders {
-            to_visit.push(sub.id);
-        }
+    let (_, errors) = use_duplicates::delete_files(extra).await;
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(DeleteError::Partly(some_failed(&errors)))
     }
-
-    Ok(all_file_ids)
 }
 
 fn format_bytes(b: i64) -> String {

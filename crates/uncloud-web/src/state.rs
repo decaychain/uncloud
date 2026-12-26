@@ -428,29 +428,29 @@ impl PlayerState {
         self.queue.get(self.current_index)
     }
 
-    /// With repeat All or shuffle (and queue > 1), there's always a "next".
+    /// Shuffling reorders the queue itself, so going through it in order plays
+    /// every track once in either mode.
     pub fn has_next(&self) -> bool {
         if self.queue.is_empty() {
             return false;
         }
-        if self.repeat == RepeatMode::All || self.shuffle && self.queue.len() > 1 {
+        if self.repeat == RepeatMode::All {
             return true;
         }
         self.current_index + 1 < self.queue.len()
     }
 
-    /// With repeat All or shuffle, "previous" is always available if queue > 1.
     pub fn has_prev(&self) -> bool {
         if self.queue.is_empty() {
             return false;
         }
-        if self.repeat == RepeatMode::All || self.shuffle && self.queue.len() > 1 {
+        if self.repeat == RepeatMode::All {
             return true;
         }
         self.current_index > 0
     }
 
-    /// Picks the next track's index based on shuffle/repeat state.
+    /// Picks the next track's index based on the repeat state.
     /// Used by both auto-advance (on track end) and the skip-forward button.
     /// `respect_repeat_one` is true only for auto-advance; skipping always moves on.
     pub fn next_index(&self, respect_repeat_one: bool) -> Option<usize> {
@@ -459,9 +459,6 @@ impl PlayerState {
         }
         if respect_repeat_one && self.repeat == RepeatMode::One {
             return Some(self.current_index);
-        }
-        if self.shuffle && self.queue.len() > 1 {
-            return Some(pick_shuffle_index(self.queue.len(), self.current_index));
         }
         if self.current_index + 1 < self.queue.len() {
             return Some(self.current_index + 1);
@@ -476,9 +473,6 @@ impl PlayerState {
     pub fn prev_index(&self) -> Option<usize> {
         if self.queue.is_empty() {
             return None;
-        }
-        if self.shuffle && self.queue.len() > 1 {
-            return Some(pick_shuffle_index(self.queue.len(), self.current_index));
         }
         if self.current_index > 0 {
             return Some(self.current_index - 1);
@@ -521,19 +515,6 @@ impl PlayerState {
             self.current_index = 0;
             self.shuffle = true;
         }
-    }
-}
-
-/// Random index in [0, len) that is not `current`. Caller must ensure `len > 1`.
-fn pick_shuffle_index(len: usize, current: usize) -> usize {
-    let mut attempt = 0u32;
-    loop {
-        let r = (js_sys::Math::random() * len as f64).floor() as usize;
-        let r = r.min(len - 1);
-        if r != current || attempt > 8 {
-            return r;
-        }
-        attempt += 1;
     }
 }
 

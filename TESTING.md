@@ -33,6 +33,10 @@ starts a temporary server and runs all of them; `BASE_URL`, `MONGO_URI` and
 `MONGO_DB` point `npx playwright test` at a server that is already running. Use a
 throwaway database, because the tests register a user and make it an admin.
 
+`file-manager.spec.ts` covers the item menu, uploads, the text editor, dialogs and
+duplicates; `shares.spec.ts`, `gallery.spec.ts` and `music.spec.ts` their pages.
+`helpers/files.ts` creates files, folders, images and sounds.
+
 The mail browser tests are skipped unless they are given a mail server, and the
 Uncloud server they talk to needs `secrets.master_key` in its config:
 
@@ -61,6 +65,9 @@ crates/uncloud-server/
     files.rs              ← File upload/download/CRUD + duplicate-name constraints
     upload_streaming.rs   ← Streamed single-request uploads: integrity, temp cleanup on failure, client disconnect
     folders.rs            ← Folder management tests
+    shared_folders.rs     ← What people a folder is shared with may see, move, delete and configure
+    playlists.rs          ← Playlist tracks: access, order
+    duplicates.rs         ← Duplicate report names the copies and nothing else in their folders
     sync.rs               ← Sync strategy tests (effective_strategy, sync/tree)
     sync_engine.rs        ← End-to-end two-way sync algorithm tests (uncloud-sync against a real server)
     storage_integrity.rs  ← Trash, versions, moves, purges and chunked uploads never lose or overwrite content
@@ -125,7 +132,7 @@ crates/uncloud-server/
 | `duplicate_name_upload_leaves_no_temp_and_keeps_existing_content` | 409; existing blob untouched |
 | `upload_to_missing_folder_leaves_no_temp` | 404 |
 | `upload_without_file_part_is_rejected` | 400 |
-| `empty_content_update_is_rejected_and_keeps_existing_content` | 400; no version created |
+| `content_update_without_a_file_is_rejected_and_keeps_existing_content` | 400; no version created |
 | `upload_into_folder_pinned_to_another_storage_lands_there` | two local storages; body staged on the default, committed to the pinned one (and directly when `parent_id` comes first) |
 | `chunked_simple_upload_without_content_length_arrives_intact` | real HTTP, chunked transfer encoding, 11 MiB in ~48 KiB frames |
 | `chunked_content_update_without_content_length_arrives_intact` | same for content replacement |

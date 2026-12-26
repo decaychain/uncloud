@@ -101,7 +101,7 @@ pub async fn create_share(
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err("Failed to create share".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -117,7 +117,7 @@ pub async fn list_shares() -> Result<Vec<ShareResponse>, String> {
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err("Failed to load shares".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -130,6 +130,6 @@ pub async fn delete_share(id: &str) -> Result<(), String> {
     if response.ok() {
         Ok(())
     } else {
-        Err("Failed to delete share".to_string())
+        Err(api::error_text(response).await)
     }
 }
