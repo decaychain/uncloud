@@ -260,6 +260,8 @@ pub async fn create_project(
     let coll = state.db.collection::<TaskProject>("task_projects");
     coll.insert_one(&project).await?;
 
+    state.events.emit_project_changed(&project, None).await;
+
     let response = project_to_response(&project, &user.username);
     Ok((StatusCode::CREATED, Json(response)))
 }
@@ -338,6 +340,8 @@ pub async fn update_project(
         .await?
         .ok_or_else(|| AppError::NotFound("Project".to_string()))?;
 
+    state.events.emit_project_changed(&updated, None).await;
+
     let owner_name = get_username(&state, updated.owner_id).await?;
     Ok(Json(project_to_response(&updated, &owner_name)))
 }
@@ -387,6 +391,8 @@ pub async fn delete_project(
     if result.deleted_count == 0 {
         return Err(AppError::NotFound("Project".to_string()));
     }
+
+    state.events.emit_project_changed(&project, None).await;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -454,6 +460,11 @@ pub async fn add_project_member(
     )
     .await?;
 
+    state
+        .events
+        .emit_task_changed(&state.db, project_id, None)
+        .await;
+
     let response = ProjectMemberResponse {
         user_id: member_user_id.to_hex(),
         username: member_user.username,
@@ -476,8 +487,14 @@ pub async fn update_project_member(
     let member_user_id = ObjectId::parse_str(&member_user_id_str)
         .map_err(|_| AppError::BadRequest("Invalid user ID".into()))?;
 
-    let (_project, perm) = verify_project_access(&state, project_id, user.id).await?;
+    let (project, perm) = verify_project_access(&state, project_id, user.id).await?;
     require_admin(&perm)?;
+
+    if member_user_id == project.owner_id {
+        return Err(AppError::BadRequest(
+            "Cannot change the project owner's permission".to_string(),
+        ));
+    }
 
     let permission_str = match body.permission {
         ApiProjectPermission::Viewer => "viewer",
@@ -501,6 +518,8 @@ pub async fn update_project_member(
     if result.matched_count == 0 {
         return Err(AppError::NotFound("Project member".to_string()));
     }
+
+    state.events.emit_project_changed(&project, None).await;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -537,9 +556,22 @@ pub async fn remove_project_member(
         )
         .await?;
 
-    if result.modified_count == 0 {
+    // `updated_at` changes either way, so the counts say nothing about the
+    // member.
+    if result.matched_count == 0 || !project.members.iter().any(|m| m.user_id == member_user_id) {
         return Err(AppError::NotFound("Project member".to_string()));
     }
+
+    state
+        .db
+        .collection::<Task>("tasks")
+        .update_many(
+            doc! { "project_id": project_id, "assignee_id": member_user_id },
+            doc! { "$set": { "assignee_id": bson::Bson::Null } },
+        )
+        .await?;
+
+    state.events.emit_project_changed(&project, None).await;
 
     Ok(StatusCode::NO_CONTENT)
 }

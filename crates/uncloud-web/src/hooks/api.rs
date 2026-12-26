@@ -46,6 +46,19 @@ pub fn seed_api_base(url: String) {
     CACHED_BASE.with(|cell| *cell.borrow_mut() = Some(url));
 }
 
+/// Address of a page for somebody else to open. The desktop and Android shells
+/// run on their own `tauri://` origin, so there the link has to use the
+/// configured server.
+pub fn page_url(path: &str) -> String {
+    let base = match api_base() {
+        base if base.is_empty() => web_sys::window()
+            .and_then(|w| w.location().origin().ok())
+            .unwrap_or_default(),
+        base => base,
+    };
+    format!("{}{}", base.trim_end_matches('/'), path)
+}
+
 /// Returns the cached API base URL. Empty string means same-origin (browser mode).
 pub fn api_base() -> String {
     CACHED_BASE.with(|cell| cell.borrow().clone().unwrap_or_default())
@@ -249,8 +262,8 @@ fn error_message(status: u16, body: &str) -> String {
     let message = serde_json::from_str::<serde_json::Value>(body)
         .ok()
         .and_then(|json| json.get("error")?.as_str().map(str::to_string))
-        // A proxy answers with a whole HTML page.
-        .or_else(|| (!body.trim_start().starts_with('<')).then(|| body.trim().to_string()))
+        // A proxy answers with a whole HTML page, or JSON of its own.
+        .or_else(|| (!body.trim_start().starts_with(['<', '{'])).then(|| body.trim().to_string()))
         .unwrap_or_default();
     let message = ["Bad request: ", "Validation error: ", "Conflict: "]
         .iter()
@@ -270,7 +283,10 @@ mod tests {
     #[test]
     fn error_messages_are_unwrapped() {
         for (body, expected) in [
-            (r#"{"error":"Bad request: Name is required"}"#, "Name is required"),
+            (
+                r#"{"error":"Bad request: Name is required"}"#,
+                "Name is required",
+            ),
             (r#"{"error":"Not found: Folder"}"#, "Not found: Folder"),
             ("plain text", "plain text"),
             (
@@ -278,6 +294,7 @@ mod tests {
                 "The server answered with an error (HTTP 502).",
             ),
             ("", "The server answered with an error (HTTP 502)."),
+            ("{}", "The server answered with an error (HTTP 502)."),
         ] {
             assert_eq!(error_message(502, body), expected);
         }

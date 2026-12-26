@@ -268,7 +268,14 @@ Todoist-style task manager with projects, sections, subtasks, comments, attachme
   - `project_settings.rs` — members, sections, labels CRUD (8-colour palette, rename/recolour/delete with cascade)
 - **Routes**: `/tasks`, `/tasks/project/:id`, `/tasks/assigned` (cross-project assigned-to-me feed)
 - **Labels**: project-scoped (`TaskLabel { project_id, name, color }`); tasks store `labels: Vec<String>` of label *names*, with server-side cascade on rename/delete. UI renders coloured name chips on both board cards and list rows (max 2 + overflow on list rows); label colours are looked up from the project's catalogue with a stable grey fallback. Filter strip (`LabelFilterBar` in `tasks/mod.rs`) at the top of board/list views narrows visible tasks (OR semantics).
-- **Live updates**: every mutation (task, section, label CRUD + reorders + status changes) emits `ServerEvent::TaskChanged` to the project's owner and members. `BoardView` / `ListView` refetch tasks; `TasksProjectPage` refetches the label catalogue; `ScheduleView` refetches the schedule on any TaskChanged. The open `TaskDetail` re-fetches via `refresh_key` when the changed `task_id` matches.
+- **Live updates** send `ServerEvent::TaskChanged` to the project owner and members. The board, list and schedule refetch tasks. Project and membership changes omit `task_id` and refresh the sidebar, project page and open task details. Untouched fields display the latest task returned by the server, even when the event stream is disconnected.
+- **Loading and retries**. If the initial project or task load fails, **Retry** stays available during background recovery. A stalled task read times out after 30 seconds and retries once automatically. Live changes during a read queue one follow-up so a busy project can still show results. Permissions and labels refresh independently. Editing stays off until the project confirms the user's permissions.
+- **Task text edits** keep unsaved titles, descriptions and status notes in the open panel across refreshes. Retry with **Retry** or by reopening and leaving the field. If someone changed the same field, compare the saved version with the draft and choose **Discard draft** or **Use my version**. Text that did reach the server although the answer got lost counts as saved. A temporary refresh failure keeps the editor open and shows a warning.
+- **Draft recovery** lets viewers copy or discard local drafts after losing edit permission. If the server confirms the task was deleted or is no longer accessible, the panel stops refreshing and shows only unsaved text, including comments, for copying or discarding. The project page of a project that is gone waits for the panel to be closed before it leaves. This includes unfinished subtask titles, new comments and comment edits, even while a save is pending. A confirmed project removal opens recovery even if loading the individual task fails. Switching to another project closes the panel unless it holds unsaved text; then it stays until the text is saved or the panel is closed. Closing the panel discards these drafts. If access returns, reopen the task to start a new editing session.
+- **Concurrent updates** use optional `expected_title`, `expected_description` and `expected_status_note` values on `PUT /api/tasks/{id}`. The server compares them in the database write and returns HTTP 409 on a mismatch. Even an explicit overwrite checks the displayed version. Older clients that omit these fields continue to save unconditionally.
+- **Clear completed** uses `DELETE /api/tasks/{id}?done_only=true` for each selected task. If someone reopened it, the server returns 409 and keeps its comments and subtasks.
+- **Repeating tasks**: completing one moves the same task to its next date and reopens it and its subtasks; dates that have already gone by are skipped. The client sends its own date (`today` in the status request, `?today=` for the schedule), because the server only knows UTC. `clear_recurrence: true` removes the rule; an empty `section_id` takes a task out of its section.
+- **Permissions in the UI**: viewers see the project as "View only" and can comment; project settings are shown to admins only. Removing a member unassigns their tasks.
 
 ## Passwords (KeePass Vaults)
 
@@ -395,7 +402,10 @@ Variants:
 - `ProcessingCompleted { file_id, task_type, success }`
 - `RescanProgress { ... }` / `RescanFinished { ... }`
 - `SyncEventAppended { event }`
-- `TaskChanged { project_id, task_id }` — fans out to project owner + members on any task / section / label CRUD; `task_id` is `Some` for single-task changes, `None` for bulk (reorder, label/section CRUD)
+- `TaskChanged { project_id, task_id }` — fans out to project owner + members on any task / section / label CRUD; `task_id` is `Some` for single-task changes, `None` for bulk (reorder, label/section CRUD) and for the project itself (name, colour, members, deletion)
+- `ShoppingChanged { list_id }` — a list or its items changed; `None` for the user's own catalogue
+
+Browsers allow six connections to a server for all tabs together, so `use_events` shares one `EventSource` per tab between all components.
 
 `FileBrowser` and other views refresh on relevant events; thumbnail updates trigger image re-render via a per-file version counter (`thumb_vers: HashMap<String, u32>`). `BoardView` / `ListView` / `ScheduleView` / `TasksProjectPage` subscribe to `TaskChanged` and refetch their data (tasks, sections, label catalogue, schedule) live.
 
@@ -405,11 +415,13 @@ A lightweight shopping-list companion app that shares the Uncloud session. Users
 
 - **Model** (MongoDB collections):
   - `shopping_categories` — `ShoppingCategory { owner_id, name, position }` (ordered labels used to tag items and shops)
-  - `shopping_shops` — `Shop { owner_id, name, categories: Vec<String> }` (user's stores; each shop claims a set of categories so items auto-associate)
+  - `shops` — `Shop { owner_id, name, categories: Vec<String> }` (user's stores; each shop claims a set of categories so items auto-associate)
   - `shopping_items` — `ShoppingItem { owner_id, name, categories, shop_ids, notes }` (the catalogue; re-used across lists)
   - `shopping_lists` — `ShoppingList { owner_id, name, shared_with: Vec<ObjectId> }`
   - `shopping_list_items` — `ShoppingListItem { list_id, item_id, checked, recurring, quantity, position }` (join row; `recurring` items stay on the list when "remove purchased" is invoked)
-- **Access control**: `list_access_filter` lets either the owner or any user in `shared_with` read/mutate a list's rows; catalogue (categories/shops/items) is always owner-scoped.
+- **Access control**: `list_access_filter` lets either the owner or any user in `shared_with` read/mutate a list's rows; catalogue (categories/shops/items) is always owner-scoped. Items on a shared list that come from another member's catalogue carry `added_by`: everybody can check them off or change the quantity, only that member can change name, categories and shops. Only the owner renames, shares or deletes a list; members see `shared_by` and can leave it (`DELETE /api/shopping/lists/{id}/share/{own username}`).
+- **Duplicate names** are compared ignoring case. Adding an unchecked item again returns 400. Re-adding a bought item unchecks the same row, even if its contributor left. Re-adding with `recurring: true` turns recurrence on; `false` or no flag keeps the setting, because apps up to 0.3.2 always send `false`. A new row defaults to false. The editor saves only fields changed since it opened.
+- **Live updates**: every change emits `ServerEvent::ShoppingChanged` to the owner and the members of the list, or to the owner alone for catalogue changes; the page then reloads its data.
 - **Feature flag**: `require_shopping` checks `features.shopping` (server-wide) and `user.disabled_features` (per-user opt-out via `PUT /api/auth/me/features` `{ "shopping": false }`).
 - **Frontend**: `components/shopping.rs` provides `ShoppingPage` (list index + shops/categories/items management) and `ShoppingListView` (per-list view with check/uncheck, inline item inlet, drag-to-reorder, "remove purchased" bulk action); routes `/shopping` and `/shopping/list/:id`.
 - **Marking as purchased**: `PATCH /api/shopping/lists/{id}/items/{item_id}` with `{ "checked": true }`; bulk cleanup via `POST /api/shopping/lists/{id}/remove-purchased` which deletes all checked non-recurring rows.

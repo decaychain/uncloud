@@ -7,6 +7,7 @@ use uncloud_common::{
 
 use super::LABEL_PALETTE;
 use crate::hooks::{use_shopping, use_tasks};
+use crate::state::AuthState;
 
 #[component]
 pub fn ProjectSettings(
@@ -17,7 +18,6 @@ pub fn ProjectSettings(
     members: Vec<ProjectMemberResponse>,
     available_labels: Signal<Vec<TaskLabelResponse>>,
     on_close: EventHandler<()>,
-    on_updated: EventHandler<String>,
     on_deleted: EventHandler<()>,
 ) -> Element {
     let mut name_draft = use_signal(|| project_name.clone());
@@ -25,6 +25,8 @@ pub fn ProjectSettings(
     let mut saving = use_signal(|| false);
     let mut error: Signal<Option<String>> = use_signal(|| None);
     let mut confirm_delete = use_signal(|| false);
+    let auth_state = use_context::<Signal<AuthState>>();
+    let is_owner_me = auth_state().user.as_ref().is_some_and(|u| u.id == owner_id);
 
     // Members state
     let mut current_members: Signal<Vec<ProjectMemberResponse>> = use_signal(|| members.clone());
@@ -141,7 +143,6 @@ pub fn ProjectSettings(
                                     } else {
                                         select {
                                             class: "select select-bordered select-xs",
-                                            value: "{current_perm}",
                                             onchange: move |e| {
                                                 let new_perm = match e.value().as_str() {
                                                     "viewer" => ProjectPermission::Viewer,
@@ -154,32 +155,32 @@ pub fn ProjectSettings(
                                                     let req = UpdateProjectMemberRequest {
                                                         permission: new_perm.clone(),
                                                     };
-                                                    if use_tasks::update_member(&pid, &uid, &req)
-                                                        .await
-                                                        .is_ok()
-                                                    {
-                                                        let mut mw = current_members.write();
-                                                        if let Some(m) =
-                                                            mw.iter_mut().find(|m| m.user_id == uid)
-                                                        {
-                                                            m.permission = new_perm;
+                                                    match use_tasks::update_member(&pid, &uid, &req).await {
+                                                        Ok(()) => {
+                                                            let mut mw = current_members.write();
+                                                            if let Some(m) = mw.iter_mut().find(|m| m.user_id == uid) {
+                                                                m.permission = new_perm;
+                                                            }
+                                                            member_error.set(None);
                                                         }
+                                                        Err(e) => member_error.set(Some(e)),
                                                     }
                                                 });
                                             },
-                                            option { value: "viewer", "Viewer" }
-                                            option { value: "editor", "Editor" }
-                                            option { value: "admin", "Admin" }
-                                        }
-                                        button {
-                                            class: "btn btn-ghost btn-xs btn-circle text-error",
+                                            option { value: "viewer", selected: current_perm == "viewer", "Viewer" }
+                                            option { value: "editor", selected: current_perm == "editor", "Editor" }
+                                            option { value: "admin", selected: current_perm == "admin", "Admin" }
+                                            }
+                                            button {
+                                                class: "btn btn-ghost btn-xs btn-circle text-error",
                                             title: "Remove member",
                                             onclick: move |_| {
                                                 let uid = member_id.clone();
                                                 let pid = pid_rm.clone();
                                                 spawn(async move {
-                                                    if use_tasks::remove_member(&pid, &uid).await.is_ok() {
-                                                        current_members.write().retain(|m| m.user_id != uid);
+                                                    match use_tasks::remove_member(&pid, &uid).await {
+                                                        Ok(()) => current_members.write().retain(|m| m.user_id != uid),
+                                                        Err(e) => member_error.set(Some(e)),
                                                     }
                                                 });
                                             },
@@ -207,14 +208,14 @@ pub fn ProjectSettings(
                             div { class: "flex items-center gap-2",
                                 select {
                                     class: "select select-bordered select-sm flex-1",
-                                    value: "{selected_user_id}",
                                     onchange: move |e| selected_user_id.set(e.value()),
 
-                                    option { value: "", disabled: true, selected: true, "Select user..." }
+                                    option { value: "", disabled: true, selected: selected_user_id().is_empty(), "Select user..." }
                                     for user in available_users.read().iter() {
                                         if !member_ids.contains(&user.id) {
                                             option {
                                                 value: "{user.id}",
+                                                selected: selected_user_id() == user.id,
                                                 "{user.username}"
                                             }
                                         }
@@ -223,11 +224,6 @@ pub fn ProjectSettings(
 
                                 select {
                                     class: "select select-bordered select-sm w-28",
-                                    value: match *selected_permission.read() {
-                                        ProjectPermission::Viewer => "viewer",
-                                        ProjectPermission::Editor => "editor",
-                                        ProjectPermission::Admin => "admin",
-                                    },
                                     onchange: move |e| {
                                         let p = match e.value().as_str() {
                                             "viewer" => ProjectPermission::Viewer,
@@ -236,9 +232,9 @@ pub fn ProjectSettings(
                                         };
                                         selected_permission.set(p);
                                     },
-                                    option { value: "viewer", "Viewer" }
-                                    option { value: "editor", "Editor" }
-                                    option { value: "admin", "Admin" }
+                                    option { value: "viewer", selected: selected_permission() == ProjectPermission::Viewer, "Viewer" }
+                                    option { value: "editor", selected: selected_permission() == ProjectPermission::Editor, "Editor" }
+                                    option { value: "admin", selected: selected_permission() == ProjectPermission::Admin, "Admin" }
                                 }
 
                                 button {
@@ -352,11 +348,7 @@ pub fn ProjectSettings(
                                                             editing_label_id.set(None);
                                                         }
                                                         Err(e) => {
-                                                            if e == "CONFLICT" {
-                                                                label_error.set(Some("A label with that name already exists".into()));
-                                                            } else {
-                                                                label_error.set(Some(e));
-                                                            }
+                                                            label_error.set(Some(e));
                                                         }
                                                     }
                                                 });
@@ -408,8 +400,9 @@ pub fn ProjectSettings(
                                                 let id = label_id_del.clone();
                                                 label_error.set(None);
                                                 spawn(async move {
-                                                    if use_tasks::delete_label(&id).await.is_ok() {
-                                                        labels.write().retain(|l| l.id != id);
+                                                    match use_tasks::delete_label(&id).await {
+                                                        Ok(()) => labels.write().retain(|l| l.id != id),
+                                                        Err(e) => label_error.set(Some(e)),
                                                     }
                                                 });
                                             },
@@ -465,15 +458,14 @@ pub fn ProjectSettings(
                                 let req = CreateTaskLabelRequest { name: name.clone(), color: color.clone() };
                                 match use_tasks::create_label(&pid, &req).await {
                                     Ok(label) => {
-                                        labels.write().push(label);
+                                        let known = labels.peek().iter().any(|l| l.id == label.id);
+                                        if !known {
+                                            labels.write().push(label);
+                                        }
                                         new_label_name.set(String::new());
                                     }
                                     Err(e) => {
-                                        if e == "CONFLICT" {
-                                            label_error.set(Some("A label with that name already exists".into()));
-                                        } else {
-                                            label_error.set(Some(e));
-                                        }
+                                        label_error.set(Some(e));
                                     }
                                 }
                             });
@@ -507,10 +499,12 @@ pub fn ProjectSettings(
                             }
                         }
                     } else {
-                        button {
-                            class: "btn btn-ghost btn-sm text-error mr-auto",
-                            onclick: move |_| confirm_delete.set(true),
-                            "Delete Project"
+                        if is_owner_me {
+                            button {
+                                class: "btn btn-ghost btn-sm text-error mr-auto",
+                                onclick: move |_| confirm_delete.set(true),
+                                "Delete Project"
+                            }
                         }
                     }
 
@@ -534,7 +528,7 @@ pub fn ProjectSettings(
                             error.set(None);
                             spawn(async move {
                                 let req = UpdateTaskProjectRequest {
-                                    name: Some(name.clone()),
+                                    name: Some(name),
                                     description: None,
                                     color: Some(color),
                                     icon: None,
@@ -543,7 +537,6 @@ pub fn ProjectSettings(
                                 };
                                 match use_tasks::update_project(&pid, &req).await {
                                     Ok(_) => {
-                                        on_updated.call(name);
                                         on_close.call(());
                                     }
                                     Err(e) => error.set(Some(e)),

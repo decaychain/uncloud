@@ -4,12 +4,26 @@ use crate::components::icons::IconSettings;
 use dioxus::prelude::*;
 use uncloud_common::{
     AddShoppingListItemRequest, CategoryResponse, CreateShopRequest, PatchShoppingListItemRequest,
-    ShopResponse, ShoppingItemResponse, ShoppingListItemResponse, ShoppingListResponse,
-    ShoppingListSummary, UpdateShopRequest, UpdateShoppingItemRequest,
+    ServerEvent, ShopResponse, ShoppingItemResponse, ShoppingListItemResponse,
+    ShoppingListResponse, ShoppingListSummary, UpdateShopRequest, UpdateShoppingItemRequest,
 };
 
+use crate::components::confirm_dialog::ConfirmDialog;
+use crate::components::tasks::ErrorBanner;
+use crate::hooks::use_events::use_events;
 use crate::hooks::use_shopping;
 use crate::router::Route;
+use crate::state::AuthState;
+
+/// A position between two neighbours, or beyond the one there is.
+fn position_between(before: Option<f64>, after: Option<f64>) -> f64 {
+    match (before, after) {
+        (Some(before), Some(after)) => (before + after) / 2.0,
+        (Some(before), None) => before + 1.0,
+        (None, Some(after)) => after - 1.0,
+        (None, None) => 1.0,
+    }
+}
 
 // ── ShoppingPage ─────────────────────────────────────────────────────────
 
@@ -22,6 +36,9 @@ pub fn ShoppingPage() -> Element {
     let mut loading = use_signal(|| true);
     let mut error: Signal<Option<String>> = use_signal(|| None);
     let mut refresh = use_signal(|| 0u32);
+    let mut latest_load = use_signal(|| 0u32);
+    let mut action_error: Signal<Option<String>> = use_signal(|| None);
+    let auth_state = use_context::<Signal<AuthState>>();
 
     // Three independent filter signals
     let mut selected_list: Signal<Option<String>> = use_signal(|| None);
@@ -39,6 +56,9 @@ pub fn ShoppingPage() -> Element {
     let mut creating = use_signal(|| false);
     let mut new_name: Signal<String> = use_signal(String::new);
     let mut create_error: Signal<Option<String>> = use_signal(|| None);
+
+    // Leaving a list somebody else shared: Some((id, name))
+    let mut leave_target: Signal<Option<(String, String)>> = use_signal(|| None);
 
     // Delete confirm: Some((id, name))
     let mut delete_target: Signal<Option<(String, String)>> = use_signal(|| None);
@@ -63,36 +83,68 @@ pub fn ShoppingPage() -> Element {
     use_effect(move || {
         let _ = refresh();
         spawn(async move {
-            let is_initial = lists().is_empty() && all_list_data().is_empty();
+            let load = *latest_load.peek() + 1;
+            latest_load.set(load);
+            let is_initial = lists.peek().is_empty() && all_list_data.peek().is_empty();
             if is_initial {
                 loading.set(true);
             }
-            // Load lists
-            match use_shopping::list_lists().await {
-                Ok(l) => {
-                    // For each list, load items
-                    let mut data_map = HashMap::new();
-                    for list in &l {
-                        if let Ok(list_data) = use_shopping::get_list(&list.id).await {
-                            data_map.insert(list.id.clone(), list_data);
-                        }
+
+            let (loaded, loaded_categories, loaded_shops) = futures::join!(
+                async {
+                    let lists = use_shopping::list_lists().await?;
+                    let contents = futures::future::join_all(
+                        lists.iter().map(|list| use_shopping::get_list(&list.id)),
+                    )
+                    .await;
+                    let contents: HashMap<String, ShoppingListResponse> = contents
+                        .into_iter()
+                        .flatten()
+                        .map(|list| (list.id.clone(), list))
+                        .collect();
+                    Ok::<_, String>((lists, contents))
+                },
+                use_shopping::list_categories(),
+                use_shopping::list_shops(),
+            );
+
+            // A slower, older answer must not replace a newer one.
+            if *latest_load.peek() != load {
+                return;
+            }
+            match loaded {
+                Ok((l, contents)) => {
+                    // Gone or no longer shared.
+                    let gone = selected_list
+                        .peek()
+                        .as_ref()
+                        .is_some_and(|id| !l.iter().any(|list| list.id == *id));
+                    if gone {
+                        selected_list.set(None);
                     }
-                    all_list_data.set(data_map);
+                    all_list_data.set(contents);
                     lists.set(l);
                     error.set(None);
                 }
                 Err(e) => error.set(Some(e)),
             }
-            // Load categories
-            if let Ok(cats) = use_shopping::list_categories().await {
+            if let Ok(cats) = loaded_categories {
                 categories.set(cats);
             }
-            // Load shops
-            if let Ok(s) = use_shopping::list_shops().await {
+            if let Ok(s) = loaded_shops {
                 shops.set(s);
             }
             loading.set(false);
         });
+    });
+
+    use_events(move |event| {
+        if matches!(event, ServerEvent::ShoppingChanged { .. }) {
+            spawn(async move {
+                let next = *refresh.peek() + 1;
+                refresh.set(next);
+            });
+        }
     });
 
     let list_data = lists();
@@ -105,13 +157,13 @@ pub fn ShoppingPage() -> Element {
     let sel_category = selected_category();
 
     // Gather all items across all lists
-    let all_items: Vec<(String, String, ShoppingListItemResponse)> = all_data
+    let all_items: Vec<(String, String, ShoppingListItemResponse)> = list_data
         .iter()
-        .flat_map(|(list_id, list_resp)| {
-            list_resp
-                .items
+        .filter_map(|list| all_data.get(&list.id))
+        .flat_map(|list| {
+            list.items
                 .iter()
-                .map(move |item| (list_id.clone(), list_resp.name.clone(), item.clone()))
+                .map(move |item| (list.id.clone(), list.name.clone(), item.clone()))
         })
         .collect();
 
@@ -151,16 +203,34 @@ pub fn ShoppingPage() -> Element {
         .cloned()
         .collect();
 
-    // Group by list
-    let mut grouped_by_list: HashMap<String, (String, Vec<ShoppingListItemResponse>)> =
-        HashMap::new();
+    // Group by list, in the order of the lists.
+    let mut grouped_by_list: Vec<(String, String, Vec<ShoppingListItemResponse>)> = Vec::new();
     for (list_id, list_name, item) in &filtered_items {
-        grouped_by_list
-            .entry(list_id.clone())
-            .or_insert_with(|| (list_name.clone(), Vec::new()))
-            .1
-            .push(item.clone());
+        match grouped_by_list.last_mut() {
+            Some((id, _, items)) if id == list_id => items.push(item.clone()),
+            _ => grouped_by_list.push((list_id.clone(), list_name.clone(), vec![item.clone()])),
+        }
     }
+
+    let mut create_list = move || {
+        let name = new_name.peek().trim().to_string();
+        if name.is_empty() || *creating.peek() {
+            return;
+        }
+        creating.set(true);
+        spawn(async move {
+            match use_shopping::create_list(&name).await {
+                Ok(_) => {
+                    new_name.set(String::new());
+                    create_error.set(None);
+                    let next = *refresh.peek() + 1;
+                    refresh.set(next);
+                }
+                Err(e) => create_error.set(Some(e)),
+            }
+            creating.set(false);
+        });
+    };
 
     rsx! {
         div { class: "flex flex-col lg:flex-row gap-4",
@@ -191,28 +261,7 @@ pub fn ShoppingPage() -> Element {
                                 },
                                 onkeydown: move |e| {
                                     if e.key() == Key::Enter {
-                                        let name = new_name().trim().to_string();
-                                        if !name.is_empty() {
-                                            spawn(async move {
-                                                creating.set(true);
-                                                match use_shopping::create_list(&name).await {
-                                                    Ok(_) => {
-                                                        new_name.set(String::new());
-                                                        create_error.set(None);
-                                                        let next = *refresh.peek() + 1;
-                                                        refresh.set(next);
-                                                    }
-                                                    Err(e) => {
-                                                        if e == "CONFLICT" {
-                                                            create_error.set(Some(format!("\"{}\" already exists", name)));
-                                                        } else {
-                                                            create_error.set(Some(e));
-                                                        }
-                                                    }
-                                                }
-                                                creating.set(false);
-                                            });
-                                        }
+                                        create_list();
                                     }
                                 },
                             }
@@ -220,28 +269,7 @@ pub fn ShoppingPage() -> Element {
                                 class: "btn btn-primary btn-xs",
                                 disabled: creating() || new_name().trim().is_empty(),
                                 onclick: move |_| {
-                                    let name = new_name().trim().to_string();
-                                    if !name.is_empty() {
-                                        spawn(async move {
-                                            creating.set(true);
-                                            match use_shopping::create_list(&name).await {
-                                                Ok(_) => {
-                                                    new_name.set(String::new());
-                                                    create_error.set(None);
-                                                    let next = *refresh.peek() + 1;
-                                                    refresh.set(next);
-                                                }
-                                                Err(e) => {
-                                                    if e == "CONFLICT" {
-                                                        create_error.set(Some(format!("\"{}\" already exists", name)));
-                                                    } else {
-                                                        create_error.set(Some(e));
-                                                    }
-                                                }
-                                            }
-                                            creating.set(false);
-                                        });
-                                    }
+                                    create_list();
                                 },
                                 if creating() {
                                     span { class: "loading loading-spinner loading-xs" }
@@ -264,7 +292,12 @@ pub fn ShoppingPage() -> Element {
                                     let list_name_delete = list.name.clone();
                                     let list_id_share = list.id.clone();
                                     let is_active = sel_list.as_ref() == Some(&list.id);
-                                    let shared_info = if list.shared_with.is_empty() {
+                                    let list_id_leave = list.id.clone();
+                                    let list_name_leave = list.name.clone();
+                                    let is_mine = list.shared_by.is_none();
+                                    let shared_info = if let Some(owner) = &list.shared_by {
+                                        format!(" (shared by {owner})")
+                                    } else if list.shared_with.is_empty() {
                                         String::new()
                                     } else {
                                         format!(" (shared with {})", list.shared_with.join(", "))
@@ -291,44 +324,56 @@ pub fn ShoppingPage() -> Element {
                                                 div {
                                                     tabindex: "0",
                                                     role: "button",
-                                                    class: "btn btn-ghost btn-xs btn-circle opacity-0 group-hover:opacity-100",
+                                                    class: "btn btn-ghost btn-xs btn-circle lg:opacity-0 lg:group-hover:opacity-100 focus:opacity-100",
                                                     "..."
                                                 }
                                                 ul {
                                                     tabindex: "0",
                                                     class: "dropdown-content z-10 menu menu-sm shadow bg-base-200 rounded-box w-36",
-                                                    li {
-                                                        a {
-                                                            onclick: move |_| {
-                                                                rename_name.set(list_name_rename.clone());
-                                                                rename_error.set(None);
-                                                                rename_target.set(Some((list_id_rename.clone(), list_name_rename.clone())));
-                                                            },
-                                                            "Rename"
+                                                    if is_mine {
+                                                        li {
+                                                            a {
+                                                                onclick: move |_| {
+                                                                    rename_name.set(list_name_rename.clone());
+                                                                    rename_error.set(None);
+                                                                    rename_target.set(Some((list_id_rename.clone(), list_name_rename.clone())));
+                                                                },
+                                                                "Rename"
+                                                            }
                                                         }
-                                                    }
-                                                    li {
-                                                        a {
-                                                            onclick: move |_| {
-                                                                share_username.set(String::new());
-                                                                share_error.set(None);
-                                                                share_target.set(Some(list_id_share.clone()));
-                                                                spawn(async move {
-                                                                    if let Ok(names) = use_shopping::list_usernames().await {
-                                                                        all_usernames.set(names);
-                                                                    }
-                                                                });
-                                                            },
-                                                            "Share"
+                                                        li {
+                                                            a {
+                                                                onclick: move |_| {
+                                                                    share_username.set(String::new());
+                                                                    share_error.set(None);
+                                                                    share_target.set(Some(list_id_share.clone()));
+                                                                    spawn(async move {
+                                                                        if let Ok(names) = use_shopping::list_usernames().await {
+                                                                            all_usernames.set(names);
+                                                                        }
+                                                                    });
+                                                                },
+                                                                "Share"
+                                                            }
                                                         }
-                                                    }
-                                                    li {
-                                                        a {
-                                                            class: "text-error",
-                                                            onclick: move |_| {
-                                                                delete_target.set(Some((list_id_delete.clone(), list_name_delete.clone())));
-                                                            },
-                                                            "Delete"
+                                                        li {
+                                                            a {
+                                                                class: "text-error",
+                                                                onclick: move |_| {
+                                                                    delete_target.set(Some((list_id_delete.clone(), list_name_delete.clone())));
+                                                                },
+                                                                "Delete"
+                                                            }
+                                                        }
+                                                    } else {
+                                                        li {
+                                                            a {
+                                                                class: "text-error",
+                                                                onclick: move |_| {
+                                                                    leave_target.set(Some((list_id_leave.clone(), list_name_leave.clone())));
+                                                                },
+                                                                "Leave list"
+                                                            }
                                                         }
                                                     }
                                                 }
@@ -346,7 +391,8 @@ pub fn ShoppingPage() -> Element {
             div { class: "flex-1 min-w-0",
                 if let Some(err) = error() {
                     div { class: "alert alert-error mb-4", "{err}" }
-                }
+                    }
+                    ErrorBanner { error: action_error }
 
                 // Filter bar: three independent dropdowns
                 div { class: "flex gap-2 flex-wrap mb-4",
@@ -436,7 +482,7 @@ pub fn ShoppingPage() -> Element {
                 } else {
                     // Grouped display
                     div { class: "space-y-4",
-                        for (list_id_key, (list_name_val, items_val)) in grouped_by_list.iter() {
+                        for (list_id_key, list_name_val, items_val) in grouped_by_list.iter() {
                             {
                                 let lid = list_id_key.clone();
                                 let lname = list_name_val.clone();
@@ -444,6 +490,10 @@ pub fn ShoppingPage() -> Element {
                                 let unchecked: Vec<ShoppingListItemResponse> = items_vec.iter().filter(|i| !i.checked).cloned().collect();
                                 let checked: Vec<ShoppingListItemResponse> = items_vec.iter().filter(|i| i.checked).cloned().collect();
                                 let has_removable = checked.iter().any(|i| !i.recurring);
+                                let first_position = all_data
+                                    .get(&lid)
+                                    .and_then(|list| list.items.iter().map(|i| i.position).reduce(f64::min));
+                                let top_position = position_between(None, first_position);
 
                                 rsx! {
                                     div { class: "card bg-base-100 shadow",
@@ -465,6 +515,8 @@ pub fn ShoppingPage() -> Element {
                                                             shops: shops_data.clone(),
                                                             categories: cats.clone(),
                                                             open_inlet: open_inlet,
+                                                            top_position,
+                                                            action_error,
                                                             on_changed: move |_| {
                                                                 let next = *refresh.peek() + 1;
                                                                 refresh.set(next);
@@ -490,6 +542,8 @@ pub fn ShoppingPage() -> Element {
                                                             shops: shops_data.clone(),
                                                             categories: cats.clone(),
                                                             open_inlet: open_inlet,
+                                                            top_position,
+                                                            action_error,
                                                             on_changed: move |_| {
                                                                 let next = *refresh.peek() + 1;
                                                                 refresh.set(next);
@@ -509,7 +563,7 @@ pub fn ShoppingPage() -> Element {
                                                                 onclick: move |_| {
                                                                     let lid = lid_remove.clone();
                                                                     spawn(async move {
-                                                                        let _ = use_shopping::remove_purchased(&lid).await;
+                                                                        action_error.set(use_shopping::remove_purchased(&lid).await.err());
                                                                         let next = *refresh.peek() + 1;
                                                                         refresh.set(next);
                                                                     });
@@ -668,6 +722,25 @@ pub fn ShoppingPage() -> Element {
             }
         }
 
+        if let Some((id, name)) = leave_target() {
+            ConfirmDialog {
+                title: "Leave list?",
+                text: format!("\"{name}\" will disappear from your lists. Its owner can share it with you again."),
+                confirm: "Leave",
+                on_confirm: move |_| {
+                    let id = id.clone();
+                    let username = auth_state.peek().user.as_ref().map(|u| u.username.clone());
+                    spawn(async move {
+                        let username = username.unwrap_or_default();
+                        action_error.set(use_shopping::unshare_list(&id, &username).await.err());
+                        let next = *refresh.peek() + 1;
+                        refresh.set(next);
+                    });
+                },
+                on_close: move |_| leave_target.set(None),
+            }
+        }
+
         // Delete confirm modal
         if let Some((ref del_id, ref del_name)) = delete_target() {
             {
@@ -691,9 +764,8 @@ pub fn ShoppingPage() -> Element {
                                     onclick: move |_| {
                                         let id = did.clone();
                                         spawn(async move {
-                                            let _ = use_shopping::delete_list(&id).await;
+                                            action_error.set(use_shopping::delete_list(&id).await.err());
                                             delete_target.set(None);
-                                            selected_list.set(None);
                                             let next = *refresh.peek() + 1;
                                             refresh.set(next);
                                         });
@@ -752,7 +824,7 @@ pub fn ShoppingPage() -> Element {
                                                                 let lid = slid_rm.clone();
                                                                 let uid = uname_rm.clone();
                                                                 spawn(async move {
-                                                                    let _ = use_shopping::unshare_list(&lid, &uid).await;
+                                                                    share_error.set(use_shopping::unshare_list(&lid, &uid).await.err());
                                                                     let next = *refresh.peek() + 1;
                                                                     refresh.set(next);
                                                                 });
@@ -773,17 +845,16 @@ pub fn ShoppingPage() -> Element {
                                 div { class: "flex items-center gap-2",
                                     select {
                                         class: "select select-bordered select-sm flex-1",
-                                        value: "{share_username}",
                                         oninput: move |e| {
                                             share_username.set(e.value());
                                             share_error.set(None);
                                         },
-                                        option { value: "", disabled: true, "Select a user..." }
+                                        option { value: "", disabled: true, selected: share_username().is_empty(), "Select a user..." }
                                         for uname in available_users.iter() {
                                             {
                                                 let u = uname.clone();
                                                 rsx! {
-                                                    option { value: "{u}", "{u}" }
+                                                    option { value: "{u}", selected: share_username() == u, "{u}" }
                                                 }
                                             }
                                         }
@@ -844,7 +915,7 @@ pub fn ShoppingPage() -> Element {
 pub fn ShoppingListView(list_id: String) -> Element {
     let nav = use_navigator();
     use_effect(move || {
-        nav.push(Route::Shopping {});
+        nav.replace(Route::Shopping {});
     });
     rsx! {
         div { class: "flex justify-center py-12",
@@ -893,6 +964,43 @@ fn AddItemInput(
         });
     });
 
+    let add = use_callback(move |req: AddShoppingListItemRequest| {
+        if *adding.peek() {
+            return;
+        }
+        adding.set(true);
+        add_error.set(None);
+        let list_id = list_id_sig.peek().clone();
+        spawn(async move {
+            match use_shopping::add_list_item(&list_id, req).await {
+                Ok(new_item) => {
+                    add_input.set(String::new());
+                    show_suggestions.set(false);
+                    open_inlet.set(Some(new_item.id));
+                    on_added.call(());
+                    if let Ok(items) = use_shopping::list_items().await {
+                        catalogue.set(items);
+                    }
+                }
+                Err(e) => add_error.set(Some(e)),
+            }
+            adding.set(false);
+        });
+    });
+    let add_typed = use_callback(move |()| {
+        let name = add_input.peek().trim().to_string();
+        if !name.is_empty() {
+            add.call(AddShoppingListItemRequest {
+                item_id: None,
+                name: Some(name),
+                categories: sel_cat_sig().into_iter().collect(),
+                shop_ids: sel_shop_sig().into_iter().collect(),
+                quantity: None,
+                recurring: None,
+            });
+        }
+    });
+
     rsx! {
         div { class: "card bg-base-100 shadow mt-2",
             div { class: "card-body py-3",
@@ -921,37 +1029,7 @@ fn AddItemInput(
                             },
                             onkeydown: move |e| {
                                 if e.key() == Key::Enter {
-                                    let name = add_input().trim().to_string();
-                                    if !name.is_empty() {
-                                        let lid = list_id_sig();
-                                        let cat = sel_cat_sig();
-                                        let shop = sel_shop_sig();
-                                        spawn(async move {
-                                            adding.set(true);
-                                            add_error.set(None);
-                                            let req = AddShoppingListItemRequest {
-                                                item_id: None,
-                                                name: Some(name),
-                                                categories: cat.into_iter().collect(),
-                                                shop_ids: shop.into_iter().collect(),
-                                                quantity: None,
-                                                recurring: false,
-                                            };
-                                            match use_shopping::add_list_item(&lid, req).await {
-                                                Ok(new_item) => {
-                                                    add_input.set(String::new());
-                                                    show_suggestions.set(false);
-                                                    open_inlet.set(Some(new_item.id));
-                                                    on_added.call(());
-                                                    if let Ok(items) = use_shopping::list_items().await {
-                                                        catalogue.set(items);
-                                                    }
-                                                }
-                                                Err(e) => add_error.set(Some(e)),
-                                            }
-                                            adding.set(false);
-                                        });
-                                    }
+                                    add_typed.call(());
                                 }
                             },
                         }
@@ -959,37 +1037,7 @@ fn AddItemInput(
                             class: "btn btn-primary btn-sm",
                             disabled: adding() || add_input().trim().is_empty(),
                             onclick: move |_| {
-                                let name = add_input().trim().to_string();
-                                if !name.is_empty() {
-                                    let lid = list_id_sig();
-                                    let cat = sel_cat_sig();
-                                    let shop = sel_shop_sig();
-                                    spawn(async move {
-                                        adding.set(true);
-                                        add_error.set(None);
-                                        let req = AddShoppingListItemRequest {
-                                            item_id: None,
-                                            name: Some(name),
-                                            categories: cat.into_iter().collect(),
-                                            shop_ids: shop.into_iter().collect(),
-                                            quantity: None,
-                                            recurring: false,
-                                        };
-                                        match use_shopping::add_list_item(&lid, req).await {
-                                            Ok(new_item) => {
-                                                add_input.set(String::new());
-                                                show_suggestions.set(false);
-                                                open_inlet.set(Some(new_item.id));
-                                                on_added.call(());
-                                                if let Ok(items) = use_shopping::list_items().await {
-                                                    catalogue.set(items);
-                                                }
-                                            }
-                                            Err(e) => add_error.set(Some(e)),
-                                        }
-                                        adding.set(false);
-                                    });
-                                }
+                                add_typed.call(());
                             },
                             if adding() {
                                 span { class: "loading loading-spinner loading-xs" }
@@ -1020,29 +1068,13 @@ fn AddItemInput(
                                                     li {
                                                         a {
                                                             onclick: move |_| {
-                                                                let item_id = s_id.clone();
-                                                                let lid = list_id_sig();
-                                                                spawn(async move {
-                                                                    adding.set(true);
-                                                                    add_error.set(None);
-                                                                    let req = AddShoppingListItemRequest {
-                                                                        item_id: Some(item_id),
-                                                                        name: None,
-                                                                        categories: Vec::new(),
-                                                                        shop_ids: Vec::new(),
-                                                                        quantity: None,
-                                                                        recurring: false,
-                                                                    };
-                                                                    match use_shopping::add_list_item(&lid, req).await {
-                                                                        Ok(new_item) => {
-                                                                            add_input.set(String::new());
-                                                                            show_suggestions.set(false);
-                                                                            open_inlet.set(Some(new_item.id));
-                                                                            on_added.call(());
-                                                                        }
-                                                                        Err(e) => add_error.set(Some(e)),
-                                                                    }
-                                                                    adding.set(false);
+                                                                add.call(AddShoppingListItemRequest {
+                                                                    item_id: Some(s_id.clone()),
+                                                                    name: None,
+                                                                    categories: Vec::new(),
+                                                                    shop_ids: Vec::new(),
+                                                                    quantity: None,
+                                                                    recurring: None,
                                                                 });
                                                             },
                                                             span { class: "flex-1", "{s_name}" }
@@ -1084,8 +1116,11 @@ fn ShoppingListItemRow(
     shops: Vec<ShopResponse>,
     categories: Vec<CategoryResponse>,
     open_inlet: Signal<Option<String>>,
+    top_position: f64,
+    action_error: Signal<Option<String>>,
     on_changed: EventHandler<()>,
 ) -> Element {
+    let mut action_error = action_error;
     let item_id_toggle = item.id.clone();
     let item_id_remove = item.id.clone();
     let item_id_recurring = item.id.clone();
@@ -1152,9 +1187,8 @@ fn ShoppingListItemRow(
                                 quantity: None,
                                 recurring: None,
                             };
-                            if use_shopping::patch_list_item(&lid, &iid, req).await.is_ok() {
-                                on_changed.call(());
-                            }
+                            action_error.set(use_shopping::patch_list_item(&lid, &iid, req).await.err());
+                            on_changed.call(());
                         });
                     },
                 }
@@ -1173,9 +1207,8 @@ fn ShoppingListItemRow(
                                 quantity: None,
                                 recurring: Some(new_recurring),
                             };
-                            if use_shopping::patch_list_item(&lid, &iid, req).await.is_ok() {
-                                on_changed.call(());
-                            }
+                            action_error.set(use_shopping::patch_list_item(&lid, &iid, req).await.err());
+                            on_changed.call(());
                         });
                     },
                     "\u{21BA}"
@@ -1220,7 +1253,7 @@ fn ShoppingListItemRow(
                     div {
                         tabindex: "0",
                         role: "button",
-                        class: "btn btn-ghost btn-xs btn-circle opacity-0 group-hover:opacity-100",
+                        class: "btn btn-ghost btn-xs btn-circle lg:opacity-0 lg:group-hover:opacity-100 focus:opacity-100",
                         "..."
                     }
                     ul {
@@ -1232,7 +1265,7 @@ fn ShoppingListItemRow(
                                     let lid = list_id_bring_top.clone();
                                     let iid = item_id_bring_top.clone();
                                     spawn(async move {
-                                        let _ = use_shopping::update_item_position(&lid, &iid, -1.0).await;
+                                        action_error.set(use_shopping::update_item_position(&lid, &iid, top_position).await.err());
                                         on_changed.call(());
                                     });
                                 },
@@ -1246,9 +1279,8 @@ fn ShoppingListItemRow(
                                     let lid = list_id_remove.clone();
                                     let iid = item_id_remove.clone();
                                     spawn(async move {
-                                        if use_shopping::remove_list_item(&lid, &iid).await.is_ok() {
-                                            on_changed.call(());
-                                        }
+                                        action_error.set(use_shopping::remove_list_item(&lid, &iid).await.err());
+                                        on_changed.call(());
                                     });
                                 },
                                 "Remove from list"
@@ -1263,6 +1295,7 @@ fn ShoppingListItemRow(
                 div { id: "shopping-inlet-{item.id}",
                     ItemInlet {
                         item: item.clone(),
+                        list_id: list_id.clone(),
                         categories: categories.clone(),
                         shops: shops.clone(),
                         on_dismiss: move |_| open_inlet.set(None),
@@ -1281,6 +1314,7 @@ fn ShoppingListItemRow(
 #[component]
 fn ItemInlet(
     item: ShoppingListItemResponse,
+    list_id: String,
     categories: Vec<CategoryResponse>,
     shops: Vec<ShopResponse>,
     on_dismiss: EventHandler<()>,
@@ -1292,7 +1326,10 @@ fn ItemInlet(
     let mut quantity: Signal<String> = use_signal(|| item.quantity.clone().unwrap_or_default());
     let mut saving = use_signal(|| false);
 
-    let catalogue_item_id = item.item_id.clone();
+    let mut save_error: Signal<Option<String>> = use_signal(|| None);
+    // Compare each draft to the values when the editor opened. Live updates
+    // change the props, but should never turn untouched fields into writes.
+    let original = use_hook(|| item.clone());
 
     rsx! {
         div {
@@ -1303,6 +1340,16 @@ fn ItemInlet(
                 }
             },
 
+            if let Some(owner) = &item.added_by {
+                p { class: "text-xs text-base-content/60 mb-2",
+                    "{owner} added this item. Only {owner} can change its name, categories and shops."
+                }
+            }
+            if let Some(err) = save_error() {
+                p { class: "text-xs text-error mb-2", "{err}" }
+            }
+
+            fieldset { class: "contents", disabled: item.added_by.is_some(),
             // Name row
             div { class: "mb-2 flex items-center gap-2",
                 span { class: "text-xs font-medium text-base-content/60", "Name:" }
@@ -1373,6 +1420,8 @@ fn ItemInlet(
                 }
             }
 
+            }
+
             // Quantity row
             div { class: "mb-2 flex items-center gap-2",
                 span { class: "text-xs font-medium text-base-content/60", "Qty:" }
@@ -1391,26 +1440,41 @@ fn ItemInlet(
                     class: "btn btn-primary btn-xs",
                     disabled: saving(),
                     onclick: move |_| {
-                        let item_id = catalogue_item_id.clone();
-                        let new_name = item_name().trim().to_string();
-                        let cats = selected_categories();
+                        let original = original.clone();
+                        let list_id = list_id.clone();
+                        let name = item_name().trim().to_string();
+                        let name = (!name.is_empty() && name != original.name.trim()).then_some(name);
+                        let categories = selected_categories();
                         let shop_ids = selected_shop_ids();
+                        let new_quantity = quantity().trim().to_string();
+                        saving.set(true);
                         spawn(async move {
-                            saving.set(true);
-                            // Update the catalogue item's name, categories and shops
-                            let _ = use_shopping::update_item(
-                                &item_id,
-                                UpdateShoppingItemRequest {
-                                    name: if new_name.is_empty() { None } else { Some(new_name) },
-                                    categories: Some(cats),
-                                    shop_ids: Some(shop_ids),
-                                    notes: None,
-                                },
-                            )
-                            .await;
+                            let mut result = Ok(());
+                            let req = UpdateShoppingItemRequest {
+                                name,
+                                categories: (categories != original.categories).then_some(categories),
+                                shop_ids: (shop_ids != original.shop_ids).then_some(shop_ids),
+                                notes: None,
+                            };
+                            if original.added_by.is_none()
+                                && (req.name.is_some() || req.categories.is_some() || req.shop_ids.is_some())
+                            {
+                                result = use_shopping::update_item(&original.item_id, req).await.map(|_| ());
+                            }
+                            if result.is_ok() && new_quantity != original.quantity.as_deref().unwrap_or_default().trim() {
+                                let req = PatchShoppingListItemRequest {
+                                    checked: None,
+                                    quantity: Some(new_quantity),
+                                    recurring: None,
+                                };
+                                result = use_shopping::patch_list_item(&list_id, &original.id, req).await;
+                            }
                             saving.set(false);
                             on_updated.call(());
-                            on_dismiss.call(());
+                            match result {
+                                Ok(()) => on_dismiss.call(()),
+                                Err(e) => save_error.set(Some(e)),
+                            }
                         });
                     },
                     if saving() {
@@ -1436,6 +1500,10 @@ fn SettingsPanel(on_close: EventHandler<()>) -> Element {
     let mut shops: Signal<Vec<ShopResponse>> = use_signal(Vec::new);
     let mut loading = use_signal(|| true);
     let mut refresh = use_signal(|| 0u32);
+    let mut action_error: Signal<Option<String>> = use_signal(|| None);
+    // What the user is about to delete.
+    let mut delete_category_target: Signal<Option<(String, String)>> = use_signal(|| None);
+    let mut delete_shop_target: Signal<Option<(String, String)>> = use_signal(|| None);
 
     // New category
     let mut new_cat_name: Signal<String> = use_signal(String::new);
@@ -1459,7 +1527,6 @@ fn SettingsPanel(on_close: EventHandler<()>) -> Element {
     use_effect(move || {
         let _ = refresh();
         spawn(async move {
-            loading.set(true);
             if let Ok(cats) = use_shopping::list_categories().await {
                 categories.set(cats);
             }
@@ -1474,6 +1541,7 @@ fn SettingsPanel(on_close: EventHandler<()>) -> Element {
         div { class: "modal modal-open",
             div { class: "modal-box max-w-lg",
                 h3 { class: "font-bold text-lg mb-4", "Shopping Settings" }
+                ErrorBanner { error: action_error }
 
                 if loading() {
                     div { class: "flex justify-center py-8",
@@ -1504,6 +1572,7 @@ fn SettingsPanel(on_close: EventHandler<()>) -> Element {
 
                                             let cid_rename = cat.id.clone();
                                             let cname_rename = cat.name.clone();
+                                            let cname_delete = cat.name.clone();
 
                                             rsx! {
                                                 div { class: "flex items-center gap-2 bg-base-200 rounded px-3 py-1",
@@ -1520,12 +1589,12 @@ fn SettingsPanel(on_close: EventHandler<()>) -> Element {
                                                     if can_up {
                                                         button {
                                                             class: "btn btn-ghost btn-xs",
-                                                            onclick: move |_| {
-                                                                let id = cid_up.clone();
-                                                                let prev_pos = cats_for_up[idx - 1].position;
-                                                                let new_pos = prev_pos - 0.5;
+                                                            title: "Move up",
+                                                            onclick: move |_| { let id = cid_up.clone();
+                                                                let before = idx.checked_sub(2).map(|i| cats_for_up[i].position);
+                                                                let new_pos = position_between(before, Some(cats_for_up[idx - 1].position));
                                                                 spawn(async move {
-                                                                    let _ = use_shopping::update_category_position(&id, new_pos).await;
+                                                                    action_error.set(use_shopping::update_category_position(&id, new_pos).await.err());
                                                                     let next = *refresh.peek() + 1;
                                                                     refresh.set(next);
                                                                 });
@@ -1536,12 +1605,12 @@ fn SettingsPanel(on_close: EventHandler<()>) -> Element {
                                                     if can_down {
                                                         button {
                                                             class: "btn btn-ghost btn-xs",
-                                                            onclick: move |_| {
-                                                                let id = cid_down.clone();
-                                                                let next_pos = cats_for_down[idx + 1].position;
-                                                                let new_pos = next_pos + 0.5;
+                                                            title: "Move down",
+                                                            onclick: move |_| { let id = cid_down.clone();
+                                                                let after = cats_for_down.get(idx + 2).map(|c| c.position);
+                                                                let new_pos = position_between(Some(cats_for_down[idx + 1].position), after);
                                                                 spawn(async move {
-                                                                    let _ = use_shopping::update_category_position(&id, new_pos).await;
+                                                                    action_error.set(use_shopping::update_category_position(&id, new_pos).await.err());
                                                                     let next = *refresh.peek() + 1;
                                                                     refresh.set(next);
                                                                 });
@@ -1551,13 +1620,8 @@ fn SettingsPanel(on_close: EventHandler<()>) -> Element {
                                                     }
                                                     button {
                                                         class: "btn btn-ghost btn-xs text-error",
-                                                        onclick: move |_| {
-                                                            let id = cid.clone();
-                                                            spawn(async move {
-                                                                let _ = use_shopping::delete_category(&id).await;
-                                                                let next = *refresh.peek() + 1;
-                                                                refresh.set(next);
-                                                            });
+                                                        title: "Delete category",
+                                                        onclick: move |_| { delete_category_target.set(Some((cid.clone(), cname_delete.clone())));
                                                         },
                                                         "\u{00D7}"
                                                     }
@@ -1617,6 +1681,7 @@ fn SettingsPanel(on_close: EventHandler<()>) -> Element {
                                     let sname_edit = shop.name.clone();
                                     let scats_edit = shop.categories.clone();
                                     let sid_del = shop.id.clone();
+                                    let sname_del = shop.name.clone();
                                     let cats_display = if scats.is_empty() {
                                         String::new()
                                     } else {
@@ -1643,13 +1708,8 @@ fn SettingsPanel(on_close: EventHandler<()>) -> Element {
                                                 }
                                                 button {
                                                     class: "btn btn-ghost btn-xs text-error",
-                                                    onclick: move |_| {
-                                                        let id = sid_del.clone();
-                                                        spawn(async move {
-                                                            let _ = use_shopping::delete_shop(&id).await;
-                                                            let next = *refresh.peek() + 1;
-                                                            refresh.set(next);
-                                                        });
+                                                    title: "Delete shop",
+                                                    onclick: move |_| { delete_shop_target.set(Some((sid_del.clone(), sname_del.clone())));
                                                     },
                                                     "\u{00D7}"
                                                 }
@@ -1710,6 +1770,39 @@ fn SettingsPanel(on_close: EventHandler<()>) -> Element {
                 }
             }
             div { class: "modal-backdrop", onclick: move |_| on_close.call(()) }
+        }
+
+        if let Some((id, name)) = delete_category_target() {
+            ConfirmDialog {
+                title: "Delete category?",
+                text: format!("\"{name}\" will be removed from all your items and shops. The items themselves stay."),
+                confirm: "Delete",
+                on_confirm: move |_| {
+                    let id = id.clone();
+                    spawn(async move {
+                        action_error.set(use_shopping::delete_category(&id).await.err());
+                        let next = *refresh.peek() + 1;
+                        refresh.set(next);
+                    });
+                },
+                on_close: move |_| delete_category_target.set(None),
+            }
+        }
+        if let Some((id, name)) = delete_shop_target() {
+            ConfirmDialog {
+                title: "Delete shop?",
+                text: format!("\"{name}\" will be removed from all your items. The items themselves stay."),
+                confirm: "Delete",
+                on_confirm: move |_| {
+                    let id = id.clone();
+                    spawn(async move {
+                        action_error.set(use_shopping::delete_shop(&id).await.err());
+                        let next = *refresh.peek() + 1;
+                        refresh.set(next);
+                    });
+                },
+                on_close: move |_| delete_shop_target.set(None),
+            }
         }
 
         // Rename category modal
@@ -1855,5 +1948,22 @@ fn SettingsPanel(on_close: EventHandler<()>) -> Element {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::position_between;
+
+    #[test]
+    fn positions_stay_distinct_after_repeated_moves() {
+        let mut top = 1.0;
+        for _ in 0..5 {
+            let next = position_between(None, Some(top));
+            assert!(next < top);
+            top = next;
+        }
+        assert_eq!(position_between(Some(1.0), Some(1.5)), 1.25);
+        assert_eq!(position_between(Some(3.0), None), 4.0);
     }
 }

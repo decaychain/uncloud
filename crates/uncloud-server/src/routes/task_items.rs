@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
@@ -11,8 +12,8 @@ use serde::Deserialize;
 use crate::error::{AppError, Result};
 use crate::middleware::AuthUser;
 use crate::models::{
-    File, NthWeek, ProjectPermission, RecurrenceRule, Task, TaskComment, TaskProject, TaskStatus,
-    User,
+    File, NthWeek, ProjectPermission, RecurrenceRule, Task, TaskComment, TaskProject, TaskSection,
+    TaskStatus, User,
 };
 use crate::AppState;
 use uncloud_common::{
@@ -21,6 +22,8 @@ use uncloud_common::{
     TaskStatus as ApiTaskStatus, UpdateTaskCommentRequest, UpdateTaskRequest,
     UpdateTaskStatusRequest,
 };
+
+const MAX_INTERVAL_DAYS: u32 = 3650;
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -174,6 +177,7 @@ fn task_to_response(
     TaskResponse {
         id: task.id.to_hex(),
         project_id: task.project_id.to_hex(),
+        project_name: None,
         section_id: task.section_id.map(|id| id.to_hex()),
         parent_task_id: task.parent_task_id.map(|id| id.to_hex()),
         title: task.title.clone(),
@@ -182,7 +186,7 @@ fn task_to_response(
         status_note: task.status_note.clone(),
         priority: priority_to_api(&task.priority),
         assignee_id: task.assignee_id.map(|id| id.to_hex()),
-        assignee_username: None, // filled in by caller if needed
+        assignee_username: None,
         labels: task.labels.clone(),
         due_date: task.due_date.map(|d| d.format("%Y-%m-%d").to_string()),
         recurrence_rule: recurrence_to_api(&task.recurrence_rule),
@@ -218,69 +222,105 @@ fn comment_to_response(comment: &TaskComment, username: &str) -> TaskCommentResp
     }
 }
 
-/// Compute the next due date for a recurring task.
-fn compute_next_due_date(rule: &RecurrenceRule, current: NaiveDate) -> NaiveDate {
+fn validate_recurrence(rule: &uncloud_common::RecurrenceRule) -> Result<()> {
+    use uncloud_common::RecurrenceRule as Rule;
+    let valid = match rule {
+        Rule::Daily => true,
+        Rule::Weekly { days } => days.iter().all(|d| *d < 7),
+        Rule::Monthly { day_of_month } => (1..=31).contains(day_of_month),
+        Rule::MonthlyByWeekday { weekday, .. } => *weekday < 7,
+        // A leap year, so that 29 February is allowed.
+        Rule::Yearly { month, day } => {
+            NaiveDate::from_ymd_opt(2024, *month as u32, *day as u32).is_some()
+        }
+        Rule::Custom { interval_days } => (1..=MAX_INTERVAL_DAYS).contains(interval_days),
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(AppError::BadRequest("Invalid repeat rule".into()))
+    }
+}
+
+/// The date a repeating task moves to when it is completed on `today`. Dates
+/// that have already gone by are skipped, so that a task nobody ticked off for
+/// a while is not overdue again right away.
+fn next_due_date(rule: &RecurrenceRule, due: Option<NaiveDate>, today: NaiveDate) -> NaiveDate {
+    let mut next = following_occurrence(rule, due.unwrap_or(today));
+    while next <= today {
+        next = following_occurrence(rule, next);
+    }
+    next
+}
+
+/// Always later than `current`.
+fn following_occurrence(rule: &RecurrenceRule, current: NaiveDate) -> NaiveDate {
+    let days = |n: i64| current + chrono::Duration::days(n);
     match rule {
-        RecurrenceRule::Daily => current + chrono::Duration::days(1),
-        RecurrenceRule::Weekly { days } => {
-            if days.is_empty() {
-                return current + chrono::Duration::days(7);
-            }
-            let current_weekday = current.weekday().num_days_from_monday() as u8; // 0=Mon
-                                                                                  // Find next weekday strictly after current
-            let mut sorted = days.clone();
-            sorted.sort();
-            if let Some(&next_day) = sorted.iter().find(|&&d| d > current_weekday) {
-                current + chrono::Duration::days((next_day - current_weekday) as i64)
-            } else {
-                // Wrap to first day of next week
-                let first = sorted[0];
-                let days_until = (7 - current_weekday + first) as i64;
-                current + chrono::Duration::days(days_until)
-            }
+        RecurrenceRule::Daily => days(1),
+        RecurrenceRule::Weekly { days: weekdays } => {
+            let today = current.weekday().num_days_from_monday() as i64;
+            weekdays
+                .iter()
+                .filter(|d| **d < 7)
+                .map(|d| match *d as i64 - today {
+                    ahead if ahead > 0 => ahead,
+                    behind => behind + 7,
+                })
+                .min()
+                .map_or_else(|| days(7), days)
         }
         RecurrenceRule::Monthly { day_of_month } => {
-            let target_day = *day_of_month as u32;
-            let (mut year, mut month) = (current.year(), current.month());
-            // Move to next month
-            if month == 12 {
-                year += 1;
-                month = 1;
-            } else {
-                month += 1;
-            }
-            // Clamp to month length
-            let last_day = last_day_of_month(year, month);
-            let day = target_day.min(last_day);
-            NaiveDate::from_ymd_opt(year, month, day)
-                .unwrap_or(current + chrono::Duration::days(30))
+            let (year, month) = following_month(current);
+            clamped_date(year, month, *day_of_month as u32)
         }
         RecurrenceRule::MonthlyByWeekday { nth, weekday } => {
-            let (mut year, mut month) = (current.year(), current.month());
-            if month == 12 {
-                year += 1;
-                month = 1;
-            } else {
-                month += 1;
-            }
-            nth_weekday_of_month(year, month, nth, *weekday)
-                .unwrap_or(current + chrono::Duration::days(30))
+            let (year, month) = following_month(current);
+            nth_weekday_of_month(year, month, nth, *weekday).unwrap_or_else(|| days(30))
         }
         RecurrenceRule::Yearly { month, day } => {
-            let target = NaiveDate::from_ymd_opt(current.year(), *month as u32, *day as u32);
-            match target {
-                Some(d) if d > current => d,
-                _ => {
-                    // Next year
-                    NaiveDate::from_ymd_opt(current.year() + 1, *month as u32, *day as u32)
-                        .unwrap_or(current + chrono::Duration::days(365))
-                }
+            let month = (*month as u32).clamp(1, 12);
+            let this_year = clamped_date(current.year(), month, *day as u32);
+            if this_year > current {
+                this_year
+            } else {
+                clamped_date(current.year() + 1, month, *day as u32)
             }
         }
         RecurrenceRule::Custom { interval_days } => {
-            current + chrono::Duration::days(*interval_days as i64)
+            days((*interval_days).clamp(1, MAX_INTERVAL_DAYS) as i64)
         }
     }
+}
+
+fn following_month(date: NaiveDate) -> (i32, u32) {
+    match date.month() {
+        12 => (date.year() + 1, 1),
+        month => (date.year(), month + 1),
+    }
+}
+
+/// `month` has to be valid; a day past its end becomes the last one.
+fn clamped_date(year: i32, month: u32, day: u32) -> NaiveDate {
+    let day = day.clamp(1, last_day_of_month(year, month));
+    NaiveDate::from_ymd_opt(year, month, day).expect("day clamped to the month")
+}
+
+/// The caller's local date. Time zones are at most a day away from UTC, so
+/// anything else is a wrong clock.
+fn caller_today(today: Option<&str>) -> Result<NaiveDate> {
+    let utc = Utc::now().date_naive();
+    Ok(match today {
+        Some(date) => {
+            let date = parse_date(date)?;
+            if (date - utc).num_days().abs() <= 1 {
+                date
+            } else {
+                utc
+            }
+        }
+        None => utc,
+    })
 }
 
 fn last_day_of_month(year: i32, month: u32) -> u32 {
@@ -344,8 +384,7 @@ fn nth_weekday_of_month(year: i32, month: u32, nth: &NthWeek, weekday: u8) -> Op
 async fn count_subtasks_for(
     state: &AppState,
     parent_ids: &[ObjectId],
-) -> Result<std::collections::HashMap<ObjectId, (u32, u32)>> {
-    use std::collections::HashMap;
+) -> Result<HashMap<ObjectId, (u32, u32)>> {
     let mut result: HashMap<ObjectId, (u32, u32)> = HashMap::new();
     if parent_ids.is_empty() {
         return Ok(result);
@@ -375,8 +414,7 @@ async fn count_subtasks_for(
 async fn count_comments_for(
     state: &AppState,
     task_ids: &[ObjectId],
-) -> Result<std::collections::HashMap<ObjectId, u32>> {
-    use std::collections::HashMap;
+) -> Result<HashMap<ObjectId, u32>> {
     let mut result: HashMap<ObjectId, u32> = HashMap::new();
     if task_ids.is_empty() {
         return Ok(result);
@@ -394,21 +432,83 @@ async fn count_comments_for(
     Ok(result)
 }
 
-/// Look up a username by ObjectId (returns "unknown" on miss).
-async fn username_for(state: &AppState, user_id: ObjectId) -> String {
+async fn usernames_for(
+    state: &AppState,
+    user_ids: impl Iterator<Item = ObjectId>,
+) -> Result<HashMap<ObjectId, String>> {
+    let ids: Vec<ObjectId> = user_ids.collect::<HashSet<_>>().into_iter().collect();
+    let mut names = HashMap::new();
+    if ids.is_empty() {
+        return Ok(names);
+    }
     let coll = state.db.collection::<User>("users");
-    coll.find_one(doc! { "_id": user_id })
-        .await
-        .ok()
-        .flatten()
-        .map(|u| u.username)
-        .unwrap_or_else(|| "unknown".to_string())
+    let mut cursor = coll.find(doc! { "_id": { "$in": ids } }).await?;
+    while cursor.advance().await? {
+        let user: User = cursor.deserialize_current()?;
+        names.insert(user.id, user.username);
+    }
+    Ok(names)
 }
 
-/// Parse an optional NaiveDate from a "YYYY-MM-DD" string.
+/// Responses with subtask and comment counts and the assignee's name.
+async fn task_responses(state: &AppState, tasks: &[Task]) -> Result<Vec<TaskResponse>> {
+    let ids: Vec<ObjectId> = tasks.iter().map(|t| t.id).collect();
+    let subtasks = count_subtasks_for(state, &ids).await?;
+    let comments = count_comments_for(state, &ids).await?;
+    let names = usernames_for(state, tasks.iter().filter_map(|t| t.assignee_id)).await?;
+
+    Ok(tasks
+        .iter()
+        .map(|task| {
+            let (total, done) = subtasks.get(&task.id).copied().unwrap_or((0, 0));
+            let comment_count = comments.get(&task.id).copied().unwrap_or(0);
+            let mut response = task_to_response(task, total, done, comment_count);
+            response.assignee_username = task.assignee_id.map(|id| {
+                names
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| "unknown".to_string())
+            });
+            response
+        })
+        .collect())
+}
+
+async fn task_response(state: &AppState, task: &Task) -> Result<TaskResponse> {
+    let mut responses = task_responses(state, std::slice::from_ref(task)).await?;
+    Ok(responses.remove(0))
+}
+
+/// Parse a date from a "YYYY-MM-DD" string.
 fn parse_date(s: &str) -> Result<NaiveDate> {
     NaiveDate::parse_from_str(s, "%Y-%m-%d")
-        .map_err(|_| AppError::BadRequest("Invalid date format, expected YYYY-MM-DD".into()))
+        .ok()
+        .filter(|date| (1900..=9999).contains(&date.year()))
+        .ok_or_else(|| AppError::BadRequest("Invalid date format, expected YYYY-MM-DD".into()))
+}
+
+fn parse_assignee(project: &TaskProject, id: &str) -> Result<ObjectId> {
+    let id =
+        ObjectId::parse_str(id).map_err(|_| AppError::BadRequest("Invalid assignee_id".into()))?;
+    if project.owner_id == id || project.members.iter().any(|m| m.user_id == id) {
+        Ok(id)
+    } else {
+        Err(AppError::BadRequest(
+            "Tasks can only be assigned to members of the project".into(),
+        ))
+    }
+}
+
+async fn parse_section(state: &AppState, project_id: ObjectId, id: &str) -> Result<ObjectId> {
+    let id =
+        ObjectId::parse_str(id).map_err(|_| AppError::BadRequest("Invalid section_id".into()))?;
+    state
+        .db
+        .collection::<TaskSection>("task_sections")
+        .find_one(doc! { "_id": id, "project_id": project_id })
+        .await?
+        .map(|section| section.id)
+        .ok_or_else(|| AppError::BadRequest("The section is not part of this project".into()))
 }
 
 // ── Query params ────────────────────────────────────────────────────────────
@@ -471,20 +571,7 @@ pub async fn list_tasks(
         tasks.push(cursor.deserialize_current()?);
     }
 
-    let task_ids: Vec<ObjectId> = tasks.iter().map(|t| t.id).collect();
-    let subtask_counts = count_subtasks_for(&state, &task_ids).await?;
-    let comment_counts = count_comments_for(&state, &task_ids).await?;
-
-    let responses: Vec<TaskResponse> = tasks
-        .iter()
-        .map(|t| {
-            let (sc, sdc) = subtask_counts.get(&t.id).copied().unwrap_or((0, 0));
-            let cc = comment_counts.get(&t.id).copied().unwrap_or(0);
-            task_to_response(t, sc, sdc, cc)
-        })
-        .collect();
-
-    Ok(Json(responses))
+    Ok(Json(task_responses(&state, &tasks).await?))
 }
 
 /// `POST /projects/{id}/tasks`
@@ -496,7 +583,7 @@ pub async fn create_task(
 ) -> Result<(StatusCode, Json<TaskResponse>)> {
     let project_oid =
         ObjectId::parse_str(&project_id).map_err(|_| AppError::BadRequest("Invalid ID".into()))?;
-    let (_project, perm) = get_project_permission(&state, project_oid, user.id).await?;
+    let (project, perm) = get_project_permission(&state, project_oid, user.id).await?;
     require_editor(&perm)?;
 
     let title = body.title.trim().to_string();
@@ -504,29 +591,37 @@ pub async fn create_task(
         return Err(AppError::BadRequest("Task title cannot be empty".into()));
     }
 
-    let section_id = body
-        .section_id
-        .as_deref()
-        .map(|s| {
-            ObjectId::parse_str(s).map_err(|_| AppError::BadRequest("Invalid section_id".into()))
-        })
-        .transpose()?;
+    let section_id = match body.section_id.as_deref() {
+        Some(id) => Some(parse_section(&state, project_oid, id).await?),
+        None => None,
+    };
 
-    let parent_task_id = body
-        .parent_task_id
-        .as_deref()
-        .map(|s| {
-            ObjectId::parse_str(s)
-                .map_err(|_| AppError::BadRequest("Invalid parent_task_id".into()))
-        })
-        .transpose()?;
+    let parent_task_id = match body.parent_task_id.as_deref() {
+        Some(id) => {
+            let id = ObjectId::parse_str(id)
+                .map_err(|_| AppError::BadRequest("Invalid parent_task_id".into()))?;
+            let parent = state
+                .db
+                .collection::<Task>("tasks")
+                .find_one(doc! { "_id": id, "project_id": project_oid })
+                .await?
+                .ok_or_else(|| {
+                    AppError::BadRequest("The parent task is not part of this project".into())
+                })?;
+            if parent.parent_task_id.is_some() {
+                return Err(AppError::BadRequest(
+                    "Cannot create subtask of a subtask (max 1 level nesting)".into(),
+                ));
+            }
+            Some(id)
+        }
+        None => None,
+    };
 
     let assignee_id = body
         .assignee_id
         .as_deref()
-        .map(|s| {
-            ObjectId::parse_str(s).map_err(|_| AppError::BadRequest("Invalid assignee_id".into()))
-        })
+        .map(|id| parse_assignee(&project, id))
         .transpose()?;
 
     let status = body
@@ -543,6 +638,9 @@ pub async fn create_task(
 
     let due_date = body.due_date.as_deref().map(parse_date).transpose()?;
 
+    if let Some(rule) = &body.recurrence_rule {
+        validate_recurrence(rule)?;
+    }
     let recurrence_rule = recurrence_from_api(&body.recurrence_rule);
 
     // Auto-assign position if not provided
@@ -601,8 +699,8 @@ pub async fn create_task(
         .emit_task_changed(&state.db, task.project_id, Some(task.id))
         .await;
 
-    let resp = task_to_response(&task, 0, 0, 0);
-    Ok((StatusCode::CREATED, Json(resp)))
+    let response = task_response(&state, &task).await?;
+    Ok((StatusCode::CREATED, Json(response)))
 }
 
 /// `GET /tasks/{id}`
@@ -615,25 +713,7 @@ pub async fn get_task(
         ObjectId::parse_str(&id).map_err(|_| AppError::BadRequest("Invalid ID".into()))?;
     let (task, _project, _perm) = verify_task_access(&state, task_id, user.id).await?;
 
-    let (sc, sdc) = count_subtasks_for(&state, &[task.id])
-        .await?
-        .get(&task.id)
-        .copied()
-        .unwrap_or((0, 0));
-    let cc = count_comments_for(&state, &[task.id])
-        .await?
-        .get(&task.id)
-        .copied()
-        .unwrap_or(0);
-
-    let mut resp = task_to_response(&task, sc, sdc, cc);
-
-    // Fill in assignee username
-    if let Some(aid) = task.assignee_id {
-        resp.assignee_username = Some(username_for(&state, aid).await);
-    }
-
-    Ok(Json(resp))
+    Ok(Json(task_response(&state, &task).await?))
 }
 
 /// `PUT /tasks/{id}`
@@ -645,16 +725,19 @@ pub async fn update_task(
 ) -> Result<Json<TaskResponse>> {
     let task_id =
         ObjectId::parse_str(&id).map_err(|_| AppError::BadRequest("Invalid ID".into()))?;
-    let (task, _project, perm) = verify_task_access(&state, task_id, user.id).await?;
+    let (task, project, perm) = verify_task_access(&state, task_id, user.id).await?;
     require_editor(&perm)?;
 
     let mut update_doc = doc! {};
     let now = Utc::now();
 
     if let Some(ref section_id) = body.section_id {
-        let oid = ObjectId::parse_str(section_id)
-            .map_err(|_| AppError::BadRequest("Invalid section_id".into()))?;
-        update_doc.insert("section_id", oid);
+        if section_id.is_empty() {
+            update_doc.insert("section_id", bson::Bson::Null);
+        } else {
+            let oid = parse_section(&state, task.project_id, section_id).await?;
+            update_doc.insert("section_id", oid);
+        }
     }
     if let Some(ref title) = body.title {
         let trimmed = title.trim();
@@ -691,9 +774,7 @@ pub async fn update_task(
         if assignee_id.is_empty() {
             update_doc.insert("assignee_id", bson::Bson::Null);
         } else {
-            let oid = ObjectId::parse_str(assignee_id)
-                .map_err(|_| AppError::BadRequest("Invalid assignee_id".into()))?;
-            update_doc.insert("assignee_id", oid);
+            update_doc.insert("assignee_id", parse_assignee(&project, assignee_id)?);
         }
     }
     if let Some(ref labels) = body.labels {
@@ -711,7 +792,10 @@ pub async fn update_task(
             update_doc.insert("due_date", date.format("%Y-%m-%d").to_string());
         }
     }
-    if let Some(ref recurrence) = body.recurrence_rule {
+    if body.clear_recurrence {
+        update_doc.insert("recurrence_rule", bson::Bson::Null);
+    } else if let Some(ref recurrence) = body.recurrence_rule {
+        validate_recurrence(recurrence)?;
         update_doc.insert("recurrence_rule", bson::to_bson(recurrence).unwrap());
     }
     if let Some(pos) = body.position {
@@ -719,17 +803,34 @@ pub async fn update_task(
     }
 
     if update_doc.is_empty() {
-        // Nothing to update — return current
-        let resp = task_to_response(&task, 0, 0, 0);
-        return Ok(Json(resp));
+        return Ok(Json(task_response(&state, &task).await?));
     }
 
     update_doc.insert("updated_at", bson::DateTime::from_chrono(now));
 
+    // Compare the edited fields in the write itself. An unrelated change
+    // (e.g. priority) should not invalidate a pending text edit.
+    let mut filter = doc! { "_id": task_id };
+    for (field, expected) in [
+        ("title", body.expected_title),
+        ("description", body.expected_description),
+        ("status_note", body.expected_status_note),
+    ] {
+        if let Some(text) = expected {
+            if text.is_empty() && field != "title" {
+                filter.insert(field, doc! { "$in": ["", null] });
+            } else {
+                filter.insert(field, text);
+            }
+        }
+    }
     let task_coll = state.db.collection::<Task>("tasks");
-    task_coll
-        .update_one(doc! { "_id": task_id }, doc! { "$set": update_doc })
+    let result = task_coll
+        .update_one(filter, doc! { "$set": update_doc })
         .await?;
+    if result.matched_count == 0 {
+        return Err(AppError::Conflict("Task text changed before saving".into()));
+    }
 
     // Re-fetch
     let updated = task_coll
@@ -737,23 +838,18 @@ pub async fn update_task(
         .await?
         .ok_or(AppError::NotFound("Task".into()))?;
 
-    let (sc, sdc) = count_subtasks_for(&state, &[task_id])
-        .await?
-        .get(&task_id)
-        .copied()
-        .unwrap_or((0, 0));
-    let cc = count_comments_for(&state, &[task_id])
-        .await?
-        .get(&task_id)
-        .copied()
-        .unwrap_or(0);
-
     state
         .events
         .emit_task_changed(&state.db, updated.project_id, Some(task_id))
         .await;
 
-    Ok(Json(task_to_response(&updated, sc, sdc, cc)))
+    Ok(Json(task_response(&state, &updated).await?))
+}
+
+#[derive(Deserialize)]
+pub struct DeleteTaskQuery {
+    #[serde(default)]
+    done_only: bool,
 }
 
 /// `DELETE /tasks/{id}`
@@ -761,6 +857,7 @@ pub async fn delete_task(
     State(state): State<Arc<AppState>>,
     user: AuthUser,
     Path(id): Path<String>,
+    Query(query): Query<DeleteTaskQuery>,
 ) -> Result<StatusCode> {
     let task_id =
         ObjectId::parse_str(&id).map_err(|_| AppError::BadRequest("Invalid ID".into()))?;
@@ -777,6 +874,18 @@ pub async fn delete_task(
     while cursor.advance().await? {
         let sub: Task = cursor.deserialize_current()?;
         subtask_ids.push(sub.id);
+    }
+
+    // Clear may have been confirmed after another member reopened the task.
+    // Claim the parent atomically before deleting any comments or subtasks.
+    let mut filter = doc! { "_id": task_id };
+    if query.done_only {
+        filter.insert("status", bson::to_bson(&TaskStatus::Done).unwrap());
+    }
+    if task_coll.delete_one(filter).await?.deleted_count == 0 {
+        return Err(AppError::Conflict(
+            "Task changed or was removed before deletion".into(),
+        ));
     }
 
     // Delete comments on this task and its subtasks
@@ -796,9 +905,6 @@ pub async fn delete_task(
             .delete_many(doc! { "_id": { "$in": &bson_sub_ids } })
             .await?;
     }
-
-    // Delete the task itself
-    task_coll.delete_one(doc! { "_id": task_id }).await?;
 
     state
         .events
@@ -832,8 +938,7 @@ pub async fn update_task_status(
     // ever spawned.
     if new_status == TaskStatus::Done && task.recurrence_rule.is_some() {
         let rule = task.recurrence_rule.as_ref().unwrap();
-        let current_due = task.due_date.unwrap_or_else(|| now.date_naive());
-        let next_due = compute_next_due_date(rule, current_due);
+        let next_due = next_due_date(rule, task.due_date, caller_today(body.today.as_deref())?);
 
         let mut set_doc = doc! {
             "status": bson::to_bson(&TaskStatus::Todo).unwrap(),
@@ -898,23 +1003,12 @@ pub async fn update_task_status(
         .await?
         .ok_or(AppError::NotFound("Task".into()))?;
 
-    let (sc, sdc) = count_subtasks_for(&state, &[task_id])
-        .await?
-        .get(&task_id)
-        .copied()
-        .unwrap_or((0, 0));
-    let cc = count_comments_for(&state, &[task_id])
-        .await?
-        .get(&task_id)
-        .copied()
-        .unwrap_or(0);
-
     state
         .events
         .emit_task_changed(&state.db, updated.project_id, Some(task_id))
         .await;
 
-    Ok(Json(task_to_response(&updated, sc, sdc, cc)))
+    Ok(Json(task_response(&state, &updated).await?))
 }
 
 /// `DELETE /tasks/{id}/completion-history`
@@ -996,7 +1090,7 @@ pub async fn create_subtask(
 ) -> Result<(StatusCode, Json<TaskResponse>)> {
     let parent_id =
         ObjectId::parse_str(&id).map_err(|_| AppError::BadRequest("Invalid ID".into()))?;
-    let (parent, _project, perm) = verify_task_access(&state, parent_id, user.id).await?;
+    let (parent, project, perm) = verify_task_access(&state, parent_id, user.id).await?;
     require_editor(&perm)?;
 
     // Max 1 level of nesting
@@ -1014,10 +1108,11 @@ pub async fn create_subtask(
     let assignee_id = body
         .assignee_id
         .as_deref()
-        .map(|s| {
-            ObjectId::parse_str(s).map_err(|_| AppError::BadRequest("Invalid assignee_id".into()))
-        })
+        .map(|id| parse_assignee(&project, id))
         .transpose()?;
+    if let Some(rule) = &body.recurrence_rule {
+        validate_recurrence(rule)?;
+    }
 
     let status = body
         .status
@@ -1081,7 +1176,8 @@ pub async fn create_subtask(
         .emit_task_changed(&state.db, task.project_id, Some(task.id))
         .await;
 
-    Ok((StatusCode::CREATED, Json(task_to_response(&task, 0, 0, 0))))
+    let response = task_response(&state, &task).await?;
+    Ok((StatusCode::CREATED, Json(response)))
 }
 
 /// `POST /tasks/{id}/promote`
@@ -1119,7 +1215,7 @@ pub async fn promote_subtask(
         .emit_task_changed(&state.db, updated.project_id, Some(task_id))
         .await;
 
-    Ok(Json(task_to_response(&updated, 0, 0, 0)))
+    Ok(Json(task_response(&state, &updated).await?))
 }
 
 /// `POST /tasks/{id}/attachments`
@@ -1207,86 +1303,104 @@ pub async fn detach_file(
 
 // ── Schedule handlers ───────────────────────────────────────────────────────
 
-/// `GET /tasks/schedule`
-pub async fn get_schedule(
-    State(state): State<Arc<AppState>>,
-    user: AuthUser,
-) -> Result<Json<TaskScheduleResponse>> {
-    // Find all projects the user is a member of (or owns)
-    let project_coll = state.db.collection::<TaskProject>("task_projects");
-    let mut project_cursor = project_coll
+/// The projects the user takes part in, archived ones left out, with names.
+async fn active_projects(state: &AppState, user_id: ObjectId) -> Result<HashMap<ObjectId, String>> {
+    let mut cursor = state
+        .db
+        .collection::<TaskProject>("task_projects")
         .find(doc! {
-            "$or": [
-                { "owner_id": user.id },
-                { "members.user_id": user.id }
-            ]
+            "$or": [{ "owner_id": user_id }, { "members.user_id": user_id }],
+            "archived": { "$ne": true },
         })
         .await?;
-
-    let mut project_ids: Vec<bson::Bson> = Vec::new();
-    while project_cursor.advance().await? {
-        let p: TaskProject = project_cursor.deserialize_current()?;
-        project_ids.push(bson::Bson::ObjectId(p.id));
+    let mut projects = HashMap::new();
+    while cursor.advance().await? {
+        let project: TaskProject = cursor.deserialize_current()?;
+        projects.insert(project.id, project.name);
     }
+    Ok(projects)
+}
 
-    if project_ids.is_empty() {
-        return Ok(Json(TaskScheduleResponse {
-            overdue: Vec::new(),
-            today: Vec::new(),
-            tomorrow: Vec::new(),
-            next_7_days: Vec::new(),
-            later: Vec::new(),
-        }));
-    }
+/// Open tasks matching `filter` in all of the user's projects, by due date.
+async fn open_tasks_across_projects(
+    state: &AppState,
+    user_id: ObjectId,
+    mut filter: bson::Document,
+) -> Result<Vec<(Option<NaiveDate>, TaskResponse)>> {
+    let projects = active_projects(state, user_id).await?;
+    let project_ids: Vec<ObjectId> = projects.keys().copied().collect();
+    filter.insert("project_id", doc! { "$in": project_ids });
+    filter.insert("status", doc! { "$nin": ["done", "cancelled"] });
 
-    let task_coll = state.db.collection::<Task>("tasks");
-    let mut cursor = task_coll
-        .find(doc! {
-            "project_id": { "$in": &project_ids },
-            "due_date": { "$ne": bson::Bson::Null },
-            "status": { "$nin": ["done", "cancelled"] },
-        })
+    let mut cursor = state
+        .db
+        .collection::<Task>("tasks")
+        .find(filter)
+        .sort(doc! { "due_date": 1, "position": 1, "_id": 1 })
         .await?;
-
     let mut tasks: Vec<Task> = Vec::new();
     while cursor.advance().await? {
         tasks.push(cursor.deserialize_current()?);
     }
 
-    let today = Utc::now().date_naive();
+    let responses = task_responses(state, &tasks).await?;
+    Ok(tasks
+        .iter()
+        .zip(responses)
+        .map(|(task, mut response)| {
+            response.project_name = projects.get(&task.project_id).cloned();
+            (task.due_date, response)
+        })
+        .collect())
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ScheduleQuery {
+    /// The caller's local date (`YYYY-MM-DD`); UTC decides without it.
+    pub today: Option<String>,
+}
+
+/// `GET /tasks/schedule`
+pub async fn get_schedule(
+    State(state): State<Arc<AppState>>,
+    user: AuthUser,
+    Query(query): Query<ScheduleQuery>,
+) -> Result<Json<TaskScheduleResponse>> {
+    let today = caller_today(query.today.as_deref())?;
     let tomorrow = today + chrono::Duration::days(1);
     let week_end = today + chrono::Duration::days(7);
 
-    let mut overdue = Vec::new();
-    let mut today_tasks = Vec::new();
-    let mut tomorrow_tasks = Vec::new();
-    let mut next_7 = Vec::new();
-    let mut later = Vec::new();
+    let tasks = open_tasks_across_projects(
+        &state,
+        user.id,
+        doc! { "due_date": { "$ne": bson::Bson::Null } },
+    )
+    .await?;
 
-    for task in &tasks {
-        if let Some(due) = task.due_date {
-            let resp = task_to_response(task, 0, 0, 0);
-            if due < today {
-                overdue.push(resp);
-            } else if due == today {
-                today_tasks.push(resp);
-            } else if due == tomorrow {
-                tomorrow_tasks.push(resp);
-            } else if due <= week_end {
-                next_7.push(resp);
-            } else {
-                later.push(resp);
-            }
-        }
+    let mut schedule = TaskScheduleResponse {
+        overdue: Vec::new(),
+        today: Vec::new(),
+        tomorrow: Vec::new(),
+        next_7_days: Vec::new(),
+        later: Vec::new(),
+    };
+    for (due, task) in tasks {
+        let Some(due) = due else { continue };
+        let group = if due < today {
+            &mut schedule.overdue
+        } else if due == today {
+            &mut schedule.today
+        } else if due == tomorrow {
+            &mut schedule.tomorrow
+        } else if due <= week_end {
+            &mut schedule.next_7_days
+        } else {
+            &mut schedule.later
+        };
+        group.push(task);
     }
 
-    Ok(Json(TaskScheduleResponse {
-        overdue,
-        today: today_tasks,
-        tomorrow: tomorrow_tasks,
-        next_7_days: next_7,
-        later,
-    }))
+    Ok(Json(schedule))
 }
 
 /// `GET /tasks/assigned-to-me`
@@ -1294,31 +1408,9 @@ pub async fn get_assigned_to_me(
     State(state): State<Arc<AppState>>,
     user: AuthUser,
 ) -> Result<Json<Vec<TaskResponse>>> {
-    let task_coll = state.db.collection::<Task>("tasks");
-    let mut cursor = task_coll
-        .find(doc! {
-            "assignee_id": user.id,
-            "status": { "$nin": ["done", "cancelled"] },
-        })
-        .await?;
-
-    let mut tasks: Vec<Task> = Vec::new();
-    while cursor.advance().await? {
-        tasks.push(cursor.deserialize_current()?);
-    }
-
-    // Verify user is still a member of each task's project (filter out stale)
-    let mut responses: Vec<TaskResponse> = Vec::new();
-    for task in &tasks {
-        if get_project_permission(&state, task.project_id, user.id)
-            .await
-            .is_ok()
-        {
-            responses.push(task_to_response(task, 0, 0, 0));
-        }
-    }
-
-    Ok(Json(responses))
+    let tasks =
+        open_tasks_across_projects(&state, user.id, doc! { "assignee_id": user.id }).await?;
+    Ok(Json(tasks.into_iter().map(|(_, task)| task).collect()))
 }
 
 // ── Comment handlers ────────────────────────────────────────────────────────
@@ -1347,28 +1439,7 @@ pub async fn list_comments(
         comments.push(cursor.deserialize_current()?);
     }
 
-    // Batch-fetch usernames
-    let author_ids: Vec<ObjectId> = comments
-        .iter()
-        .map(|c| c.author_id)
-        .collect::<std::collections::HashSet<_>>()
-        .into_iter()
-        .collect();
-
-    let mut usernames: std::collections::HashMap<ObjectId, String> =
-        std::collections::HashMap::new();
-    if !author_ids.is_empty() {
-        let bson_ids: Vec<bson::Bson> = author_ids
-            .iter()
-            .map(|id| bson::Bson::ObjectId(*id))
-            .collect();
-        let user_coll = state.db.collection::<User>("users");
-        let mut user_cursor = user_coll.find(doc! { "_id": { "$in": &bson_ids } }).await?;
-        while user_cursor.advance().await? {
-            let u: User = user_cursor.deserialize_current()?;
-            usernames.insert(u.id, u.username);
-        }
-    }
+    let usernames = usernames_for(&state, comments.iter().map(|c| c.author_id)).await?;
 
     let responses: Vec<TaskCommentResponse> = comments
         .iter()
@@ -1415,6 +1486,11 @@ pub async fn create_comment(
     let coll = state.db.collection::<TaskComment>("task_comments");
     coll.insert_one(&comment).await?;
 
+    state
+        .events
+        .emit_task_changed(&state.db, task.project_id, Some(task_id))
+        .await;
+
     let resp = comment_to_response(&comment, &user.username);
     Ok((StatusCode::CREATED, Json(resp)))
 }
@@ -1458,6 +1534,11 @@ pub async fn update_comment(
         .await?
         .ok_or(AppError::NotFound("Comment".into()))?;
 
+    state
+        .events
+        .emit_task_changed(&state.db, comment.project_id, Some(comment.task_id))
+        .await;
+
     Ok(Json(comment_to_response(&updated, &user.username)))
 }
 
@@ -1489,5 +1570,119 @@ pub async fn delete_comment(
 
     coll.delete_one(doc! { "_id": comment_id }).await?;
 
+    state
+        .events
+        .emit_task_changed(&state.db, comment.project_id, Some(comment.task_id))
+        .await;
+
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn date(s: &str) -> NaiveDate {
+        parse_date(s).unwrap()
+    }
+
+    fn next(rule: RecurrenceRule, due: &str, today: &str) -> String {
+        next_due_date(&rule, Some(date(due)), date(today)).to_string()
+    }
+
+    #[test]
+    fn repeating_tasks_move_one_step_when_completed_in_time() {
+        let day = "2026-12-24"; // a Thursday
+        assert_eq!(next(RecurrenceRule::Daily, day, day), "2026-12-25");
+        assert_eq!(
+            next(RecurrenceRule::Weekly { days: vec![0, 3] }, day, day),
+            "2026-12-28"
+        );
+        assert_eq!(
+            next(RecurrenceRule::Weekly { days: vec![] }, day, day),
+            "2026-12-31"
+        );
+        assert_eq!(
+            next(RecurrenceRule::Custom { interval_days: 10 }, day, day),
+            "2027-01-03"
+        );
+        // Completed before it was due.
+        assert_eq!(
+            next(RecurrenceRule::Weekly { days: vec![0] }, "2026-12-28", day),
+            "2027-01-04"
+        );
+    }
+
+    #[test]
+    fn overdue_repeating_tasks_skip_the_dates_that_went_by() {
+        let today = "2026-12-24";
+        assert_eq!(
+            next(RecurrenceRule::Daily, "2026-12-01", today),
+            "2026-12-25"
+        );
+        assert_eq!(
+            next(
+                RecurrenceRule::Weekly { days: vec![3] },
+                "2026-12-10",
+                today
+            ),
+            "2026-12-31"
+        );
+        assert_eq!(
+            next(
+                RecurrenceRule::Custom { interval_days: 7 },
+                "2026-12-14",
+                today
+            ),
+            "2026-12-28"
+        );
+        assert_eq!(
+            next(
+                RecurrenceRule::Monthly { day_of_month: 1 },
+                "2026-09-01",
+                today
+            ),
+            "2027-01-01"
+        );
+    }
+
+    #[test]
+    fn days_missing_from_a_month_become_its_last_day() {
+        let monthly = RecurrenceRule::Monthly { day_of_month: 31 };
+        assert_eq!(
+            next(monthly.clone(), "2027-01-31", "2027-01-31"),
+            "2027-02-28"
+        );
+        assert_eq!(next(monthly, "2027-02-28", "2027-02-28"), "2027-03-31");
+
+        let leap_day = RecurrenceRule::Yearly { month: 2, day: 29 };
+        assert_eq!(
+            next(leap_day.clone(), "2026-12-24", "2026-12-24"),
+            "2027-02-28"
+        );
+        assert_eq!(next(leap_day, "2027-02-28", "2027-02-28"), "2028-02-29");
+    }
+
+    #[test]
+    fn stored_rules_with_bad_values_still_move_forward() {
+        let day = "2026-12-24";
+        for rule in [
+            RecurrenceRule::Weekly { days: vec![200] },
+            RecurrenceRule::Monthly { day_of_month: 0 },
+            RecurrenceRule::MonthlyByWeekday {
+                nth: NthWeek::First,
+                weekday: 99,
+            },
+            RecurrenceRule::Yearly { month: 0, day: 0 },
+            RecurrenceRule::Custom { interval_days: 0 },
+            RecurrenceRule::Custom {
+                interval_days: u32::MAX,
+            },
+        ] {
+            assert!(
+                next_due_date(&rule, None, date(day)) > date(day),
+                "{rule:?}"
+            );
+        }
+    }
 }

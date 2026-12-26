@@ -31,7 +31,7 @@ pub async fn list_credentials() -> Result<Vec<S3CredentialResponse>, String> {
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err("Failed to list S3 credentials".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -51,7 +51,7 @@ pub async fn create_credential(label: &str) -> Result<CreateS3CredentialResponse
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err("Failed to create S3 credential".to_string())
+        Err(api::error_text(response).await)
     }
 }
 
@@ -64,6 +64,6 @@ pub async fn delete_credential(id: &str) -> Result<(), String> {
     if response.ok() || response.status() == 204 {
         Ok(())
     } else {
-        Err("Failed to delete S3 credential".to_string())
+        Err(api::error_text(response).await)
     }
 }

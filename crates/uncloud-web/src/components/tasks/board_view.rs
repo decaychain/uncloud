@@ -1,17 +1,16 @@
 use dioxus::prelude::*;
 use std::collections::HashSet;
 use uncloud_common::{
-    CreateTaskRequest, ServerEvent, TaskLabelResponse, TaskProjectResponse, TaskResponse,
-    TaskStatus, UpdateTaskStatusRequest,
+    CreateTaskRequest, TaskLabelResponse, TaskResponse, TaskStatus, UpdateTaskStatusRequest,
 };
 
 use crate::hooks::use_drag_cleanup::use_drag_cleanup;
-use crate::hooks::use_events::use_events;
 use crate::hooks::use_tasks;
 
 use super::board_card::BoardCard;
-use super::task_detail::TaskDetail;
-use super::{task_matches_label_filter, LabelFilterBar};
+use super::{add_new_task, task_matches_label_filter, with_task_at, ErrorBanner, LabelFilterBar};
+use super::{OpenTask, ProjectLoad};
+use crate::components::confirm_dialog::ConfirmDialog;
 
 /// Column definition for the Kanban board.
 struct Column {
@@ -120,19 +119,29 @@ fn card_drop_at(
 }
 
 #[component]
-pub fn BoardView(project_id: String, available_labels: Signal<Vec<TaskLabelResponse>>) -> Element {
-    let mut project: Signal<Option<TaskProjectResponse>> = use_signal(|| None);
+pub fn BoardView(
+    project_id: String,
+    available_labels: Signal<Vec<TaskLabelResponse>>,
+    can_edit: bool,
+    open_task: Signal<Option<OpenTask>>,
+    changes: Signal<Option<super::PanelChange>>,
+    load: ProjectLoad,
+) -> Element {
+    let mut open_task = open_task;
     let mut tasks: Signal<Vec<TaskResponse>> = use_signal(Vec::new);
-    let mut loading = use_signal(|| true);
-    let mut error: Signal<Option<String>> = use_signal(|| None);
 
-    // Which column is showing the quick-add input
-    let mut adding_to: Signal<Option<TaskStatus>> = use_signal(|| None);
-    let mut add_title = use_signal(String::new);
+    let (draft, mut action_error) = super::use_project_state(&project_id, || {
+        (
+            super::QuickAdd::<Option<TaskStatus>>::default(),
+            Signal::new(None),
+        )
+    });
+    let mut adding_to = draft.target;
+    let mut add_title = draft.text;
+    let mut creating = draft.pending;
 
-    // Task detail slide-over
-    let mut detail_task_id: Signal<Option<String>> = use_signal(|| None);
-    let mut detail_refresh: Signal<u32> = use_signal(|| 0);
+    // Done tasks waiting for the user to confirm their removal.
+    let mut clear_target: Signal<Option<Vec<String>>> = use_signal(|| None);
 
     // Drag state
     let mut drag_task_id: Signal<Option<String>> = use_signal(|| None);
@@ -154,72 +163,18 @@ pub fn BoardView(project_id: String, available_labels: Signal<Vec<TaskLabelRespo
     });
 
     // Label filter (OR semantics — empty = no filter)
-    let label_filter: Signal<HashSet<String>> = use_signal(HashSet::new);
+    let mut label_filter: Signal<HashSet<String>> = use_signal(HashSet::new);
 
     // Store project_id in a signal so closures can read it without moving a String,
     // and so the fetch effect re-runs when the route prop changes.
     let mut pid_sig = use_signal(|| project_id.clone());
     if *pid_sig.peek() != project_id {
         pid_sig.set(project_id.clone());
+        // Labels belong to a project; another one's would hide everything here.
+        label_filter.set(HashSet::new());
     }
 
-    // Live updates: refetch tasks when a TaskChanged event for the current
-    // project arrives (covers both same-tab actions on shared docs and
-    // changes from other devices). Bumps detail_refresh too when the open
-    // task is the one that changed, so the slide-over re-fetches.
-    use_events(move |evt| {
-        if let ServerEvent::TaskChanged {
-            project_id: ev_pid,
-            task_id,
-        } = evt
-        {
-            if ev_pid == *pid_sig.peek() {
-                let pid = ev_pid.clone();
-                spawn(async move {
-                    if let Ok(t) = use_tasks::list_tasks(&pid, None, None).await {
-                        tasks.set(t);
-                    }
-                });
-                if let Some(tid) = task_id {
-                    if detail_task_id.peek().as_ref() == Some(&tid) {
-                        let next = detail_refresh.peek().wrapping_add(1);
-                        detail_refresh.set(next);
-                    }
-                }
-            }
-        }
-    });
-
-    // Initial fetch (re-runs when pid_sig changes, i.e. user navigated to a different project)
-    use_effect(move || {
-        let pid = pid_sig.read().clone();
-        spawn(async move {
-            loading.set(true);
-            error.set(None);
-
-            let (proj_res, tasks_res) = futures::join!(
-                use_tasks::get_project(&pid),
-                use_tasks::list_tasks(&pid, None, None),
-            );
-
-            match proj_res {
-                Ok(p) => project.set(Some(p)),
-                Err(e) => error.set(Some(e)),
-            }
-            match tasks_res {
-                Ok(t) => tasks.set(t),
-                Err(e) => {
-                    if error.peek().is_none() {
-                        error.set(Some(e));
-                    }
-                }
-            }
-
-            loading.set(false);
-        });
-    });
-
-    if *loading.read() {
+    if super::use_project_tasks(load, changes, pid_sig, tasks, None) {
         return rsx! {
             div { class: "flex items-center justify-center h-64",
                 span { class: "loading loading-spinner loading-lg" }
@@ -227,12 +182,9 @@ pub fn BoardView(project_id: String, available_labels: Signal<Vec<TaskLabelRespo
         };
     }
 
-    if let Some(err) = error.read().as_ref() {
-        return rsx! {
-            div { class: "alert alert-error",
-                span { "{err}" }
-            }
-        };
+    // The page shows the message, together with its own failures.
+    if load.error.read().is_some() {
+        return rsx! {};
     }
 
     let container_class = if drag_task_id.read().is_some() {
@@ -244,6 +196,8 @@ pub fn BoardView(project_id: String, available_labels: Signal<Vec<TaskLabelRespo
     };
 
     rsx! {
+        ErrorBanner { error: action_error }
+
         // Label filter strip
         LabelFilterBar {
             available_labels: available_labels.read().clone(),
@@ -265,71 +219,40 @@ pub fn BoardView(project_id: String, available_labels: Signal<Vec<TaskLabelRespo
                 let Some(new_status) = target else { return };
                 let pid = pid_sig.peek().clone();
 
-                let current_status = tasks
-                    .peek()
-                    .iter()
-                    .find(|t| t.id == tid)
-                    .map(|t| t.status.clone());
-
-                if current_status.as_ref() == Some(&new_status) {
-                    // Within-lane reorder. Build the new project-wide task
-                    // ordering by moving `tid` to `target_idx` within the
-                    // lane (excluding the dragged card from the recipient's
-                    // index), then ship the full ordered ID list — the
-                    // server assigns positions from the array order.
-                    let Some(idx) = target_idx else { return };
-                    let original_status = new_status.clone();
-                    let mut all = tasks.peek().clone();
-                    let Some(from_global) =
-                        all.iter().position(|t| t.id == tid)
-                    else { return };
-                    let dragged = all.remove(from_global);
-                    let lane_indices: Vec<usize> = all
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, t)| t.status == original_status)
-                        .map(|(i, _)| i)
-                        .collect();
-                    // `idx` is the lane-local insertion index. Translate to
-                    // a global index by mapping through `lane_indices`.
-                    let to_global = if idx >= lane_indices.len() {
-                        lane_indices
-                            .last()
-                            .copied()
-                            .map(|n| n + 1)
-                            .unwrap_or(all.len())
-                    } else {
-                        lane_indices[idx]
+                let filter = label_filter.peek().clone();
+                let mut status_changed = false;
+                let reordered = {
+                    let current = tasks.peek();
+                    let (Some(index), Some(task)) = (target_idx, current.iter().find(|t| t.id == tid))
+                    else {
+                        return;
                     };
-                    all.insert(to_global, dragged);
-                    let new_ids: Vec<String> =
-                        all.iter().map(|t| t.id.clone()).collect();
-                    tasks.set(all);
-                    spawn(async move {
-                        let refs: Vec<&str> =
-                            new_ids.iter().map(|s| s.as_str()).collect();
-                        if use_tasks::reorder_tasks(&pid, &refs).await.is_err() {
-                            // Refetch to recover the canonical ordering.
-                            if let Ok(t) = use_tasks::list_tasks(&pid, None, None).await {
-                                tasks.set(t);
-                            }
-                        }
-                    });
+                    status_changed |= task.status != new_status;
+                    let mut moved = task.clone();
+                    moved.status = new_status.clone();
+                    with_task_at(&current, moved, index, |t| {
+                        t.status == new_status && task_matches_label_filter(&t.labels, &filter)
+                    })
+                };
+                let ids: Vec<String> = reordered.iter().map(|t| t.id.clone()).collect();
+                if !status_changed && tasks.peek().iter().map(|t| &t.id).eq(ids.iter()) {
                     return;
                 }
-
+                load.edited();
+                tasks.set(reordered);
                 spawn(async move {
-                    let req = UpdateTaskStatusRequest {
-                        status: new_status,
-                        status_note: None,
-                    };
-                    if let Ok(updated) = use_tasks::update_task_status(&tid, &req).await {
-                        let mut tw = tasks.write();
-                        if let Some(t) = tw.iter_mut().find(|t| t.id == updated.id) {
-                            *t = updated;
-                        }
-                        let next = detail_refresh.peek().wrapping_add(1);
-                        detail_refresh.set(next);
+                    let mut result = Ok(());
+                    if status_changed {
+                        let req = UpdateTaskStatusRequest::new(new_status);
+                        result = use_tasks::update_task_status(&tid, &req).await.map(|_| ());
+                    }
+                    if result.is_ok() {
+                        let refs: Vec<&str> = ids.iter().map(|s| s.as_str()).collect();
+                        result = use_tasks::reorder_tasks(&pid, &refs).await;
+                    }
+                    action_error.set(result.err());
+                    if pid == *pid_sig.peek() {
+                        load.written();
                     }
                 });
             },
@@ -339,7 +262,13 @@ pub fn BoardView(project_id: String, available_labels: Signal<Vec<TaskLabelRespo
             onpointermove: move |e: Event<PointerData>| {
                 let Some(tid) = drag_task_id.peek().clone() else { return };
                 let p = e.client_coordinates();
-                let snap = tasks.peek().clone();
+                let filter = label_filter.peek().clone();
+                let snap: Vec<TaskResponse> = tasks
+                    .peek()
+                    .iter()
+                    .filter(|t| task_matches_label_filter(&t.labels, &filter))
+                    .cloned()
+                    .collect();
                 if let Some((status, idx)) = card_drop_at(p.x, p.y, &tid, &snap) {
                     if drop_column.peek().as_ref() != Some(&status) {
                         drop_column.set(Some(status));
@@ -421,34 +350,31 @@ pub fn BoardView(project_id: String, available_labels: Signal<Vec<TaskLabelRespo
                                 }
                                 div { class: "flex items-center gap-1",
                                     // Clear completed (Done/Cancelled columns only)
-                                    if col_status == TaskStatus::Done && count > 0 {
+                                    if can_edit && col_status == TaskStatus::Done && count > 0 {
                                         {
                                             let done_task_ids: Vec<String> = col_tasks.iter().map(|t| t.id.clone()).collect();
                                             rsx! {
                                                 button {
                                                     class: "btn btn-ghost btn-xs text-error/60 hover:text-error",
-                                                    title: "Clear all done tasks",
-                                                    onclick: move |_| {
-                                                        let ids = done_task_ids.clone();
-                                                        spawn(async move {
-                                                            for id in &ids {
-                                                                let _ = use_tasks::delete_task(id).await;
-                                                            }
-                                                            tasks.write().retain(|t| !ids.contains(&t.id));
-                                                        });
-                                                    },
+                                                    title: "Delete the tasks in this column",
+                                                    onclick: move |_| clear_target.set(Some(done_task_ids.clone())),
                                                     "Clear"
                                                 }
                                             }
                                         }
                                     }
-                                    button {
-                                        class: "btn btn-ghost btn-xs btn-circle",
-                                        onclick: move |_| {
-                                            adding_to.set(Some(col_status_add.clone()));
-                                            add_title.set(String::new());
-                                        },
-                                        "+"
+                                    if can_edit {
+                                        button {
+                                            class: "btn btn-ghost btn-xs btn-circle",
+                                            title: "Add a task",
+                                            disabled: creating(),
+                                            onclick: move |_| {
+                                                if *creating.peek() { return; }
+                                                adding_to.set(Some(col_status_add.clone()));
+                                                add_title.set(String::new());
+                                            },
+                                            "+"
+                                        }
                                     }
                                 }
                             }
@@ -465,10 +391,12 @@ pub fn BoardView(project_id: String, available_labels: Signal<Vec<TaskLabelRespo
                                                     r#type: "text",
                                                     placeholder: "Task title...",
                                                     autofocus: true,
+                                                    readonly: !can_edit || creating(),
                                                     value: "{add_title}",
                                                     oninput: move |e| add_title.set(e.value()),
                                                     onkeydown: move |e: KeyboardEvent| {
-                                                        if e.key() == Key::Enter {
+                                                        if *creating.peek() { return; }
+                                                        if can_edit && e.key() == Key::Enter && !e.is_auto_repeating() {
                                                             let title = add_title.peek().trim().to_string();
                                                             if title.is_empty() {
                                                                 adding_to.set(None);
@@ -476,6 +404,7 @@ pub fn BoardView(project_id: String, available_labels: Signal<Vec<TaskLabelRespo
                                                             }
                                                             let pid = pid_sig.peek().clone();
                                                             let status = col_status_s.clone();
+                                                            creating.set(true);
                                                             spawn(async move {
                                                                 let req = CreateTaskRequest {
                                                                     title,
@@ -490,11 +419,20 @@ pub fn BoardView(project_id: String, available_labels: Signal<Vec<TaskLabelRespo
                                                                     recurrence_rule: None,
                                                                     position: None,
                                                                 };
-                                                                if let Ok(task) = use_tasks::create_task(&pid, &req).await {
-                                                                    tasks.write().push(task);
+                                                                let result = use_tasks::create_task(&pid, &req).await;
+                                                                creating.set(false);
+                                                                match result {
+                                                                    Ok(task) => {
+                                                                        if pid == *pid_sig.peek() {
+                                                                            load.edited();
+                                                                            add_new_task(&mut tasks.write(), task);
+                                                                        }
+                                                                        action_error.set(None);
+                                                                        adding_to.set(None);
+                                                                        add_title.set(String::new());
+                                                                    }
+                                                                    Err(e) => action_error.set(Some(e)),
                                                                 }
-                                                                adding_to.set(None);
-                                                                add_title.set(String::new());
                                                             });
                                                         } else if e.key() == Key::Escape {
                                                             adding_to.set(None);
@@ -533,8 +471,12 @@ pub fn BoardView(project_id: String, available_labels: Signal<Vec<TaskLabelRespo
                                                 task: task.clone(),
                                                 available_labels: available_labels.read().clone(),
                                                 dragging: is_dragging_card,
+                                                draggable: can_edit,
                                                 on_click: move |_: String| {
-                                                    detail_task_id.set(Some(task_id_click.clone()));
+                                                    open_task.set(Some(OpenTask {
+                                                        project_id: pid_sig.peek().clone(),
+                                                        task_id: task_id_click.clone(),
+                                                    }));
                                                 },
                                                 on_drag_start: move |_: String| {
                                                     drag_task_id.set(Some(task_id_drag.clone()));
@@ -562,25 +504,22 @@ pub fn BoardView(project_id: String, available_labels: Signal<Vec<TaskLabelRespo
             }
         }
 
-        // Task detail slide-over
-        if let Some(tid) = detail_task_id.read().clone() {
-            TaskDetail {
-                task_id: tid,
-                refresh_key: *detail_refresh.read(),
-                available_labels,
-                on_close: move |_| { detail_task_id.set(None); },
-                on_updated: move |_| {
+        if let Some(ids) = clear_target() {
+            ConfirmDialog {
+                title: "Delete done tasks?",
+                text: format!("{} with all subtasks and comments will be deleted. This cannot be undone.", super::count_tasks(ids.len())),
+                confirm: "Delete",
+                on_confirm: move |_| {
+                    let ids = ids.clone();
                     let pid = pid_sig.peek().clone();
                     spawn(async move {
-                        if let Ok(t) = use_tasks::list_tasks(&pid, None, None).await {
-                            tasks.set(t);
+                        action_error.set(use_tasks::delete_done_tasks(&ids).await.err());
+                        if pid == *pid_sig.peek() {
+                            load.written();
                         }
                     });
                 },
-                on_deleted: move |id: String| {
-                    tasks.write().retain(|t| t.id != id);
-                    detail_task_id.set(None);
-                },
+                on_close: move |_| clear_target.set(None),
             }
         }
     }

@@ -68,6 +68,10 @@ pub enum ServerEvent {
     SyncEventAppended {
         event: SyncEventResponse,
     },
+    ShoppingChanged {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        list_id: Option<String>,
+    },
     TaskChanged {
         project_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]

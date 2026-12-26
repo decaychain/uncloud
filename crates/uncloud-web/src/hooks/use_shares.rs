@@ -5,16 +5,8 @@ use uncloud_common::{
 
 use super::api;
 
-/// Address a visitor opens. The desktop and Android shells run on their own
-/// `tauri://` origin, so there the link has to use the configured server.
 pub fn share_link(token: &str) -> String {
-    let base = match api::api_base() {
-        base if base.is_empty() => web_sys::window()
-            .and_then(|w| w.location().origin().ok())
-            .unwrap_or_default(),
-        base => base,
-    };
-    format!("{}/share/{}", base.trim_end_matches('/'), token)
+    api::page_url(&format!("/share/{token}"))
 }
 
 fn public_share_error(status: u16) -> String {
