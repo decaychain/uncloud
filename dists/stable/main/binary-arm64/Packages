@@ -1,16 +1,16 @@
 Package: uncloud
-Version: 0.3.2
+Version: 0.4.0
 Architecture: arm64
-Installed-Size: 30216
+Installed-Size: 30348
 Maintainer: lunarstream
 Depends: libwebkit2gtk-4.1-0, libgtk-3-0, libayatana-appindicator3-1, libayatana-appindicator3-1, libwebkit2gtk-4.1-0, libgtk-3-0
 Priority: optional
 Section: utils
-Filename: pool/main/u/uncloud/uncloud_0.3.2_arm64.deb
-Size: 8552928
-SHA256: 88eed7bcd552db8bc6c7d1b5a3eee0de65ffae74d6d37eef5ce37d645a96092a
-SHA1: 18543e2a06c5432ebc5f31d203b15d858e2b1eef
-MD5sum: ea5d7453998594f8ea7836c5d5240e45
+Filename: pool/main/u/uncloud/uncloud_0.4.0_arm64.deb
+Size: 8732436
+SHA256: 27d65d234d28b355ee16528078c85bcb196c03642142994ba12ccfb5f98adbd7
+SHA1: 9d0bfd38fdcfc5da329857b00818615d444d40f8
+MD5sum: e28438a4d245a3d5125b95f297c55624
 Description: Self-hosted personal cloud storage
  Uncloud is a self-hosted personal cloud storage system for files, photos, and music with file sync, sharing, and in-browser playback.
 

@@ -5,35 +5,35 @@ Origin: Uncloud
 Label: Uncloud
 Suite: stable
 Codename: stable
-Date: Wed, 23 Dec 2026 17:37:58 UTC
+Date: Sun, 27 Dec 2026 19:54:10 UTC
 Architectures: amd64 arm64
 Components: main
 Description: Uncloud desktop client APT repository
 MD5Sum:
- 24d4d42c35550f8c657ee48f1ef600b1 675 main/binary-amd64/Packages
- 1d855a54887b01336f522476ce6e53ed 433 main/binary-amd64/Packages.gz
+ d8c51c0a1b1ec9ecdb9977c01768634f 675 main/binary-amd64/Packages
+ 66d82ccb6d08a893e8d436360a3da097 433 main/binary-amd64/Packages.gz
  f2360ea87957a62989aa21d32d941a79 134 main/binary-amd64/Release
- ad9e39be39100831943ab5ae9be17afe 675 main/binary-arm64/Packages
- abfb44a4281a7cd3f41e0fe9343c4911 430 main/binary-arm64/Packages.gz
+ 21fe2d7fa85fcbd8399989de82b2b84b 675 main/binary-arm64/Packages
+ f44bf89c3182c969d6a9299773a6c47d 434 main/binary-arm64/Packages.gz
  031577c59dd1ce9fdb3fb30699f9dcf0 134 main/binary-arm64/Release
 SHA1:
- 83a1b9822b98b1f4fce337b6b8cea48d58701072 675 main/binary-amd64/Packages
- 34dc2a46cfa6279feea797d05b354670426529e4 433 main/binary-amd64/Packages.gz
+ b1a47d65115f54225be798ae5fcf96e0fbbb8dc6 675 main/binary-amd64/Packages
+ cfcb92f49ae80036409980999d22744e9f81d16b 433 main/binary-amd64/Packages.gz
  d115ddd68527aada0edec3bd07a3ce61767d8982 134 main/binary-amd64/Release
- 450256a73836e111d1caef4989663307e8428eca 675 main/binary-arm64/Packages
- f09744984f0ba0dcecb252550db38f2724da8597 430 main/binary-arm64/Packages.gz
+ 2e5560655b5de565e3defb16a5ae3eedde71dfcc 675 main/binary-arm64/Packages
+ f94799723b1d6a38309fe7a5d0c92a0ab905e7e4 434 main/binary-arm64/Packages.gz
  52330d77a6318f126e1ffcd3e34edc6921738ef5 134 main/binary-arm64/Release
 SHA256:
- 779c7312436d83090483d2c8b11a265f8f5c0d2a096284bc650c73df4fa14449 675 main/binary-amd64/Packages
- 07967d4ecd3d0d91228d45f3c575ceabf397dffdae974b87f9dffd69faf9d6b6 433 main/binary-amd64/Packages.gz
+ f0898d735daab07af7055b48bc9de2a1c6f1c0d0bed8f2b6d122d46c01d1b2dc 675 main/binary-amd64/Packages
+ a8f03557f2887dba5eefb561f11e6f1ccf449010e325ba164b4a6fe7f02c6957 433 main/binary-amd64/Packages.gz
  5c01f71bf5aa58b9d4016aad2f351d6a6927621e6b143b9b1824e074851de002 134 main/binary-amd64/Release
- 5257f0d42fb507080a94e39e1c9dfba377b7037fa61d13385c754d9ec6fd5cd7 675 main/binary-arm64/Packages
- 7f5cb516728e340aeeb2aad19ed5b4f7057d57fa819f04abe8ed5a836b202419 430 main/binary-arm64/Packages.gz
+ 8b611e3dd9b042a4a9bf3e102b257eaaa6f967fb116c01f9efe46988d40609c9 675 main/binary-arm64/Packages
+ 3a245ef8108b30a74298da7764e75121804ca6d0f663ff64b801af8469048c11 434 main/binary-arm64/Packages.gz
  84242f45a5b9e3aea4fe721cd337d903d39f45a2579ff32fb3f203dc9b7df628 134 main/binary-arm64/Release
 -----BEGIN PGP SIGNATURE-----
 
-iHUEARYKAB0WIQSplwom4iCHh01u0FZtw96lJ24TmAUCaywG9gAKCRBtw96lJ24T
-mNAnAPwLg2UJZMpFnmpV9dMpcJK4Pedr2tQGQpPB+JYP6HgOAgEAvO9cnWyWYcl3
-5HKzNAh/iU0uHzHhTIqzdKA+JpMEDw8=
-=tVk+
+iHUEARYKAB0WIQSplwom4iCHh01u0FZtw96lJ24TmAUCazFs4gAKCRBtw96lJ24T
+mKO1AP4skcZA2FlODCbdYgEdVKH+2/QltSoafca6h76v1jIpMAEA8cW23Xmn59je
+7Ij+OxRUmXg/9MSoI2SYaTQZQ+Ks3AU=
+=DR0+
 -----END PGP SIGNATURE-----
