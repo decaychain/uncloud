@@ -3,9 +3,11 @@
 //! repository handle.
 //!
 //! Kept narrow on purpose so the `rustic_core` API surface is reachable from
-//! exactly one file. The fork is pre-1.0 and likely to churn; centralising
+//! exactly one file. `rustic_core` is pre-1.0 and likely to churn; centralising
 //! the bridge here means a version bump touches one module instead of many.
 
+use std::collections::BTreeMap;
+use std::num::NonZeroUsize;
 use std::path::Path;
 
 use rustic_backend::BackendOptions;
@@ -37,6 +39,7 @@ fn build_backends(target: &BackupTarget) -> Result<rustic_core::RepositoryBacken
     // makes ssh hang on auth (BatchMode is on) and surfaces as an opaque
     // "connection request: timeout" some seconds later.
     if expanded.uri == "opendal:sftp" {
+        normalize_sftp_limits(&target.name, &mut options)?;
         if let Some(key_path) = options.get("key") {
             validate_ssh_key_file(&target.name, key_path)?;
         }
@@ -52,6 +55,27 @@ fn build_backends(target: &BackupTarget) -> Result<rustic_core::RepositoryBacken
             target.name
         ))
     })
+}
+
+/// Older releases enforced both OpenDAL's pool size and rustic's operation
+/// limit. Preserve the tighter cap now that only rustic's limit is available.
+/// A zero-permit semaphore would block the first operation forever.
+fn normalize_sftp_limits(target: &str, options: &mut BTreeMap<String, String>) -> Result<()> {
+    let mut limit = None;
+    for key in ["connections", "pool_size"] {
+        if let Some(value) = options.remove(key) {
+            let parsed = value.parse::<NonZeroUsize>().map_err(|_| {
+                AppError::Internal(format!(
+                    "backup target {target:?}: SFTP credentials.{key} must be a positive integer"
+                ))
+            })?;
+            limit = Some(parsed.min(limit.unwrap_or(parsed)));
+        }
+    }
+    if let Some(limit) = limit {
+        options.insert("connections".into(), limit.to_string());
+    }
+    Ok(())
 }
 
 /// Validate an SSH private key file before letting OpenDAL hand it to
@@ -144,4 +168,48 @@ pub fn init(target: &BackupTarget, password: &str) -> Result<RepoHandle> {
             target.name
         ))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn options(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn pool_size_still_limits_connections() {
+        let mut opts = options(&[("pool_size", "4"), ("user", "backup")]);
+        normalize_sftp_limits("test", &mut opts).unwrap();
+        assert_eq!(opts, options(&[("connections", "4"), ("user", "backup")]));
+    }
+
+    #[test]
+    fn tighter_sftp_limit_wins() {
+        for (pool, connections) in [("3", "16"), ("16", "3")] {
+            let mut opts = options(&[("pool_size", pool), ("connections", connections)]);
+            normalize_sftp_limits("test", &mut opts).unwrap();
+            assert_eq!(opts, options(&[("connections", "3")]));
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_sftp_limits_even_with_a_valid_second_limit() {
+        for key in ["pool_size", "connections"] {
+            for invalid in ["0", "-1", "abc", ""] {
+                let mut opts = options(&[("pool_size", "3"), ("connections", "4"), (key, invalid)]);
+                let err = normalize_sftp_limits("nas", &mut opts)
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    err.contains("nas") && err.contains(key) && err.contains("positive integer"),
+                    "{err}"
+                );
+            }
+        }
+    }
 }

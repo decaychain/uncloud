@@ -13,7 +13,7 @@
 //! is the DB dump plus whatever rustic itself buffers in `staging_dir`.
 //!
 //! The async-to-sync adapter (`AsyncReadBridge`) calls `Handle::block_on` per
-//! `Read::read` invocation. Safe because the entire `repo.backup_with_source`
+//! `Read::read` invocation. Safe because the entire `repo.archive`
 //! call runs inside `tokio::task::spawn_blocking` — the worker threads
 //! rustic spawns are plain OS threads outside the runtime, where
 //! `Handle::block_on` is permitted.
@@ -25,9 +25,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
+use rustic_core::repofile::{Metadata, Node, NodeType};
 use rustic_core::{
-    ErrorKind, Metadata, Node, NodeType, ReadSource, ReadSourceEntry, ReadSourceOpen, RusticError,
-    RusticResult,
+    ErrorKind, ReadSource, ReadSourceEntry, ReadSourceOpen, RusticError, RusticResult,
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::runtime::Handle;
@@ -44,6 +45,8 @@ pub struct StaticEntry {
     /// Path the snapshot should record. Should be absolute (starts with `/`).
     pub snapshot_path: PathBuf,
     pub size: u64,
+    /// See [`SourceEntry::modified`].
+    pub modified: DateTime<Utc>,
 }
 
 /// Blob entry — content streamed from a `StorageBackend` at run time.
@@ -53,6 +56,8 @@ pub struct FileEntry {
     pub storage_path: String,
     pub snapshot_path: PathBuf,
     pub size: u64,
+    /// See [`SourceEntry::modified`].
+    pub modified: DateTime<Utc>,
 }
 
 #[derive(Default)]
@@ -156,6 +161,16 @@ impl SourceEntry {
         match self {
             SourceEntry::Static(s) => s.size,
             SourceEntry::File(f) => f.size,
+        }
+    }
+    /// Must change whenever the content does. Rustic takes an entry whose size
+    /// and mtime both match the previous snapshot from there without reading
+    /// it, so a missing or stale value would silently keep the old content
+    /// after a change that leaves the size the same.
+    fn modified(&self) -> DateTime<Utc> {
+        match self {
+            SourceEntry::Static(s) => s.modified,
+            SourceEntry::File(f) => f.modified,
         }
     }
 }
@@ -269,6 +284,10 @@ fn make_entry(
     })?;
     let meta = Metadata {
         size: entry.size(),
+        mtime: Some(
+            jiff::Timestamp::from_microsecond(entry.modified().timestamp_micros())
+                .unwrap_or_else(|_| jiff::Timestamp::now()),
+        ),
         ..Metadata::default()
     };
     let node = Node::new_node(name, NodeType::File, meta);

@@ -102,8 +102,16 @@ async fn check_one(
         let repo = repo::open(&target_clone, &password).map_err(|e| e.to_string())?;
         let mut opts = CheckOptions::default();
         opts.read_data = read_data;
-        repo.check(opts)
-            .map_err(|e| format!("rustic check failed: {e}"))
+        let results = repo
+            .check(opts)
+            .map_err(|e| format!("rustic check failed: {e}"))?;
+        // Rustic logs findings, but RUST_LOG can hide them from the operator.
+        for (level, finding) in &results.0 {
+            eprintln!("{level:?}: {finding}");
+        }
+        results
+            .is_ok()
+            .map_err(|_| "the repository has errors, listed above".to_string())
     })
     .await??;
     println!("OK");

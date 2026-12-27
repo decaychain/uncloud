@@ -12,7 +12,7 @@
 //!       `trash`), building `FileEntry`s that point at each blob's
 //!       storage backend.
 //!    e. Compute a top-level snapshot manifest.
-//!    f. Hand the assembled `UncloudSource` to `repo.backup_with_source`
+//!    f. Hand the assembled `UncloudSource` to `repo.archive`
 //!       inside `tokio::task::spawn_blocking`.
 //! 3. Release the lock and report.
 
@@ -246,9 +246,9 @@ async fn run_one_inner(
     let backup_opts = BackupOptions::default();
     let snapshot_path = PathBuf::from("/uncloud");
 
-    // Post-tag on success: only after `backup_with_source` returns AND we
+    // Post-tag on success: only after `archive` returns AND we
     // confirm zero failures, do we add `uncloud:complete`. Crashes between
-    // backup_with_source and this check leave the snapshot untagged, which
+    // `archive` and this check leave the snapshot untagged, which
     // is the correct state — "we didn't get to verify, so we can't claim
     // it's complete." The cost is a single save+delete dance in the
     // common case (snapshots are content-addressed, so adding a tag
@@ -260,7 +260,7 @@ async fn run_one_inner(
     let failure_counter_for_close = failure_counter.clone();
     let backup_join = tokio::task::spawn_blocking(move || -> rustic_core::RusticResult<_> {
         let indexed = repo_handle.to_indexed_ids()?;
-        let snap = indexed.backup_with_source(&backup_opts, &source, &snapshot_path, snap)?;
+        let snap = indexed.archive(&backup_opts, &source, snap, &[snapshot_path])?;
         let failures = failure_counter_for_close.load(std::sync::atomic::Ordering::Relaxed);
         if failures == 0 {
             let old_id = snap.id;
@@ -398,6 +398,7 @@ async fn collect_file_entries(
             storage_path,
             snapshot_path,
             size: f.size_bytes.max(0) as u64,
+            modified: f.updated_at,
         });
     }
     Ok(out)
@@ -442,6 +443,7 @@ async fn collect_version_entries(
             storage_path: v.storage_path,
             snapshot_path,
             size: v.size_bytes.max(0) as u64,
+            modified: v.created_at,
         });
     }
     Ok(out)
@@ -474,26 +476,26 @@ async fn collect_mail_blob_entries(
         push_mail_blob_entry(
             &mut out,
             backend.clone(),
-            message.raw_storage_path,
+            message.raw_storage_path.clone(),
             message.raw_storage_size_bytes,
             PathBuf::from(format!("/uncloud/mail/{}/raw.eml", message.id.to_hex())),
-            message.id,
+            &message,
         );
         push_mail_blob_entry(
             &mut out,
             backend.clone(),
-            message.text_storage_path,
+            message.text_storage_path.clone(),
             message.text_storage_size_bytes,
             PathBuf::from(format!("/uncloud/mail/{}/body.txt", message.id.to_hex())),
-            message.id,
+            &message,
         );
         push_mail_blob_entry(
             &mut out,
             backend,
-            message.html_storage_path,
+            message.html_storage_path.clone(),
             message.html_storage_size_bytes,
             PathBuf::from(format!("/uncloud/mail/{}/body.html", message.id.to_hex())),
-            message.id,
+            &message,
         );
     }
 
@@ -534,6 +536,7 @@ async fn collect_mail_blob_entries(
                 attachment.id.to_hex()
             )),
             size,
+            modified: attachment.created_at,
         });
     }
 
@@ -561,6 +564,7 @@ async fn collect_mail_blob_entries(
                 attachment.id.to_hex()
             )),
             size: attachment.size_bytes,
+            modified: attachment.created_at,
         });
     }
     Ok(out)
@@ -572,7 +576,7 @@ fn push_mail_blob_entry(
     storage_path: Option<String>,
     size: Option<u64>,
     snapshot_path: PathBuf,
-    message_id: mongodb::bson::oid::ObjectId,
+    message: &MailMessage,
 ) {
     let Some(storage_path) = storage_path else {
         return;
@@ -580,7 +584,7 @@ fn push_mail_blob_entry(
     let Some(size) = size else {
         tracing::warn!(
             "skipping mail message {} cached blob {}: size is unknown",
-            message_id,
+            message.id,
             storage_path
         );
         return;
@@ -590,6 +594,7 @@ fn push_mail_blob_entry(
         storage_path,
         snapshot_path,
         size,
+        modified: message.updated_at,
     });
 }
 
@@ -622,6 +627,7 @@ async fn push_dir(
                 local_path: path,
                 snapshot_path,
                 size: meta.len(),
+                modified: meta.modified()?.into(),
             });
         }
     }
