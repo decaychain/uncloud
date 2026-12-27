@@ -34,7 +34,9 @@ pub fn UnsavedText() -> Element {
     }
 
     rsx! {
-        if !waiting().is_empty() { DraftStorageWarning {} }
+        if !waiting().is_empty() {
+            div { class: "mx-4 mt-4 empty:hidden", DraftStorageWarning {} }
+        }
         for file in waiting() {
             div {
                 key: "{file.id}",

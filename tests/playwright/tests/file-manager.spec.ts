@@ -325,6 +325,29 @@ test.describe("Text files", () => {
     await expect(page.getByRole("button", { name: /Save|Replace theirs/ })).toHaveCount(0);
   });
 
+  test("viewing a file that already holds the draft removes the notice", async ({
+    page,
+    request,
+  }) => {
+    const file = await upload(request, unique("same") + ".txt", "original");
+    await leaveDraft(page, file.id, "mine");
+    const saved = await request.post(`/api/files/${file.id}/content`, {
+      multipart: {
+        file: { name: file.name, mimeType: "text/plain", buffer: Buffer.from("mine") },
+      },
+    });
+    expect(saved.ok()).toBeTruthy();
+    await page.evaluate(() => {
+      history.pushState(null, "", "/");
+      dispatchEvent(new PopStateEvent("popstate"));
+    });
+    await item(page, file.id).dblclick();
+    await expect(page.locator("pre", { hasText: "mine" })).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(page.locator("pre", { hasText: "mine" })).toBeHidden();
+    await expect(notice(page)).toBeHidden();
+  });
+
   test("an empty draft survives a failed load and retry", async ({ page, request }) => {
     const file = await upload(request, unique("empty") + ".txt", "original");
     await leaveDraft(page, file.id, "");

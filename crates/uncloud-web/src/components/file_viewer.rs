@@ -253,6 +253,10 @@ pub fn TextViewer(
                 content.set(Some(result));
                 return;
             }
+            // Any draft left here is what the file already holds.
+            if drafts.peek().get(&id).is_some() {
+                drafts.write().remove(&id);
+            }
             if let Some(document) = editable.filter(|_| edit) {
                 draft.set(document.text.clone());
                 editing.set(true);
