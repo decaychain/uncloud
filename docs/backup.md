@@ -290,6 +290,19 @@ those releases still fetches it.)
 Rustic chunks and dedups as bytes flow in, so only chunks the repository does
 not have yet are uploaded.
 
+A repeated backup also skips reading what has not changed: rustic takes an
+entry whose size and modification time match the previous snapshot from there.
+We pass `updated_at` for files and mail bodies, `created_at` for versions and
+attachments (their content never changes), and the dump's own time for the
+database files, which are therefore read every time. **Every write that changes
+a file's content must update `updated_at`**, or the backup keeps the old content.
+
+Releases up to v0.3.2 passed no modification time, so a change that left the
+size the same (a file moved to another folder, an edited KeePass vault) was
+missing from every snapshot after the first. The first backup with a newer
+version reads everything once and puts that right for new snapshots; the ones
+made before stay as they are.
+
 Thumbnails (`.thumbs/<file_id>.jpg`) are skipped by default — they are
 derivable, the processing pipeline regenerates them on demand, and including
 them roughly doubles small-file metadata churn. Toggle with
@@ -427,7 +440,8 @@ never get adopted. Drift during the run is accepted (see "Consistency" above).
 
 - `backup check --target=N` runs `rustic_core`'s `check` operation — verifies
   pack integrity and (with `--read-data`) re-reads every chunk to detect
-  bitrot. Slow but thorough.
+  bitrot. Slow but thorough. Prints each problem and exits with an error if
+  there are any.
 - The end-of-`create` summary reports total bytes, dedup ratio (data added vs
   data referenced), files processed, and per-collection row counts.
 - Snapshots are tagged `partial` if any file failed to read; the operator can

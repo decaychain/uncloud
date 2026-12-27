@@ -77,7 +77,7 @@ crates/uncloud-server/
     storage_sftp.rs       ← SftpStorage backend (password + private-key auth, TOFU host-key pinning)
     finance_*.rs          ← CSV import, categories, rules, balance checks and settlements
     mail.rs               ← Mail sync, reading and forwarding against a GreenMail container
-    backup.rs             ← Backup dump → restore round-trip (marked `#[ignore]` — needs Mongo)
+    backup.rs             ← Backup commands end to end (init, create, check, restore) and dump round-trip
 ```
 
 ## Dependencies (dev)
@@ -231,15 +231,17 @@ Runs `S3Storage` against a `MinIO` testcontainer. Covers write/read/delete round
 
 Runs `SftpStorage` against an `atmoz/sftp` testcontainer. Covers password auth and private-key auth, range reads, temp-upload finalize (including finalizing over an existing file), reading a temp back before finalize, rename+archive, key scanning, and the TOFU host-key pin: first connect records the key in `sftp_host_keys`; subsequent connects validate against the pinned key.
 
-### Backup (`tests/backup.rs`, `#[ignore]`)
+### Backup (`tests/backup.rs`)
 
-Document-level round-trip via the BSON → portable-JSON helper (`dump_roundtrips_real_documents_via_ejson`) and the per-collection `manifest.json` writer (`dump_all_writes_manifest_with_counts`). Marked `#[ignore]` because they spin up a Mongo container; run with:
+`second_snapshot_has_changes_of_the_same_size` runs the real `backup init`, `create`, `check` and `restore` commands against a repository on local disk: a second snapshot must contain a new text and a move that leave all sizes unchanged, and `check --read-data` must fail once the repository is damaged.
+
+The document-level dump tests (`dump_roundtrips_real_documents_via_ejson`, `dump_all_writes_manifest_with_counts`, …) are marked `#[ignore]`; run them with:
 
 ```bash
 cargo test -p uncloud-server --test backup -- --ignored
 ```
 
-End-to-end CLI smoke (`init` / `create` / `list` / `check` / `restore --dry-run`) is verified manually on an empty database.
+SFTP, S3 and REST repositories, `prune`, and repositories written by an older release are only checked by hand, when `rustic_core` or `rustic_backend` is updated.
 
 ### Desktop app (`crates/uncloud-desktop/src/`)
 

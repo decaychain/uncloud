@@ -43,3 +43,14 @@ futures = "0.3"
 
 # Frontend dependencies
 dioxus = { version = "0.7", features = ["web", "router"] }
+
+# Deriving the key of a backup repository takes about ten seconds without
+# optimisation, for every `backup` command.
+[profile.dev.package.scrypt]
+opt-level = 3
+
+[profile.dev.package.salsa20]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3

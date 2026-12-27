@@ -1,20 +1,25 @@
-//! Integration tests for the backup pipeline. Marked `#[ignore]` because
-//! they need a Mongo container — not run by default `cargo test`.
+//! Integration tests for the backup pipeline.
+//!
+//! The document-level dump tests are marked `#[ignore]`:
 //!
 //!     cargo test -p uncloud-server --test backup -- --ignored
 //!
-//! v1 covers the load-bearing dump → restore round-trip at the document
-//! level (real Mongo cursor → EJSON NDJSON → BSON Document → comparison).
-//! End-to-end CLI smoke (init / create / list / check / restore --dry-run)
-//! is verified manually on an empty database — see the PR description.
+//! The end-to-end test drives the real `uncloud-server backup` commands
+//! against a repository on local disk.
 
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::OnceLock;
 
 use mongodb::bson::{doc, oid::ObjectId, Document};
 use testcontainers::core::WaitFor;
 use testcontainers::{runners::AsyncRunner, GenericImage, ImageExt};
 
+use common::TestApp;
 use uncloud_server::backup::dump;
+use uncloud_server::services::StorageService;
 
 static MONGO_PORT: OnceLock<u16> = OnceLock::new();
 
@@ -206,4 +211,180 @@ async fn dump_all_produces_jsonl_and_manifest_for_every_allowlisted_collection()
             "missing per-collection jsonl for `{name}` at {path:?}"
         );
     }
+}
+
+struct BackupCli {
+    dir: PathBuf,
+    config: PathBuf,
+}
+
+impl BackupCli {
+    fn new(dir: &Path, name: &str, app: &TestApp, db: &str, files: &Path) -> Self {
+        let config = dir.join(format!("{name}.yaml"));
+        let yaml = serde_json::json!({
+            "server": { "host": "127.0.0.1", "port": 0 },
+            "database": { "uri": app.state.config.database.uri, "name": db },
+            "storage": { "default_path": files },
+            "auth": { "session_duration_hours": 24, "registration": "open" },
+            "uploads": {
+                "max_chunk_size": 1_000_000,
+                "max_file_size": 0,
+                "temp_cleanup_hours": 24,
+            },
+            "backup": { "targets": [{
+                "name": "local",
+                "repo": dir.join("repo"),
+                "password": "test-password",
+            }]},
+        });
+        std::fs::write(&config, serde_yaml::to_string(&yaml).unwrap()).unwrap();
+        Self {
+            dir: dir.to_path_buf(),
+            config,
+        }
+    }
+
+    /// Returns the output on success and on failure.
+    fn run(&self, args: &[&str]) -> Result<String, String> {
+        let out = Command::new(env!("CARGO_BIN_EXE_uncloud-server"))
+            .arg("backup")
+            .args(args)
+            .current_dir(&self.dir)
+            .env("CONFIG_PATH", &self.config)
+            .env("XDG_CACHE_HOME", self.dir.join("cache"))
+            .env("HOSTNAME", "test")
+            .output()
+            .expect("run uncloud-server");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if out.status.success() {
+            Ok(text)
+        } else {
+            Err(text)
+        }
+    }
+}
+
+fn files_below(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            out.extend(files_below(&path));
+        } else {
+            out.push(path);
+        }
+    }
+    out
+}
+
+/// The second snapshot reuses unchanged entries from the first. A new text
+/// and a move that both leave the sizes as they were must still be in it.
+#[tokio::test]
+async fn second_snapshot_has_changes_of_the_same_size() {
+    let app = TestApp::new().await;
+    app.register_and_login("alice").await;
+    let mut folders = Vec::new();
+    for name in ["one", "two"] {
+        let res = app
+            .server
+            .post("/api/folders")
+            .json(&serde_json::json!({ "name": name }))
+            .await;
+        folders.push(
+            res.json::<serde_json::Value>()["id"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        );
+    }
+    let edited = app.upload("edited.txt", b"first text", "text/plain").await;
+    let moved = app
+        .upload_to_folder("moved.txt", b"stays", "text/plain", &folders[0])
+        .await;
+    let edited_id = edited["id"].as_str().unwrap();
+    let moved_id = moved["id"].as_str().unwrap();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let source = BackupCli::new(
+        tmp.path(),
+        "source",
+        &app,
+        app.db.name(),
+        app.storage_path(),
+    );
+    source.run(&["init", "--target", "local"]).unwrap();
+    source.run(&["create", "--target", "local"]).unwrap();
+
+    use axum_test::multipart::{MultipartForm, Part};
+    app.server
+        .post(&format!("/api/files/{edited_id}/content"))
+        .multipart(MultipartForm::new().add_part(
+            "file",
+            Part::bytes(b"other text".to_vec()).file_name("edited.txt"),
+        ))
+        .await
+        .assert_status_ok();
+    app.server
+        .put(&format!("/api/files/{moved_id}"))
+        .json(&serde_json::json!({ "parent_id": folders[1] }))
+        .await
+        .assert_status_ok();
+    source.run(&["create", "--target", "local"]).unwrap();
+    source
+        .run(&["check", "--target", "local", "--read-data"])
+        .unwrap();
+
+    let restored_files = tempfile::tempdir().unwrap();
+    let restored_name = format!("{}_restored", app.db.name());
+    let restored = app.db.client().database(&restored_name);
+    let mut storage = app.state.config.storage.clone();
+    storage.default_path = Some(restored_files.path().to_path_buf());
+    StorageService::new(&restored, &storage).await.unwrap();
+    let target = BackupCli::new(
+        tmp.path(),
+        "restored",
+        &app,
+        &restored_name,
+        restored_files.path(),
+    );
+    target
+        .run(&["restore", "--target", "local", "--yes"])
+        .unwrap();
+
+    let files = restored.collection::<Document>("files");
+    let id = |s: &str| ObjectId::parse_str(s).unwrap();
+    let doc = files
+        .find_one(doc! { "_id": id(moved_id) })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(doc.get_object_id("parent_id").unwrap(), id(&folders[1]));
+    let doc = files
+        .find_one(doc! { "_id": id(edited_id) })
+        .await
+        .unwrap()
+        .unwrap();
+    let path = restored_files
+        .path()
+        .join(doc.get_str("storage_path").unwrap());
+    assert_eq!(std::fs::read(path).unwrap(), b"other text");
+
+    for pack in files_below(&tmp.path().join("repo/data")) {
+        let mut bytes = std::fs::read(&pack).unwrap();
+        bytes[0] ^= 0xff;
+        std::fs::set_permissions(&pack, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .unwrap();
+        std::fs::write(&pack, bytes).unwrap();
+    }
+    let output = source
+        .run(&["check", "--target", "local", "--read-data"])
+        .expect_err("check must fail on a damaged repository");
+    assert!(output.contains("the repository has errors"), "{output}");
+
+    restored.drop().await.ok();
+    app.cleanup().await;
 }

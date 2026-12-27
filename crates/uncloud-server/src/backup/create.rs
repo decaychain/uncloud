@@ -398,6 +398,7 @@ async fn collect_file_entries(
             storage_path,
             snapshot_path,
             size: f.size_bytes.max(0) as u64,
+            modified: f.updated_at,
         });
     }
     Ok(out)
@@ -442,6 +443,7 @@ async fn collect_version_entries(
             storage_path: v.storage_path,
             snapshot_path,
             size: v.size_bytes.max(0) as u64,
+            modified: v.created_at,
         });
     }
     Ok(out)
@@ -474,26 +476,26 @@ async fn collect_mail_blob_entries(
         push_mail_blob_entry(
             &mut out,
             backend.clone(),
-            message.raw_storage_path,
+            message.raw_storage_path.clone(),
             message.raw_storage_size_bytes,
             PathBuf::from(format!("/uncloud/mail/{}/raw.eml", message.id.to_hex())),
-            message.id,
+            &message,
         );
         push_mail_blob_entry(
             &mut out,
             backend.clone(),
-            message.text_storage_path,
+            message.text_storage_path.clone(),
             message.text_storage_size_bytes,
             PathBuf::from(format!("/uncloud/mail/{}/body.txt", message.id.to_hex())),
-            message.id,
+            &message,
         );
         push_mail_blob_entry(
             &mut out,
             backend,
-            message.html_storage_path,
+            message.html_storage_path.clone(),
             message.html_storage_size_bytes,
             PathBuf::from(format!("/uncloud/mail/{}/body.html", message.id.to_hex())),
-            message.id,
+            &message,
         );
     }
 
@@ -534,6 +536,7 @@ async fn collect_mail_blob_entries(
                 attachment.id.to_hex()
             )),
             size,
+            modified: attachment.created_at,
         });
     }
 
@@ -561,6 +564,7 @@ async fn collect_mail_blob_entries(
                 attachment.id.to_hex()
             )),
             size: attachment.size_bytes,
+            modified: attachment.created_at,
         });
     }
     Ok(out)
@@ -572,7 +576,7 @@ fn push_mail_blob_entry(
     storage_path: Option<String>,
     size: Option<u64>,
     snapshot_path: PathBuf,
-    message_id: mongodb::bson::oid::ObjectId,
+    message: &MailMessage,
 ) {
     let Some(storage_path) = storage_path else {
         return;
@@ -580,7 +584,7 @@ fn push_mail_blob_entry(
     let Some(size) = size else {
         tracing::warn!(
             "skipping mail message {} cached blob {}: size is unknown",
-            message_id,
+            message.id,
             storage_path
         );
         return;
@@ -590,6 +594,7 @@ fn push_mail_blob_entry(
         storage_path,
         snapshot_path,
         size,
+        modified: message.updated_at,
     });
 }
 
@@ -622,6 +627,7 @@ async fn push_dir(
                 local_path: path,
                 snapshot_path,
                 size: meta.len(),
+                modified: meta.modified()?.into(),
             });
         }
     }
