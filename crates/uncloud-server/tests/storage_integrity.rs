@@ -725,3 +725,145 @@ async fn concurrent_replacements_of_the_same_revision_have_one_winner() {
     based_on(winner, "four").await.assert_status_ok();
     app.cleanup().await;
 }
+
+/// Saves the file over and over while `disturb` moves it around, and checks
+/// after every round that a successful save is what the file holds.
+async fn save_while<F: std::future::Future<Output = ()>>(
+    app: &TestApp,
+    id: &str,
+    mut disturb: impl FnMut(usize) -> F,
+) {
+    use axum_test::multipart::{MultipartForm, Part};
+    let mut expected = content(app, id).await;
+    for round in 0..40 {
+        let new = format!("text {round}");
+        let save = async {
+            // Another moment of the save in every round.
+            tokio::time::sleep(std::time::Duration::from_micros(round as u64 * 150)).await;
+            app.server
+                .post(&format!("/api/files/{id}/content"))
+                .multipart(
+                    MultipartForm::new()
+                        .add_part("file", Part::bytes(new.as_bytes().to_vec()).file_name("f")),
+                )
+                .await
+        };
+        let (saved, ()) = tokio::join!(save, disturb(round));
+        match saved.status_code() {
+            StatusCode::OK => expected = new,
+            StatusCode::NOT_FOUND => {}
+            other => panic!("round {round}: {other} {}", saved.text()),
+        }
+        assert_eq!(content(app, id).await, expected, "round {round}");
+    }
+}
+
+#[tokio::test]
+async fn a_save_during_a_rename_is_kept() {
+    let app = TestApp::new().await;
+    app.register_and_login("alice").await;
+    let id = upload(&app, "notes.txt", "start", None).await;
+    save_while(&app, &id, |round| {
+        let request = app
+            .server
+            .put(&format!("/api/files/{id}"))
+            .json(&json!({ "name": format!("notes{round}.txt") }));
+        async move {
+            request.await.assert_status_ok();
+        }
+    })
+    .await;
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn a_save_during_a_folder_rename_is_kept() {
+    let app = TestApp::new().await;
+    app.register_and_login("alice").await;
+    let parent = folder(&app, "Notes", None).await;
+    let id = upload(&app, "notes.txt", "start", Some(&parent)).await;
+    save_while(&app, &id, |round| {
+        let request = app
+            .server
+            .put(&format!("/api/folders/{parent}"))
+            .json(&json!({ "name": format!("Notes{round}") }));
+        async move {
+            request.await.assert_status_ok();
+        }
+    })
+    .await;
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn a_save_during_a_folder_deletion_is_kept_in_the_trash() {
+    let app = TestApp::new().await;
+    app.register_and_login("alice").await;
+    let parent = folder(&app, "Notes", None).await;
+    let id = upload(&app, "notes.txt", "start", Some(&parent)).await;
+    save_while(&app, &id, |_| {
+        let app = &app;
+        let (parent, id) = (&parent, &id);
+        async move {
+            delete(app, &format!("/api/folders/{parent}")).await;
+            // The save may still be waiting for its turn.
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            assert!(restore(app, parent, json!({})).await.is_success());
+            app.server
+                .get(&format!("/api/files/{id}"))
+                .await
+                .assert_status_ok();
+        }
+    })
+    .await;
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn moving_out_of_a_share_during_upload_prevents_the_save() {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    let app = TestApp::new().await;
+    app.register("bob", "bob@example.com", "password123!").await;
+    app.register_and_login("alice").await;
+    let shared = folder(&app, "shared", None).await;
+    let id = upload(&app, "a.txt", "original", Some(&shared)).await;
+    app.server
+        .post("/api/folder-shares")
+        .json(&json!({"folder_id": shared, "grantee_username": "bob", "permission": "read_write"}))
+        .await
+        .assert_status_success();
+
+    let bob = app
+        .server
+        .post("/api/auth/login")
+        .json(&json!({"username": "bob", "password": "password123!"}))
+        .await;
+    app.login("alice", "password123!").await;
+
+    // Multipart reads the body only after the initial permission check.
+    let move_file = app
+        .server
+        .put(&format!("/api/files/{id}"))
+        .json(&json!({"parent_id": ""}));
+    let body = Body::from_stream(futures::stream::once(async move {
+        move_file.await.assert_status_ok();
+        Ok::<_, std::io::Error>("--test\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\n\r\nreplacement\r\n--test--\r\n")
+    }));
+    let request = Request::post(format!("/api/files/{id}/content"))
+        .header(
+            "Cookie",
+            format!("session={}", bob.cookie("session").value()),
+        )
+        .header("Content-Type", "multipart/form-data; boundary=test")
+        .body(body)
+        .unwrap();
+    let result = uncloud_server::routes::create_router(app.state.clone())
+        .oneshot(request)
+        .await
+        .unwrap();
+    assert_eq!(result.status(), StatusCode::NOT_FOUND);
+    assert_eq!(content(&app, &id).await, "original");
+    app.cleanup().await;
+}

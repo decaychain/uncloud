@@ -38,5 +38,6 @@ pub mod shopping;
 pub mod sidebar;
 pub mod tasks;
 pub mod trash;
+pub mod unsaved_text;
 pub mod upload;
 pub mod version_history;

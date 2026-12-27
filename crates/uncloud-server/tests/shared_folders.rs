@@ -533,3 +533,58 @@ async fn library_paths_start_at_the_shared_folder() {
     }
     app.cleanup().await;
 }
+
+#[tokio::test]
+async fn read_only_grantees_arrange_the_share_for_themselves() {
+    let app = TestApp::new().await;
+    let (folder, _) = shared_with_bob(&app, "read_only").await;
+    let inner = create_folder(&app, "Inner", Some(&folder)).await;
+    let original: Value = app
+        .server
+        .get(&format!("/api/folders/{folder}"))
+        .await
+        .json();
+
+    app.login("bob", PASSWORD).await;
+    let own = create_folder(&app, "Bob's", None).await;
+    let changed: Value = app
+        .server
+        .put(&format!("/api/folders/{folder}"))
+        .json(&json!({
+            "name": "From Alice",
+            "parent_id": own,
+            "gallery_include": "include",
+        }))
+        .await
+        .json();
+    assert_eq!(changed["name"], "From Alice");
+    assert_eq!(changed["gallery_include"], "include");
+    for change in [
+        json!({ "name": "Renamed" }),
+        json!({ "gallery_include": "include" }),
+    ] {
+        app.server
+            .put(&format!("/api/folders/{inner}"))
+            .json(&change)
+            .await
+            .assert_status(StatusCode::FORBIDDEN);
+    }
+
+    app.login("alice", PASSWORD).await;
+    let after: Value = app
+        .server
+        .get(&format!("/api/folders/{folder}"))
+        .await
+        .json();
+    for field in ["name", "parent_id", "gallery_include"] {
+        assert_eq!(after[field], original[field], "{field}");
+    }
+
+    app.register_and_login("mallory").await;
+    app.server
+        .put(&format!("/api/folders/{folder}"))
+        .json(&json!({ "name": "Mine" }))
+        .await
+        .assert_status(StatusCode::NOT_FOUND);
+    app.cleanup().await;
+}

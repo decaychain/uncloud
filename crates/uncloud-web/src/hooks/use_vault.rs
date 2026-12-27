@@ -1,16 +1,13 @@
 //! Loading, saving and locking the password vault, plus the list of recently
 //! opened vaults.
 
-use std::rc::Rc;
-
 use dioxus::prelude::*;
 use futures::future::{select, AbortHandle, Abortable, Either};
 use gloo_timers::future::TimeoutFuture;
 use uncloud_common::{AddRecentVaultRequest, FileResponse, RecentVaultEntry};
-use wasm_bindgen::closure::Closure;
-use wasm_bindgen::JsCast;
 
 use crate::hooks::api;
+use crate::hooks::use_before_unload::use_before_unload;
 use crate::state::{AuthState, VaultSaveError, VaultSession, VaultState};
 use crate::vault;
 
@@ -80,8 +77,8 @@ fn file_form(
     let options = web_sys::BlobPropertyBag::new();
     options.set_type("application/octet-stream");
     let failed = |_| "The browser could not prepare the upload.".to_string();
-    let blob = web_sys::Blob::new_with_u8_array_sequence_and_options(&parts, &options)
-        .map_err(failed)?;
+    let blob =
+        web_sys::Blob::new_with_u8_array_sequence_and_options(&parts, &options).map_err(failed)?;
     let form = web_sys::FormData::new().map_err(failed)?;
     // Sent first so the server knows the folder's storage before the bytes come.
     if let Some(parent_id) = parent_id {
@@ -148,10 +145,7 @@ pub fn save_in_background(session: Signal<VaultSession>, mode: SaveMode) {
     });
 }
 
-pub async fn save(
-    mut session: Signal<VaultSession>,
-    mode: SaveMode,
-) -> Result<(), VaultSaveError> {
+pub async fn save(mut session: Signal<VaultSession>, mode: SaveMode) -> Result<(), VaultSaveError> {
     // A lock can arrive during an explicit save. Join it without retrying
     // a timed-out request or a conflict. Only newer edits need another save.
     if session.peek().active_save.is_some() {
@@ -385,19 +379,6 @@ async fn lock_and_save(mut session: Signal<VaultSession>) {
 
 // ── App-wide guard ────────────────────────────────────────────────────────
 
-struct UnloadGuard(Closure<dyn FnMut(web_sys::Event)>);
-
-impl Drop for UnloadGuard {
-    fn drop(&mut self) {
-        if let Some(window) = web_sys::window() {
-            let _ = window.remove_event_listener_with_callback(
-                "beforeunload",
-                self.0.as_ref().unchecked_ref(),
-            );
-        }
-    }
-}
-
 /// Lock the vault when it is idle or its owner signs out, and warn before the
 /// page closes with unsaved changes. Mounted once at the app root, because the
 /// vault stays unlocked while other pages are open.
@@ -434,20 +415,7 @@ pub fn use_vault_guard(mut session: Signal<VaultSession>, auth: Signal<AuthState
         }
     });
 
-    use_hook(move || {
-        let listener = Closure::<dyn FnMut(web_sys::Event)>::new(move |event: web_sys::Event| {
-            if session.peek().is_dirty() {
-                event.prevent_default();
-            }
-        });
-        if let Some(window) = web_sys::window() {
-            let _ = window.add_event_listener_with_callback(
-                "beforeunload",
-                listener.as_ref().unchecked_ref(),
-            );
-        }
-        Rc::new(UnloadGuard(listener))
-    });
+    use_before_unload(move || session.peek().is_dirty());
 }
 
 // ── Recently opened vaults ────────────────────────────────────────────────

@@ -101,6 +101,9 @@ pub fn App() -> Element {
     use_context_provider(|| Signal::new(MailAccountDirtyTick::default()));
     let vault_session = use_context_provider(|| Signal::new(crate::state::VaultSession::default()));
     crate::hooks::use_vault::use_vault_guard(vault_session, auth_state);
+    let text_drafts =
+        use_context_provider(|| Signal::new(crate::hooks::use_text_drafts::TextDrafts::stored()));
+    crate::hooks::use_text_drafts::use_text_drafts_guard(text_drafts, auth_state);
 
     // Hydrate the live rescan panel when the logged-in user is an admin.
     // A rescan may already be running (restarted session, different browser,

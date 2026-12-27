@@ -220,6 +220,7 @@ pub fn Layout() -> Element {
 
                 div { class: "uc-drawer-content flex flex-col",
                     Navbar {}
+                    crate::components::unsaved_text::UnsavedText {}
                     if on_music_route {
                         main { class: "{main_class}",
                             div { class: "flex gap-4 min-w-0",

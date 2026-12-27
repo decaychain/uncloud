@@ -484,13 +484,13 @@ pub async fn update_file(
     let file_id = ObjectId::parse_str(&id)
         .map_err(|_| AppError::BadRequest("Invalid file ID".to_string()))?;
 
-    let collection = state.db.collection::<File>("files");
-    let file = collection
-        .find_one(doc! { "_id": file_id, "deleted_at": mongodb::bson::Bson::Null })
-        .await?
-        .ok_or_else(|| AppError::NotFound("File not found".to_string()))?;
+    finish_after_disconnect(rename_or_move(state, user, meta, file_id, req))
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?
+}
 
-    let access = check_file_access(&state.db, user.id, file.id).await?;
+async fn require_file_write(state: &AppState, user_id: ObjectId, file_id: ObjectId) -> Result<()> {
+    let access = check_file_access(&state.db, user_id, file_id).await?;
     if !access.can_write() {
         return Err(if access.can_read() {
             AppError::Forbidden("Read-only access".into())
@@ -498,6 +498,24 @@ pub async fn update_file(
             AppError::NotFound("File not found".into())
         });
     }
+    Ok(())
+}
+
+async fn rename_or_move(
+    state: Arc<AppState>,
+    user: AuthUser,
+    meta: crate::middleware::RequestMeta,
+    file_id: ObjectId,
+    req: UpdateFileRequest,
+) -> Result<Json<FileResponse>> {
+    let _guard = lock_content(file_id).await;
+    let collection = state.db.collection::<File>("files");
+    let file = collection
+        .find_one(doc! { "_id": file_id, "deleted_at": mongodb::bson::Bson::Null })
+        .await?
+        .ok_or_else(|| AppError::NotFound("File not found".to_string()))?;
+
+    require_file_write(&state, user.id, file.id).await?;
 
     let owner_id = file.owner_id;
     let owner_username = {
@@ -751,6 +769,17 @@ pub async fn delete_file(
     let file_id = ObjectId::parse_str(&id)
         .map_err(|_| AppError::BadRequest("Invalid file ID".to_string()))?;
 
+    finish_after_disconnect(delete_one(state, user, meta, file_id))
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?
+}
+
+async fn delete_one(
+    state: Arc<AppState>,
+    user: AuthUser,
+    meta: crate::middleware::RequestMeta,
+    file_id: ObjectId,
+) -> Result<StatusCode> {
     let _guard = lock_content(file_id).await;
     let collection = state.db.collection::<File>("files");
     let file = collection
@@ -758,14 +787,7 @@ pub async fn delete_file(
         .await?
         .ok_or_else(|| AppError::NotFound("File not found".to_string()))?;
 
-    let access = check_file_access(&state.db, user.id, file.id).await?;
-    if !access.can_write() {
-        return Err(if access.can_read() {
-            AppError::Forbidden("Read-only access".into())
-        } else {
-            AppError::NotFound("File not found".into())
-        });
-    }
+    require_file_write(&state, user.id, file.id).await?;
 
     trash_file(&state, &file, &meta).await?;
 
@@ -897,9 +919,10 @@ fn content_stripe(id: ObjectId) -> usize {
     id.bytes()[11] as usize
 }
 
-/// All versioned replacements in this server must read the current file under
-/// this lock and hold it through the blob and metadata writes. Stripe by id
-/// so memory stays bounded even when many different files are edited.
+/// Whatever replaces, moves or trashes a file's content must read the current
+/// row under this lock and hold it through the blob and metadata writes.
+/// Otherwise a save can end up at the path the file has just left. Stripe by
+/// id so memory stays bounded even when many different files are edited.
 pub(crate) async fn lock_content(id: ObjectId) -> tokio::sync::MutexGuard<'static, ()> {
     use tokio::sync::Mutex;
     static LOCKS: [Mutex<()>; 256] = [const { Mutex::const_new(()) }; 256];
@@ -908,7 +931,7 @@ pub(crate) async fn lock_content(id: ObjectId) -> tokio::sync::MutexGuard<'stati
 
 /// Run `work` to its end even when the client goes away. The server drops a
 /// handler as soon as its connection closes, which could otherwise fall
-/// between replacing the content and recording its checksum.
+/// between changing the content and recording its checksum or new path.
 pub(crate) async fn finish_after_disconnect<T: Send + 'static>(
     work: impl std::future::Future<Output = T> + Send + 'static,
 ) -> std::result::Result<T, tokio::task::JoinError> {
@@ -952,14 +975,7 @@ pub async fn update_file_content(
         .await?
         .ok_or_else(|| AppError::NotFound("File not found".to_string()))?;
 
-    let access = check_file_access(&state.db, user.id, file.id).await?;
-    if !access.can_write() {
-        return Err(if access.can_read() {
-            AppError::Forbidden("Read-only access".into())
-        } else {
-            AppError::NotFound("File not found".to_string())
-        });
-    }
+    require_file_write(&state, user.id, file.id).await?;
 
     check_expected_checksum(&file, &query)?;
 
@@ -1012,6 +1028,8 @@ async fn replace_content(
         .find_one(doc! { "_id": file_id, "deleted_at": mongodb::bson::Bson::Null })
         .await?
         .ok_or_else(|| AppError::NotFound("File not found".to_string()))?;
+    // The owner may have moved the file out of a share while the body streamed.
+    require_file_write(&state, user.id, file.id).await?;
     if file.storage_id != staged_storage {
         return Err(AppError::Conflict("File moved to another storage".into()));
     }
