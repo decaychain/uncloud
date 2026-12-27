@@ -102,8 +102,14 @@ async fn check_one(
         let repo = repo::open(&target_clone, &password).map_err(|e| e.to_string())?;
         let mut opts = CheckOptions::default();
         opts.read_data = read_data;
-        repo.check(opts)
-            .map_err(|e| format!("rustic check failed: {e}"))
+        let results = repo
+            .check(opts)
+            .map_err(|e| format!("rustic check failed: {e}"))?;
+        // `check` succeeds whenever it could run; problems it found are only
+        // in the results (rustic has already logged each of them).
+        results
+            .is_ok()
+            .map_err(|_| "the repository has errors, listed above".to_string())
     })
     .await??;
     println!("OK");
