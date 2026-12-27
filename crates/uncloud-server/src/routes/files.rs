@@ -489,6 +489,18 @@ pub async fn update_file(
         .map_err(|e| AppError::Internal(e.to_string()))?
 }
 
+async fn require_file_write(state: &AppState, user_id: ObjectId, file_id: ObjectId) -> Result<()> {
+    let access = check_file_access(&state.db, user_id, file_id).await?;
+    if !access.can_write() {
+        return Err(if access.can_read() {
+            AppError::Forbidden("Read-only access".into())
+        } else {
+            AppError::NotFound("File not found".into())
+        });
+    }
+    Ok(())
+}
+
 async fn rename_or_move(
     state: Arc<AppState>,
     user: AuthUser,
@@ -503,14 +515,7 @@ async fn rename_or_move(
         .await?
         .ok_or_else(|| AppError::NotFound("File not found".to_string()))?;
 
-    let access = check_file_access(&state.db, user.id, file.id).await?;
-    if !access.can_write() {
-        return Err(if access.can_read() {
-            AppError::Forbidden("Read-only access".into())
-        } else {
-            AppError::NotFound("File not found".into())
-        });
-    }
+    require_file_write(&state, user.id, file.id).await?;
 
     let owner_id = file.owner_id;
     let owner_username = {
@@ -782,14 +787,7 @@ async fn delete_one(
         .await?
         .ok_or_else(|| AppError::NotFound("File not found".to_string()))?;
 
-    let access = check_file_access(&state.db, user.id, file.id).await?;
-    if !access.can_write() {
-        return Err(if access.can_read() {
-            AppError::Forbidden("Read-only access".into())
-        } else {
-            AppError::NotFound("File not found".into())
-        });
-    }
+    require_file_write(&state, user.id, file.id).await?;
 
     trash_file(&state, &file, &meta).await?;
 
@@ -977,14 +975,7 @@ pub async fn update_file_content(
         .await?
         .ok_or_else(|| AppError::NotFound("File not found".to_string()))?;
 
-    let access = check_file_access(&state.db, user.id, file.id).await?;
-    if !access.can_write() {
-        return Err(if access.can_read() {
-            AppError::Forbidden("Read-only access".into())
-        } else {
-            AppError::NotFound("File not found".to_string())
-        });
-    }
+    require_file_write(&state, user.id, file.id).await?;
 
     check_expected_checksum(&file, &query)?;
 
@@ -1037,6 +1028,8 @@ async fn replace_content(
         .find_one(doc! { "_id": file_id, "deleted_at": mongodb::bson::Bson::Null })
         .await?
         .ok_or_else(|| AppError::NotFound("File not found".to_string()))?;
+    // The owner may have moved the file out of a share while the body streamed.
+    require_file_write(&state, user.id, file.id).await?;
     if file.storage_id != staged_storage {
         return Err(AppError::Conflict("File moved to another storage".into()));
     }

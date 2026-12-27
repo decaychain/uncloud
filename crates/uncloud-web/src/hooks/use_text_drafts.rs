@@ -3,7 +3,6 @@
 //! editor away without asking.
 
 use dioxus::prelude::*;
-use gloo_storage::{LocalStorage, SessionStorage, Storage};
 use gloo_timers::future::TimeoutFuture;
 use serde::{Deserialize, Serialize};
 use uncloud_common::FileResponse;
@@ -88,23 +87,32 @@ impl TextDrafts {
 
 /// A browser may be shared, so there the text goes with the tab. The apps
 /// belong to one person, and Android ends them in the background.
-fn read_storage() -> Option<Vec<TextDraft>> {
+fn storage() -> Option<web_sys::Storage> {
+    let window = web_sys::window()?;
     if is_tauri() {
-        LocalStorage::get(STORAGE_KEY).ok()
+        window.local_storage().ok()?
     } else {
-        SessionStorage::get(STORAGE_KEY).ok()
+        window.session_storage().ok()?
     }
 }
 
-/// Failing is fine: the text is still in memory and leaving the page asks.
-fn write_storage(drafts: &[TextDraft]) {
-    match (is_tauri(), drafts.is_empty()) {
-        (true, true) => LocalStorage::delete(STORAGE_KEY),
-        (true, false) => _ = LocalStorage::set(STORAGE_KEY, drafts),
-        (false, true) => SessionStorage::delete(STORAGE_KEY),
-        (false, false) => _ = SessionStorage::set(STORAGE_KEY, drafts),
+fn read_storage() -> Option<Vec<TextDraft>> {
+    serde_json::from_str(&storage()?.get_item(STORAGE_KEY).ok()??).ok()
+}
+
+fn write_storage(drafts: &[TextDraft]) -> bool {
+    let Some(storage) = storage() else {
+        return drafts.is_empty();
+    };
+    if drafts.is_empty() {
+        storage.remove_item(STORAGE_KEY).is_ok()
+    } else {
+        serde_json::to_string(drafts).is_ok_and(|json| storage.set_item(STORAGE_KEY, &json).is_ok())
     }
 }
+
+#[derive(Clone, Copy)]
+pub struct DraftStorageFailed(pub Signal<bool>);
 
 /// Mounted once at the app root.
 pub fn use_text_drafts_guard(mut drafts: Signal<TextDrafts>, auth: Signal<AuthState>) {
@@ -118,6 +126,8 @@ pub fn use_text_drafts_guard(mut drafts: Signal<TextDrafts>, auth: Signal<AuthSt
         }
     });
 
+    let DraftStorageFailed(mut failed) =
+        use_context_provider(|| DraftStorageFailed(Signal::new(false)));
     let mut last_change = use_signal(|| 0u32);
     use_effect(move || {
         let _ = drafts.read();
@@ -125,8 +135,16 @@ pub fn use_text_drafts_guard(mut drafts: Signal<TextDrafts>, auth: Signal<AuthSt
         last_change.set(change);
         spawn(async move {
             TimeoutFuture::new(STORE_DELAY_MS).await;
-            if *last_change.peek() == change {
-                write_storage(&drafts.peek().drafts);
+            // Only the latest snapshot retries, even when storage stays full.
+            while *last_change.peek() == change {
+                let write_failed = !write_storage(&drafts.peek().drafts);
+                if *failed.peek() != write_failed {
+                    failed.set(write_failed);
+                }
+                if !write_failed {
+                    break;
+                }
+                TimeoutFuture::new(5000).await;
             }
         });
     });

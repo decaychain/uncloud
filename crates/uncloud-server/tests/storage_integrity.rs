@@ -818,3 +818,52 @@ async fn a_save_during_a_folder_deletion_is_kept_in_the_trash() {
     .await;
     app.cleanup().await;
 }
+
+#[tokio::test]
+async fn moving_out_of_a_share_during_upload_prevents_the_save() {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    let app = TestApp::new().await;
+    app.register("bob", "bob@example.com", "password123!").await;
+    app.register_and_login("alice").await;
+    let shared = folder(&app, "shared", None).await;
+    let id = upload(&app, "a.txt", "original", Some(&shared)).await;
+    app.server
+        .post("/api/folder-shares")
+        .json(&json!({"folder_id": shared, "grantee_username": "bob", "permission": "read_write"}))
+        .await
+        .assert_status_success();
+
+    let bob = app
+        .server
+        .post("/api/auth/login")
+        .json(&json!({"username": "bob", "password": "password123!"}))
+        .await;
+    app.login("alice", "password123!").await;
+
+    // Multipart reads the body only after the initial permission check.
+    let move_file = app
+        .server
+        .put(&format!("/api/files/{id}"))
+        .json(&json!({"parent_id": ""}));
+    let body = Body::from_stream(futures::stream::once(async move {
+        move_file.await.assert_status_ok();
+        Ok::<_, std::io::Error>("--test\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\n\r\nreplacement\r\n--test--\r\n")
+    }));
+    let request = Request::post(format!("/api/files/{id}/content"))
+        .header(
+            "Cookie",
+            format!("session={}", bob.cookie("session").value()),
+        )
+        .header("Content-Type", "multipart/form-data; boundary=test")
+        .body(body)
+        .unwrap();
+    let result = uncloud_server::routes::create_router(app.state.clone())
+        .oneshot(request)
+        .await
+        .unwrap();
+    assert_eq!(result.status(), StatusCode::NOT_FOUND);
+    assert_eq!(content(&app, &id).await, "original");
+    app.cleanup().await;
+}

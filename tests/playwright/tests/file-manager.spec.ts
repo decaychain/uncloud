@@ -299,6 +299,67 @@ test.describe("Text files", () => {
     expect(questions).toHaveLength(1);
   });
 
+  async function leaveDraft(page: Page, id: string, text: string) {
+    await page.goto("/");
+    await (await openMenu(page, id)).getByText("Edit", { exact: true }).click();
+    await editor(page).fill(text);
+    await page.evaluate(() => {
+      history.pushState(null, "", "/trash");
+      dispatchEvent(new PopStateEvent("popstate"));
+    });
+    await expect(notice(page)).toBeVisible();
+  }
+
+  test("a draft over a binary replacement can only be copied", async ({ page, request }) => {
+    const file = await upload(request, unique("binary") + ".txt", "original");
+    await leaveDraft(page, file.id, "mine");
+    const replacement = await request.post(`/api/files/${file.id}/content`, {
+      multipart: {
+        file: { name: file.name, mimeType: "text/plain", buffer: Buffer.from([0xff]) },
+      },
+    });
+    expect(replacement.ok()).toBeTruthy();
+    await notice(page).getByRole("button", { name: "Continue editing" }).click();
+    await expect(editor(page)).toHaveValue("mine");
+    await expect(editor(page)).not.toBeEditable();
+    await expect(page.getByRole("button", { name: /Save|Replace theirs/ })).toHaveCount(0);
+  });
+
+  test("an empty draft survives a failed load and retry", async ({ page, request }) => {
+    const file = await upload(request, unique("empty") + ".txt", "original");
+    await leaveDraft(page, file.id, "");
+    await page.route(`**/files/${file.id}/download*`, route => route.abort(), { times: 1 });
+    await notice(page).getByRole("button", { name: "Continue editing" }).click();
+    await expect(page.locator(".alert-error")).toBeVisible();
+    await page.getByRole("button", { name: "Retry" }).click();
+    await expect(editor(page)).toBeEditable();
+    await expect(editor(page)).toHaveValue("");
+    await page.getByRole("button", { name: "Save" }).click();
+    await expect(page.getByText("Saved", { exact: true })).toBeVisible();
+    expect(await stored(request, file.id)).toBe("");
+  });
+
+  test("a storage failure warns and retries without another edit", async ({ page, request }) => {
+    const file = await upload(request, unique("quota") + ".txt", "original");
+    await page.goto("/");
+    await (await openMenu(page, file.id)).getByText("Edit", { exact: true }).click();
+    await page.evaluate(() => {
+      const set = Storage.prototype.setItem;
+      Storage.prototype.setItem = function (key, value) {
+        if (key === "uncloud_text_drafts") {
+          Storage.prototype.setItem = set;
+          throw new DOMException("Full", "QuotaExceededError");
+        }
+        set.call(this, key, value);
+      };
+    });
+    await editor(page).fill("preserved");
+    const warning = page.getByText("Draft storage failed");
+    await expect(warning).toBeVisible();
+    await expect(warning).toBeHidden({ timeout: 10000 });
+    expect(await page.evaluate(() => sessionStorage.getItem("uncloud_text_drafts"))).toContain("preserved");
+  });
+
   test("text of a deleted file can still be read and then dropped", async ({ page, request }) => {
     const file = await upload(request, unique("gone") + ".txt", "original");
     await page.goto("/");

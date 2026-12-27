@@ -3,8 +3,20 @@ use uncloud_common::FileResponse;
 
 use crate::components::confirm_dialog::ConfirmDialog;
 use crate::components::file_viewer::TextViewer;
-use crate::hooks::use_text_drafts::TextDrafts;
+use crate::hooks::use_text_drafts::{DraftStorageFailed, TextDrafts};
 use crate::router::Route;
+
+#[component]
+pub fn DraftStorageWarning() -> Element {
+    let DraftStorageFailed(failed) = use_context();
+    rsx! {
+        if failed() {
+            div { class: "alert alert-warning text-sm", role: "alert",
+                "Draft storage failed. Save or copy your text before leaving. Retrying automatically."
+            }
+        }
+    }
+}
 
 /// Offers text that was left in the file editor without saving it.
 #[component]
@@ -22,6 +34,7 @@ pub fn UnsavedText() -> Element {
     }
 
     rsx! {
+        if !waiting().is_empty() { DraftStorageWarning {} }
         for file in waiting() {
             div {
                 key: "{file.id}",

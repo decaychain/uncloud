@@ -230,28 +230,29 @@ pub fn TextViewer(
         save_error.set(None);
         restored.set(false);
         spawn(async move {
-            let result = load(&id).await;
+            let mut result = load(&id).await;
             let kept = drafts.peek().get(&id).cloned();
-            let stored = result.as_ref().ok();
-            if let Some(kept) = kept.filter(|kept| stored.is_none_or(|s| s.text != kept.text)) {
-                conflict.set(stored.is_some_and(|s| s.checksum != kept.checksum));
-                // Even a file that is gone must not keep the text from its owner.
-                save_error.set(result.as_ref().err().cloned());
-                draft.set(kept.text);
-                content.set(Some(Ok(Document {
-                    text: result.map(|s| s.text).unwrap_or_default(),
-                    checksum: kept.checksum,
-                    crlf: kept.crlf,
-                    read_only: None,
-                })));
-                restored.set(true);
-                editing.set(true);
-                return;
-            }
             let editable = result
-                .as_ref()
+                .as_mut()
                 .ok()
                 .filter(|document| document.read_only.is_none());
+            if let Some(kept) =
+                kept.filter(|kept| editable.as_ref().is_none_or(|s| s.text != kept.text))
+            {
+                draft.set(kept.text);
+                restored.set(true);
+                editing.set(true);
+                if let Some(document) = editable {
+                    conflict.set(document.checksum != kept.checksum);
+                    document.checksum = kept.checksum;
+                    document.crlf = kept.crlf;
+                } else {
+                    // A preview or failed load is never a baseline, even for an empty draft.
+                    save_error.set(result.as_ref().err().cloned());
+                }
+                content.set(Some(result));
+                return;
+            }
             if let Some(document) = editable.filter(|_| edit) {
                 draft.set(document.text.clone());
                 editing.set(true);
@@ -271,6 +272,9 @@ pub fn TextViewer(
         let Some(Ok(document)) = content.as_ref().filter(|_| editing()) else {
             return;
         };
+        if document.read_only.is_some() {
+            return;
+        }
         if document.text != *text {
             let auth = auth.peek();
             let Some(user) = &auth.user else { return };
@@ -286,16 +290,19 @@ pub fn TextViewer(
         }
     });
 
+    let editable = matches!(&*content.read(), Some(Ok(document)) if document.read_only.is_none());
+    let copy_only = restored() && !editable;
     let changed = move || {
         editing()
-            && matches!(&*content.read(), Some(Ok(document)) if document.text != *draft.read())
+            && (copy_only
+                || matches!(&*content.read(), Some(Ok(document)) if document.text != *draft.read()))
     };
     let mut leave = move |close: bool| {
         if saving() {
             return;
         }
         if changed() {
-            discard.set(Some(close));
+            discard.set(Some(close || copy_only));
         } else if close {
             on_close.call(());
         } else {
@@ -322,7 +329,7 @@ pub fn TextViewer(
         let Some(Ok(document)) = content.peek().clone() else {
             return;
         };
-        if *saving.peek() {
+        if document.read_only.is_some() || *saving.peek() {
             return;
         }
         let file = file_to_save.clone();
@@ -350,8 +357,6 @@ pub fn TextViewer(
             saving.set(false);
         });
     });
-    let editable = matches!(&*content.read(), Some(Ok(document)) if document.read_only.is_none());
-
     let (modal_width, modal_height) = if editing() {
         ("max-w-7xl", "h-[100dvh] sm:h-[85vh]")
     } else {
@@ -385,7 +390,7 @@ pub fn TextViewer(
                 div { class: "flex items-center justify-between mb-4",
                     h3 { class: "font-bold text-lg truncate", "{file_name}" }
                     div { class: "flex items-center gap-2",
-                        if markdown && editing() {
+                        if markdown && editing() && !copy_only {
                             span { class: "badge badge-info badge-sm", "Editing" }
                         }
                         button {
@@ -406,7 +411,19 @@ pub fn TextViewer(
                 }
 
                 // Body
+                crate::components::unsaved_text::DraftStorageWarning {}
                 match content() {
+                    _ if copy_only => rsx! {
+                        textarea {
+                            class: "textarea textarea-bordered w-full flex-1 font-mono text-sm resize-none",
+                            readonly: true,
+                            value: "{draft}",
+                        }
+                        div { class: "alert alert-info text-sm",
+                            "This is your unsaved text. You can copy it, but the file cannot be edited right now."
+                            button { class: "btn btn-sm", onclick: move |_| reload.call(true), "Retry" }
+                        }
+                    },
                     None => rsx! {
                         div { class: "flex items-center justify-center flex-1 py-20",
                             span { class: "loading loading-spinner loading-lg" }
@@ -512,14 +529,14 @@ pub fn TextViewer(
                             }
                         }
                     }
-                    if restored() && !conflict() && save_error().is_none() {
+                    if restored() && editable && !conflict() && save_error().is_none() {
                         div { class: "alert alert-info alert-sm text-sm", "This is your text from before. It is not saved yet." }
                     }
                     if save_ok() && !changed() {
                         div { class: "alert alert-success alert-sm text-sm", "Saved" }
                     }
 
-                    if editing() {
+                    if editing() && editable {
                         button {
                             class: "btn btn-primary",
                             disabled: saving() || !changed(),
