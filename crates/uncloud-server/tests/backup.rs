@@ -253,6 +253,7 @@ impl BackupCli {
             .env("CONFIG_PATH", &self.config)
             .env("XDG_CACHE_HOME", self.dir.join("cache"))
             .env("HOSTNAME", "test")
+            .env("RUST_LOG", "uncloud_server=info")
             .output()
             .expect("run uncloud-server");
         let text = format!(
@@ -376,14 +377,22 @@ async fn second_snapshot_has_changes_of_the_same_size() {
     for pack in files_below(&tmp.path().join("repo/data")) {
         let mut bytes = std::fs::read(&pack).unwrap();
         bytes[0] ^= 0xff;
+        #[cfg(unix)]
         std::fs::set_permissions(&pack, std::os::unix::fs::PermissionsExt::from_mode(0o600))
             .unwrap();
+        #[cfg(windows)]
+        {
+            let mut permissions = pack.metadata().unwrap().permissions();
+            permissions.set_readonly(false);
+            std::fs::set_permissions(&pack, permissions).unwrap();
+        }
         std::fs::write(&pack, bytes).unwrap();
     }
     let output = source
         .run(&["check", "--target", "local", "--read-data"])
         .expect_err("check must fail on a damaged repository");
     assert!(output.contains("the repository has errors"), "{output}");
+    assert!(output.contains("error checking pack"), "{output}");
 
     restored.drop().await.ok();
     app.cleanup().await;

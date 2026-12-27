@@ -105,8 +105,10 @@ async fn check_one(
         let results = repo
             .check(opts)
             .map_err(|e| format!("rustic check failed: {e}"))?;
-        // `check` succeeds whenever it could run; problems it found are only
-        // in the results (rustic has already logged each of them).
+        // Rustic logs findings, but RUST_LOG can hide them from the operator.
+        for (level, finding) in &results.0 {
+            eprintln!("{level:?}: {finding}");
+        }
         results
             .is_ok()
             .map_err(|_| "the repository has errors, listed above".to_string())

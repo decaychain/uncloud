@@ -7,6 +7,7 @@
 //! the bridge here means a version bump touches one module instead of many.
 
 use std::collections::BTreeMap;
+use std::num::NonZeroUsize;
 use std::path::Path;
 
 use rustic_backend::BackendOptions;
@@ -32,15 +33,13 @@ fn build_backends(target: &BackupTarget) -> Result<rustic_core::RepositoryBacken
     // (matching shorthand → opendal expansion).
     let mut options = expanded.options;
     options.extend(user_credentials);
-    if expanded.uri == "opendal:sftp" {
-        apply_legacy_pool_size(&mut options);
-    }
 
     // Pre-flight check the SFTP key file before handing off to OpenDAL.
     // Without this, an unreadable / world-readable / missing key just
     // makes ssh hang on auth (BatchMode is on) and surfaces as an opaque
     // "connection request: timeout" some seconds later.
     if expanded.uri == "opendal:sftp" {
+        normalize_sftp_limits(&target.name, &mut options)?;
         if let Some(key_path) = options.get("key") {
             validate_ssh_key_file(&target.name, key_path)?;
         }
@@ -58,13 +57,25 @@ fn build_backends(target: &BackupTarget) -> Result<rustic_core::RepositoryBacken
     })
 }
 
-/// Releases up to v0.3.2 shipped a patched OpenDAL with a `pool_size` option.
-/// The published one ignores unknown options, so an existing `pool_size` would
-/// silently stop protecting servers that allow only a few connections.
-fn apply_legacy_pool_size(options: &mut BTreeMap<String, String>) {
-    if let Some(size) = options.remove("pool_size") {
-        options.entry("connections".to_string()).or_insert(size);
+/// Older releases enforced both OpenDAL's pool size and rustic's operation
+/// limit. Preserve the tighter cap now that only rustic's limit is available.
+/// A zero-permit semaphore would block the first operation forever.
+fn normalize_sftp_limits(target: &str, options: &mut BTreeMap<String, String>) -> Result<()> {
+    let mut limit = None;
+    for key in ["connections", "pool_size"] {
+        if let Some(value) = options.remove(key) {
+            let parsed = value.parse::<NonZeroUsize>().map_err(|_| {
+                AppError::Internal(format!(
+                    "backup target {target:?}: SFTP credentials.{key} must be a positive integer"
+                ))
+            })?;
+            limit = Some(parsed.min(limit.unwrap_or(parsed)));
+        }
     }
+    if let Some(limit) = limit {
+        options.insert("connections".into(), limit.to_string());
+    }
+    Ok(())
 }
 
 /// Validate an SSH private key file before letting OpenDAL hand it to
@@ -173,14 +184,32 @@ mod tests {
     #[test]
     fn pool_size_still_limits_connections() {
         let mut opts = options(&[("pool_size", "4"), ("user", "backup")]);
-        apply_legacy_pool_size(&mut opts);
+        normalize_sftp_limits("test", &mut opts).unwrap();
         assert_eq!(opts, options(&[("connections", "4"), ("user", "backup")]));
     }
 
     #[test]
-    fn explicit_connections_wins_over_pool_size() {
-        let mut opts = options(&[("pool_size", "4"), ("connections", "2")]);
-        apply_legacy_pool_size(&mut opts);
-        assert_eq!(opts, options(&[("connections", "2")]));
+    fn tighter_sftp_limit_wins() {
+        for (pool, connections) in [("3", "16"), ("16", "3")] {
+            let mut opts = options(&[("pool_size", pool), ("connections", connections)]);
+            normalize_sftp_limits("test", &mut opts).unwrap();
+            assert_eq!(opts, options(&[("connections", "3")]));
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_sftp_limits_even_with_a_valid_second_limit() {
+        for key in ["pool_size", "connections"] {
+            for invalid in ["0", "-1", "abc", ""] {
+                let mut opts = options(&[("pool_size", "3"), ("connections", "4"), (key, invalid)]);
+                let err = normalize_sftp_limits("nas", &mut opts)
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    err.contains("nas") && err.contains(key) && err.contains("positive integer"),
+                    "{err}"
+                );
+            }
+        }
     }
 }

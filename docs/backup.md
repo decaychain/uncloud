@@ -365,7 +365,8 @@ backup:
         # Without it up to 64 are opened. Lower it for shared SFTP
         # (Hetzner Storage Box ~= 5 simultaneous connections per
         # subaccount). Releases up to v0.3.2 called this `pool_size`,
-        # which still works.
+        # which still works. Both limits must be positive integers.
+        # If both are set, the smaller limit applies.
       retention:
         keep_last: 5
         keep_daily: 7
