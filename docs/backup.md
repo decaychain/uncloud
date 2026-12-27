@@ -472,7 +472,15 @@ deployment shapes are explicitly supported:
 - **Restore onto a fresh installation** after a total loss. Storage names may
   partially line up (operator restored `config.yaml` from another backup) or
   not at all (operator built a clean install with new storages). Anything
-  unmatched falls back to the destination's default storage.
+  unmatched falls back to the destination's default storage. Start the server
+  once before the restore and stop it again: the first start registers the
+  storages from `config.yaml`, and without them the restore stops with
+  "no default storage on destination".
+
+The Docker images up to v0.3.2 have no `/tmp`, so a restore in the container
+fails after it has written the database rows, and `backup create` needs
+`staging_dir`. With those images, mount a directory at `/tmp`
+(`-v uncloud-tmp:/tmp`).
 
 Restore is **offline** — it requires the server to be stopped. The same lock
 collection (`backup_locks`) and startup interlock used by `backup create` and

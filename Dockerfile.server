@@ -96,13 +96,21 @@ RUN cargo build --release --target ${RUST_TARGET} -p uncloud-server
 # Verify it's statically linked
 RUN file target/${RUST_TARGET}/release/uncloud-server | grep -q "static"
 
-# Runtime: scratch + static binary + CA certs
+# scratch has no /tmp, which backups, restores and the S3 storage write to, and
+# no time zone data, without which the backup library logs a warning per file.
+RUN mkdir -p /rootfs/etc /rootfs/usr/share && \
+    mkdir -m 1777 /rootfs/tmp && \
+    cp -a /usr/share/zoneinfo /rootfs/usr/share/ && \
+    cp -L /usr/share/zoneinfo/Etc/UTC /rootfs/etc/localtime
+
+# Runtime: scratch + static binary + CA certs, /tmp and time zones
 FROM scratch
 
 # Re-declare so ${RUST_TARGET} expands in the COPY below — ARGs from earlier
 # stages are not visible across FROM boundaries.
 ARG RUST_TARGET=x86_64-unknown-linux-musl
 
+COPY --from=builder /rootfs/ /
 COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
 COPY --from=builder /app/target/${RUST_TARGET}/release/uncloud-server /uncloud-server
 
