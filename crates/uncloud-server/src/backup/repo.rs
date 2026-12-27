@@ -3,9 +3,10 @@
 //! repository handle.
 //!
 //! Kept narrow on purpose so the `rustic_core` API surface is reachable from
-//! exactly one file. The fork is pre-1.0 and likely to churn; centralising
+//! exactly one file. `rustic_core` is pre-1.0 and likely to churn; centralising
 //! the bridge here means a version bump touches one module instead of many.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use rustic_backend::BackendOptions;
@@ -31,6 +32,9 @@ fn build_backends(target: &BackupTarget) -> Result<rustic_core::RepositoryBacken
     // (matching shorthand → opendal expansion).
     let mut options = expanded.options;
     options.extend(user_credentials);
+    if expanded.uri == "opendal:sftp" {
+        apply_legacy_pool_size(&mut options);
+    }
 
     // Pre-flight check the SFTP key file before handing off to OpenDAL.
     // Without this, an unreadable / world-readable / missing key just
@@ -52,6 +56,15 @@ fn build_backends(target: &BackupTarget) -> Result<rustic_core::RepositoryBacken
             target.name
         ))
     })
+}
+
+/// Releases up to v0.3.2 shipped a patched OpenDAL with a `pool_size` option.
+/// The published one ignores unknown options, so an existing `pool_size` would
+/// silently stop protecting servers that allow only a few connections.
+fn apply_legacy_pool_size(options: &mut BTreeMap<String, String>) {
+    if let Some(size) = options.remove("pool_size") {
+        options.entry("connections".to_string()).or_insert(size);
+    }
 }
 
 /// Validate an SSH private key file before letting OpenDAL hand it to
@@ -144,4 +157,30 @@ pub fn init(target: &BackupTarget, password: &str) -> Result<RepoHandle> {
             target.name
         ))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn options(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn pool_size_still_limits_connections() {
+        let mut opts = options(&[("pool_size", "4"), ("user", "backup")]);
+        apply_legacy_pool_size(&mut opts);
+        assert_eq!(opts, options(&[("connections", "4"), ("user", "backup")]));
+    }
+
+    #[test]
+    fn explicit_connections_wins_over_pool_size() {
+        let mut opts = options(&[("pool_size", "4"), ("connections", "2")]);
+        apply_legacy_pool_size(&mut opts);
+        assert_eq!(opts, options(&[("connections", "2")]));
+    }
 }

@@ -12,7 +12,7 @@
 //!       `trash`), building `FileEntry`s that point at each blob's
 //!       storage backend.
 //!    e. Compute a top-level snapshot manifest.
-//!    f. Hand the assembled `UncloudSource` to `repo.backup_with_source`
+//!    f. Hand the assembled `UncloudSource` to `repo.archive`
 //!       inside `tokio::task::spawn_blocking`.
 //! 3. Release the lock and report.
 
@@ -246,9 +246,9 @@ async fn run_one_inner(
     let backup_opts = BackupOptions::default();
     let snapshot_path = PathBuf::from("/uncloud");
 
-    // Post-tag on success: only after `backup_with_source` returns AND we
+    // Post-tag on success: only after `archive` returns AND we
     // confirm zero failures, do we add `uncloud:complete`. Crashes between
-    // backup_with_source and this check leave the snapshot untagged, which
+    // `archive` and this check leave the snapshot untagged, which
     // is the correct state — "we didn't get to verify, so we can't claim
     // it's complete." The cost is a single save+delete dance in the
     // common case (snapshots are content-addressed, so adding a tag
@@ -260,7 +260,7 @@ async fn run_one_inner(
     let failure_counter_for_close = failure_counter.clone();
     let backup_join = tokio::task::spawn_blocking(move || -> rustic_core::RusticResult<_> {
         let indexed = repo_handle.to_indexed_ids()?;
-        let snap = indexed.backup_with_source(&backup_opts, &source, &snapshot_path, snap)?;
+        let snap = indexed.archive(&backup_opts, &source, snap, &[snapshot_path])?;
         let failures = failure_counter_for_close.load(std::sync::atomic::Ordering::Relaxed);
         if failures == 0 {
             let old_id = snap.id;

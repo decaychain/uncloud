@@ -13,7 +13,7 @@
 //! is the DB dump plus whatever rustic itself buffers in `staging_dir`.
 //!
 //! The async-to-sync adapter (`AsyncReadBridge`) calls `Handle::block_on` per
-//! `Read::read` invocation. Safe because the entire `repo.backup_with_source`
+//! `Read::read` invocation. Safe because the entire `repo.archive`
 //! call runs inside `tokio::task::spawn_blocking` — the worker threads
 //! rustic spawns are plain OS threads outside the runtime, where
 //! `Handle::block_on` is permitted.
@@ -25,9 +25,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use rustic_core::repofile::{Metadata, Node, NodeType};
 use rustic_core::{
-    ErrorKind, Metadata, Node, NodeType, ReadSource, ReadSourceEntry, ReadSourceOpen, RusticError,
-    RusticResult,
+    ErrorKind, ReadSource, ReadSourceEntry, ReadSourceOpen, RusticError, RusticResult,
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::runtime::Handle;

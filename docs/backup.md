@@ -160,7 +160,7 @@ the primary input to `prune`'s retention filter.
 A snapshot is tagged `uncloud:complete` only after the run finished and
 we confirmed **zero source-read failures** — open-side or mid-stream.
 The tag is added post-flight, not optimistically: if the process is
-interrupted between `backup_with_source` returning and the tag step,
+interrupted between `archive` returning and the tag step,
 the snapshot is left untagged, which is the right state ("we didn't get
 to verify, so we can't claim it's complete"). Untagged means "not
 verifiably complete," which covers:
@@ -172,7 +172,7 @@ verifiably complete," which covers:
 
 **Side effect**: snapshots are content-addressed, so adding a tag means
 writing a new snapshot file with a new id and deleting the original.
-The id printed during `backup_with_source` (in rustic's logs) refers
+The id printed during `archive` (in rustic's logs) refers
 to the pre-tag, now-deleted snapshot; the on-disk id after a clean run
 is different. The `backup create` summary intentionally omits the id
 in the clean case and points users at `backup list` for the current
@@ -280,18 +280,15 @@ file is, but `--folder` scoping or per-user filters could land later):
    can grow it later. For now the surface is "snapshot exists; run output
    tells you how complete it is.")
 
-Streaming relies on a small patch to `rustic_core` we maintain on a
-[fork](https://github.com/decaychain/rustic_core/tree/uncloud/backup-with-source):
-a single new `Repository::backup_with_source` method that takes any
-`&impl ReadSource` and bypasses the stock `LocalSource` walk over filesystem
-paths. Without that, the public `Repository::backup` API forces every
-backed-up byte through a local path, which doesn't fit the multi-backend
-model. The patch is small and self-contained; we'll upstream it once the
-shape stabilises.
+Streaming goes through `rustic_core`'s `Repository::archive`, which takes any
+`&impl ReadSource` instead of walking filesystem paths, so blobs never need a
+local copy. (Releases up to v0.3.2 used our own
+[fork](https://github.com/decaychain/rustic_core/tree/uncloud/backup-with-source)
+for this, from before the published crate had it. Keep the fork: building
+those releases still fetches it.)
 
-Rustic chunks and dedups as bytes flow in, so re-running a backup against the
-same target is incremental even though our walker re-streams every byte every
-time. The wire cost is the chunks that *changed*, not the full corpus.
+Rustic chunks and dedups as bytes flow in, so only chunks the repository does
+not have yet are uploaded.
 
 Thumbnails (`.thumbs/<file_id>.jpg`) are skipped by default — they are
 derivable, the processing pipeline regenerates them on demand, and including
@@ -348,12 +345,12 @@ backup:
       credentials:
         key: /etc/uncloud/keys/backup-nas
         # user: backup                     # overrides URI's user@ part
-        # known_hosts_strategy: strict     # strict | accept-new | accept-unknown
-        # pool_size: 4                     # bb8 SSH pool size (default 64).
-        # Lower for shared-tenant SFTP (Hetzner Storage Box ~= 5
-        # simultaneous connections per subaccount). Available because
-        # we patch OpenDAL's hardcoded max_size(64) — see workspace
-        # Cargo.toml [patch.crates-io].
+        # known_hosts_strategy: strict     # strict | accept | add
+        # connections: 4                   # parallel SSH connections.
+        # Without it up to 64 are opened. Lower it for shared SFTP
+        # (Hetzner Storage Box ~= 5 simultaneous connections per
+        # subaccount). Releases up to v0.3.2 called this `pool_size`,
+        # which still works.
       retention:
         keep_last: 5
         keep_daily: 7
@@ -364,8 +361,9 @@ backup:
       repo: "b2:bucket-name:uncloud"
       password_env: UNCLOUD_BACKUP_B2_PW
       credentials:
-        b2_account_id: "..."
-        b2_account_key_env: B2_KEY    # indirect; resolved at run time
+        bucket_id: "..."
+        application_key_id: "..."
+        application_key_env: B2_KEY   # indirect; resolved at run time
 
     - name: minio
       repo: "s3:http://minio:9000/uncloud-backup"

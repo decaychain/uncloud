@@ -141,7 +141,7 @@ impl SecretSource {
 
 /// Backend-specific credentials passed through to rustic_backend's
 /// `BackendOptions::options`. Keys are backend-defined (e.g. `access_key_id`
-/// for S3, `b2_account_id` for B2).
+/// for S3, `application_key_id` for B2).
 ///
 /// The `_env` and `_file` suffixes opt into indirect resolution. For example:
 ///

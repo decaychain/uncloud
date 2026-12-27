@@ -74,8 +74,8 @@ aws-credential-types = "1"
 aws-smithy-types = { version = "1", features = ["rt-tokio"] }
 russh = "0.66"
 russh-sftp = "2"
-rustic_core = "0.11"
-rustic_backend = "0.6"
+rustic_core = "0.14"
+rustic_backend = "0.8"
 tempfile = "3"
 # CSV import (Sparkasse CAMT V8 etc.)
 csv = "1"
