@@ -349,6 +349,8 @@ backup:
       # user runs the backup — uncloud now pre-checks both and errors
       # clearly if either is wrong, so you don't end up debugging an
       # opaque "connection request: timeout" from the openssh wrapper.
+      # The Docker image has no `ssh` program, so SFTP targets only work
+      # with a server binary that runs on the host.
       repo: "sftp://backup@nas.lan:2222/srv/backups/uncloud"
       # password sources for the snapshot ENCRYPTION key (Restic
       # crypto, separate from the SSH key) — first present wins
